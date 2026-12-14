@@ -1,5 +1,5 @@
 import { audioManager } from '../audio/AudioManager';
-import { ChapterDef } from '../types/game';
+import { ChapterDef, ChapterId } from '../types/game';
 
 const POI_TAG: Record<string, string> = {
   med: 'MED',
@@ -8,6 +8,14 @@ const POI_TAG: Record<string, string> = {
   alien: 'ALIEN',
   objective: 'OBJECTIVE',
   extract: 'EXTRACT',
+};
+
+const CHAPTER_ARC_LABELS: Record<ChapterId, string> = {
+  prologue: 'PROLOGUE: OUTSKIRTS',
+  ch1: 'CH. I: PERIMETER',
+  ch2: 'CH. II: INDUSTRIAL RING',
+  ch3: 'CH. III: DOWNTOWN',
+  ch4: 'CH. IV: GROUND ZERO',
 };
 
 export class BriefingOverlay {
@@ -21,7 +29,9 @@ export class BriefingOverlay {
 
   show(chapter: ChapterDef, blackoutMode: boolean, onDeploy: () => void, onCancel: () => void): void {
     const effectiveBlackout = chapter.isTutorial ? false : blackoutMode;
-    const effectiveReward = effectiveBlackout ? Math.round(chapter.rewardScrip * 1.8) : chapter.rewardScrip;
+    const mult = effectiveBlackout ? 1.8 : 1.0;
+    const effectiveReward = Math.round(chapter.rewardScrip * mult);
+    const arcLabel = CHAPTER_ARC_LABELS[chapter.id] ?? chapter.numberLabel;
 
     this.el.classList.remove('hidden');
 
@@ -35,6 +45,29 @@ export class BriefingOverlay {
       )
       .join('');
 
+    const optList = chapter.optionalObjectives ?? [];
+    const optTotalBonus = optList.reduce((acc, o) => acc + Math.round(o.bonusScrip * mult), 0);
+    const optHtml =
+      optList.length > 0
+        ? `
+          <div class="briefing-contracts-box">
+            <div class="mono" style="font-size:9.5px; color:var(--amber-bright); letter-spacing:0.1em; display:flex; justify-content:space-between; gap:8px;">
+              <span>OPTIONAL SANDBOX CONTRACTS (${optList.length})</span>
+              <span>UP TO +${optTotalBonus} SC</span>
+            </div>
+            ${optList
+              .map((opt) => {
+                const bonus = Math.round(opt.bonusScrip * mult);
+                return `
+                  <div class="briefing-contract-row">
+                    <span><span style="color:var(--amber-bright);">◇</span> ${opt.label}</span>
+                    <span style="color:var(--emerald); flex-shrink:0;">+${bonus} SC</span>
+                  </div>`;
+              })
+              .join('')}
+          </div>`
+        : '';
+
     const poiHtml = chapter.pois
       .map(
         (p) =>
@@ -45,9 +78,9 @@ export class BriefingOverlay {
     const linesHtml = chapter.briefingLines
       .map(
         (line) => `
-          <div style="border-left:2px solid var(--amber); padding-left:9px; margin-bottom:6px;">
+          <div style="border-left:2px solid var(--amber); padding-left:9px; margin-bottom:5px;">
             <div class="mono" style="font-size:9.5px; color:var(--amber-bright);">${line.speaker}</div>
-            <div style="font-size:11.5px; color:#d5dee7; line-height:1.38;">${line.text}</div>
+            <div style="font-size:11.5px; color:#d5dee7; line-height:1.36;">${line.text}</div>
           </div>`
       )
       .join('');
@@ -77,16 +110,16 @@ export class BriefingOverlay {
         <div class="briefing-main">
           <div class="briefing-art" style="background-image:url('${chapter.artPath}')">
             <div class="briefing-art-overlay">
-              <div class="mono" style="font-size:9.5px; color:var(--amber-bright); letter-spacing:0.12em;">
-                ${chapter.numberLabel}
+              <div class="mono" style="font-size:9.5px; font-weight:700; color:var(--amber-bright); letter-spacing:0.12em;">
+                ${arcLabel}
               </div>
-              <div style="font-family:var(--font-display); font-size:20px; letter-spacing:0.08em; line-height:1.05; color:#fff;">
+              <div style="font-family:var(--font-display); font-size:19px; letter-spacing:0.07em; line-height:1.05; color:#fff;">
                 ${chapter.title}
               </div>
-              <div class="mono" style="font-size:9.5px; color:#c6d2de;">
+              <div class="mono" style="font-size:9.2px; color:#c6d2de;">
                 ${chapter.subtitle}
               </div>
-              <div class="mono" style="font-size:9px; color:var(--cyan); letter-spacing:0.05em; margin-top:2px;">
+              <div class="mono" style="font-size:8.8px; color:var(--cyan); letter-spacing:0.05em; margin-top:2px;">
                 ${scaleTelemetry}
               </div>
             </div>
@@ -99,10 +132,16 @@ export class BriefingOverlay {
                 : ''
             }
 
-            <div style="background:rgba(16,22,30,0.85); border:1px solid var(--border-dim); padding:7px 9px; display:flex; flex-direction:column; gap:4px;">
+            <div class="briefing-advisory">
+              <strong style="color:var(--amber-bright);">LEAN RATIONS:</strong> Scavenge homes, trunks &amp; cabinets. Field-craft supplies in Pack<span class="kb-hint"> [B]</span>.
+            </div>
+
+            <div style="background:rgba(16,22,30,0.85); border:1px solid var(--border-dim); padding:6px 9px; display:flex; flex-direction:column; gap:3px;">
               <div class="mono" style="font-size:9.5px; color:var(--cyan); letter-spacing:0.1em;">PRIMARY OBJECTIVES</div>
               ${objHtml}
             </div>
+
+            ${optHtml}
 
             <div>${linesHtml}</div>
 
@@ -113,15 +152,15 @@ export class BriefingOverlay {
               <div style="display:flex; flex-wrap:wrap; gap:4px;">${poiHtml}</div>
             </div>
 
-            <div class="mono" style="font-size:10px; color:#9eb2c4; padding-top:4px; border-top:1px solid rgba(255,255,255,0.06);">
+            <div class="mono" style="font-size:9.8px; color:#9eb2c4; padding-top:4px; border-top:1px solid rgba(255,255,255,0.06);">
               THREAT TELEMETRY: ${chapter.harvesters} HARVESTER · ${chapter.stalkers} STALKER · ${chapter.ashRunners} ASH-RUNNERS · ${chapter.ironChoir} IRON CHOIR · EXFIL ${chapter.extractDelaySec}s
             </div>
           </div>
         </div>
 
         <div class="briefing-actions">
-          <div class="mono" style="font-size:11px; color:var(--amber-bright);">
-            COMPLETION BOUNTY: +${effectiveReward} SCRIP
+          <div class="mono" style="font-size:10.5px; color:var(--amber-bright);">
+            BOUNTY: +${effectiveReward} SC${optTotalBonus > 0 ? ` <span style="color:var(--emerald);">(+${optTotalBonus} SC CONTRACTS)</span>` : ''}
           </div>
           <div style="display:flex; gap:8px;">
             <button class="btn-tactical sm" id="btn-brief-cancel" type="button">BACK</button>

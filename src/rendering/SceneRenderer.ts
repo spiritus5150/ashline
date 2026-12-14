@@ -186,105 +186,110 @@ interface ChapterAtmosphereSpec {
 }
 
 const CHAPTER_ATMOSPHERE: Record<ChapterId, ChapterAtmosphereSpec> = {
+  // Prologue (380m): Moody rain-soaked twilight Oakridge Suburbs
   prologue: {
-    skyTop: '#2a3746',
-    skyHorizon: '#64778a',
-    fogColorLow: '#2b3642',
-    fogColorHigh: '#586b7d',
-    fogDensityLow: 0.0062,
-    fogDensityHigh: 0.0028,
+    skyTop: '#1e2a38',
+    skyHorizon: '#5b6f84',
+    fogColorLow: '#232e3a',
+    fogColorHigh: '#516579',
+    fogDensityLow: 0.0055,
+    fogDensityHigh: 0.0023,
     fogHeightScale: 0.135,
-    fogBaseHeight: -0.4,
-    fogMaxOpacity: 0.85,
-    wetness: 0.92,
-    sunColor: 0xd8e4f2,
-    sunIntensity: 1.72,
-    rimColor: 0x7ea4c8,
-    rimIntensity: 0.72,
-    hemiSky: 0x94aac0,
-    hemiGround: 0x262320,
-    emberColor: '#542616',
-    sunGlowColor: '#768ca2',
-  },
-  ch1: {
-    skyTop: '#24313f',
-    skyHorizon: '#596d80',
-    fogColorLow: '#24313d',
-    fogColorHigh: '#4f6274',
-    fogDensityLow: 0.007,
-    fogDensityHigh: 0.0032,
-    fogHeightScale: 0.145,
     fogBaseHeight: -0.35,
-    fogMaxOpacity: 0.87,
-    wetness: 0.98,
-    sunColor: 0xcfe0f0,
-    sunIntensity: 1.62,
-    rimColor: 0x729ec4,
-    rimIntensity: 0.7,
-    hemiSky: 0x86a0b8,
-    hemiGround: 0x1e2226,
-    emberColor: '#4c2419',
-    sunGlowColor: '#667f96',
+    fogMaxOpacity: 0.84,
+    wetness: 0.94,
+    sunColor: 0xd6e4f4,
+    sunIntensity: 1.74,
+    rimColor: 0x82aad0,
+    rimIntensity: 0.76,
+    hemiSky: 0x90a8c0,
+    hemiGround: 0x28231e,
+    emberColor: '#4e2516',
+    sunGlowColor: '#758ea6',
   },
-  ch2: {
-    skyTop: '#312926',
-    skyHorizon: '#705a4d',
-    fogColorLow: '#332924',
-    fogColorHigh: '#634f43',
-    fogDensityLow: 0.0068,
-    fogDensityHigh: 0.0031,
-    fogHeightScale: 0.13,
-    fogBaseHeight: -0.3,
+  // Chapter I (460m): Slate highway storm over Greenway Viaduct & Starlight Motel
+  ch1: {
+    skyTop: '#192634',
+    skyHorizon: '#506478',
+    fogColorLow: '#1e2b37',
+    fogColorHigh: '#495d70',
+    fogDensityLow: 0.0061,
+    fogDensityHigh: 0.0026,
+    fogHeightScale: 0.14,
+    fogBaseHeight: -0.35,
     fogMaxOpacity: 0.86,
-    wetness: 0.78,
-    sunColor: 0xe8d9ca,
-    sunIntensity: 1.68,
-    rimColor: 0xc68e60,
-    rimIntensity: 0.68,
-    hemiSky: 0xa29386,
-    hemiGround: 0x2a1f19,
-    emberColor: '#6e3018',
-    sunGlowColor: '#8d694e',
+    wetness: 0.98,
+    sunColor: 0xcde0f2,
+    sunIntensity: 1.66,
+    rimColor: 0x76a4cc,
+    rimIntensity: 0.74,
+    hemiSky: 0x849fb8,
+    hemiGround: 0x1f2327,
+    emberColor: '#4c2419',
+    sunGlowColor: '#668098',
   },
+  // Chapter II (480m): Rust-amber industrial haze over Ironworks & Milltown Freight
+  ch2: {
+    skyTop: '#2c2320',
+    skyHorizon: '#6e5547',
+    fogColorLow: '#2e241f',
+    fogColorHigh: '#614c40',
+    fogDensityLow: 0.0059,
+    fogDensityHigh: 0.0025,
+    fogHeightScale: 0.128,
+    fogBaseHeight: -0.3,
+    fogMaxOpacity: 0.85,
+    wetness: 0.81,
+    sunColor: 0xe8d8c8,
+    sunIntensity: 1.7,
+    rimColor: 0xcc905e,
+    rimIntensity: 0.72,
+    hemiSky: 0xa29284,
+    hemiGround: 0x2c2019,
+    emberColor: '#783318',
+    sunGlowColor: '#916b4e',
+  },
+  // Chapter III (500m): Bruised downtown twilight around Cathedral of Ash
   ch3: {
-    skyTop: '#2b2333',
-    skyHorizon: '#674e58',
-    fogColorLow: '#2d242e',
-    fogColorHigh: '#5b444e',
-    fogDensityLow: 0.0072,
-    fogDensityHigh: 0.0034,
-    fogHeightScale: 0.125,
-    fogBaseHeight: -0.6,
-    fogMaxOpacity: 0.87,
-    wetness: 0.84,
-    sunColor: 0xdcd0da,
-    sunIntensity: 1.58,
-    rimColor: 0xb67480,
-    rimIntensity: 0.75,
-    hemiSky: 0x94859a,
-    hemiGround: 0x241a1e,
-    emberColor: '#6e2426',
-    sunGlowColor: '#885862',
+    skyTop: '#241d2e',
+    skyHorizon: '#634a56',
+    fogColorLow: '#271f29',
+    fogColorHigh: '#57404c',
+    fogDensityLow: 0.0062,
+    fogDensityHigh: 0.0027,
+    fogHeightScale: 0.122,
+    fogBaseHeight: -0.55,
+    fogMaxOpacity: 0.86,
+    wetness: 0.88,
+    sunColor: 0xded0dc,
+    sunIntensity: 1.62,
+    rimColor: 0xba7684,
+    rimIntensity: 0.78,
+    hemiSky: 0x93849a,
+    hemiGround: 0x251a1f,
+    emberColor: '#702428',
+    sunGlowColor: '#8a5864',
   },
+  // Chapter IV (520m): Smoldering volcanic ash storm at Ground Zero (-8m Tectonic Breach)
   ch4: {
-    skyTop: '#291c1e',
-    skyHorizon: '#7c4030',
-    fogColorLow: '#2e1d19',
-    fogColorHigh: '#6b3628',
-    fogDensityLow: 0.0076,
-    fogDensityHigh: 0.0035,
-    fogHeightScale: 0.105,
-    fogBaseHeight: -5.0,
-    fogMaxOpacity: 0.88,
-    wetness: 0.72,
-    sunColor: 0xedd2c2,
-    sunIntensity: 1.65,
-    rimColor: 0xdc6c3e,
-    rimIntensity: 0.8,
-    hemiSky: 0xa28178,
-    hemiGround: 0x341712,
-    emberColor: '#a63216',
-    sunGlowColor: '#b05a3c',
+    skyTop: '#241719',
+    skyHorizon: '#7c3e2d',
+    fogColorLow: '#291a16',
+    fogColorHigh: '#693426',
+    fogDensityLow: 0.0064,
+    fogDensityHigh: 0.0028,
+    fogHeightScale: 0.1,
+    fogBaseHeight: -5.4,
+    fogMaxOpacity: 0.87,
+    wetness: 0.74,
+    sunColor: 0xefd3c2,
+    sunIntensity: 1.68,
+    rimColor: 0xe26e3c,
+    rimIntensity: 0.84,
+    hemiSky: 0xa48278,
+    hemiGround: 0x361812,
+    emberColor: '#ad3416',
+    sunGlowColor: '#b45c3c',
   },
 };
 
@@ -364,20 +369,20 @@ export class SceneRenderer {
     this.isSoftwareRenderer = /SwiftShader|llvmpipe|Software/i.test(rStr);
 
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.14;
+    this.renderer.toneMappingExposure = 1.15;
     this.renderer.shadowMap.enabled = !this.isSoftwareRenderer;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
 
     this.scene = new THREE.Scene();
     // Standard FogExp2 stays on scene for unpatched translucent particles / CombatVFX / sky blend
-    this.scene.fog = new THREE.FogExp2('#1c242d', 0.0046);
-    this.scene.environmentIntensity = 1.18;
+    this.scene.fog = new THREE.FogExp2('#1c242d', 0.0042);
+    this.scene.environmentIntensity = 1.28;
 
     const { w, h } = this.measureViewport();
-    this.camera = new THREE.PerspectiveCamera(62, w / h, 0.22, 520);
+    this.camera = new THREE.PerspectiveCamera(62, w / h, 0.22, 580);
 
-    // Dual-layer procedural storm sky dome (toneMapped: true ensures exact sRGB parity with MeshStandardMaterial!)
+    // Dual-layer procedural storm sky dome (radius 520m for 520x520m Ground Zero vistas!)
     this.skyMat = new THREE.ShaderMaterial({
       uniforms: THREE.UniformsUtils.clone(SkyDomeShader.uniforms),
       vertexShader: SkyDomeShader.vertexShader,
@@ -387,7 +392,7 @@ export class SceneRenderer {
       fog: false,
       toneMapped: true,
     });
-    this.skyDome = new THREE.Mesh(new THREE.SphereGeometry(470, 28, 18), this.skyMat);
+    this.skyDome = new THREE.Mesh(new THREE.SphereGeometry(520, 28, 18), this.skyMat);
     this.skyDome.frustumCulled = false;
     this.skyDome.renderOrder = -1000;
     this.scene.add(this.skyDome);

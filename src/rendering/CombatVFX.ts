@@ -1468,13 +1468,15 @@ export class CombatVFX {
           this.spawnSmokePuff(
             pos,
             this._v4.x * (1.2 + Math.random() * 1.5) + (Math.random() - 0.5) * 1.1,
-            this._v4.y * (1.2 + Math.random() * 1.5) + 0.35,
+            this._v4.y * (1.1 + Math.random() * 1.4) + 0.25,
             this._v4.z * (1.2 + Math.random() * 1.5) + (Math.random() - 0.5) * 1.1,
             0x9e9a92,
             0.22,
             1.15 + Math.random() * 0.45,
-            0.55 + Math.random() * 0.35,
-            0.48
+            0.58 + Math.random() * 0.35,
+            0.46,
+            2.5,
+            -0.22
           );
         }
         for (let i = 0; i < 7; i++) {
@@ -1491,13 +1493,15 @@ export class CombatVFX {
           this.spawnSmokePuff(
             pos,
             this._v4.x * (1.0 + Math.random() * 1.4) + (Math.random() - 0.5) * 1.2,
-            this._v4.y * (1.5 + Math.random() * 1.6) + 0.5,
+            this._v4.y * (1.3 + Math.random() * 1.5) + 0.35,
             this._v4.z * (1.0 + Math.random() * 1.4) + (Math.random() - 0.5) * 1.2,
             0x58524a,
             0.26,
             1.35 + Math.random() * 0.45,
-            0.62 + Math.random() * 0.35,
-            0.52
+            0.64 + Math.random() * 0.35,
+            0.50,
+            2.6,
+            -0.28
           );
         }
         for (let i = 0; i < 8; i++) {
@@ -1518,7 +1522,9 @@ export class CombatVFX {
             0.16,
             0.74 + Math.random() * 0.3,
             0.36 + Math.random() * 0.24,
-            0.62
+            0.62,
+            2.4,
+            -0.35
           );
         }
         for (let i = 0; i < 7; i++) {
@@ -1544,7 +1550,7 @@ export class CombatVFX {
     // Ground shockwave dust ring
     this.spawnShockRing(pos, UP_VEC, 0xa8a49c, 6.4 * s, 0.46 + s * 0.18);
 
-    // Radially billowing ash/dust clouds
+    // Radially billowing low-hugging ash/dust clouds
     const plumeCount = Math.max(4, Math.min(18, Math.round(14 * s)));
     for (let i = 0; i < plumeCount; i++) {
       const a = (i / plumeCount) * Math.PI * 2 + (Math.random() - 0.5) * 0.35;
@@ -1553,13 +1559,15 @@ export class CombatVFX {
       this.spawnSmokePuff(
         this._v0,
         Math.cos(a) * spd,
-        (0.9 + Math.random() * 1.5) * s,
+        (0.75 + Math.random() * 1.25) * s,
         Math.sin(a) * spd,
         i % 3 === 0 ? 0x6e6a62 : 0x4e4a44,
         0.55 * s,
         (2.4 + Math.random() * 1.3) * s,
-        0.95 + Math.random() * 0.65,
-        0.48
+        1.0 + Math.random() * 0.68,
+        0.48,
+        2.35,
+        0.16
       );
     }
 
@@ -1567,6 +1575,71 @@ export class CombatVFX {
     const chunkCount = Math.max(2, Math.min(12, Math.round(9 * s)));
     for (let i = 0; i < chunkCount; i++) {
       this.spawnDebrisChunk(pos, UP_VEC, 0x44423e, (3.2 + Math.random() * 4.8) * s, (0.65 + Math.random() * 0.7) * s);
+    }
+  }
+
+  /**
+   * Shakes drifting plaster/ash motes and dust wisps down from indoor ceiling rafters (y + 2.6..3.3m)
+   * around the player when a Harvester stomps near a building the player is hiding inside (underRoof).
+   * Uses the existing zero-GC smoke/dust InstancedMesh pool (0 extra draw calls, 0 new textures, 0 allocations).
+   */
+  spawnCeilingDust(playerPos: THREE.Vector3, intensity = 1.0): void {
+    const k = clamp(intensity, 0.15, 2.0);
+
+    // 1. Drifting ceiling dust & ash wisps detaching from rafters (y + 2.65..3.30m)
+    const wispCount = Math.max(4, Math.min(16, Math.round(10 * k)));
+    for (let i = 0; i < wispCount; i++) {
+      const ang = (i / wispCount) * Math.PI * 2 + (Math.random() - 0.5) * 0.55;
+      const rad = 0.35 + Math.sqrt(Math.random()) * 3.45;
+      const ceilY = playerPos.y + 2.65 + Math.random() * 0.65;
+      this._v0.set(
+        playerPos.x + Math.cos(ang) * rad,
+        ceilY,
+        playerPos.z + Math.sin(ang) * rad
+      );
+
+      const col = i % 3 === 0 ? 0xc2bcb0 : i % 2 === 0 ? 0xa49e93 : 0x868077;
+      this.spawnSmokePuff(
+        this._v0,
+        (Math.random() - 0.5) * 0.65,
+        -(0.42 + Math.random() * 0.68) * (0.75 + 0.25 * k),
+        (Math.random() - 0.5) * 0.65,
+        col,
+        0.26 + Math.random() * 0.20,
+        1.30 + Math.random() * 0.85,
+        1.55 + Math.random() * 0.85,
+        clamp((0.18 + Math.random() * 0.12) * (0.65 + 0.35 * k), 0.10, 0.42),
+        1.55,
+        -0.62
+      );
+    }
+
+    // 2. Compact falling dry-plaster / soot motes showering briskly through room air (y + 2.60..3.25m)
+    const moteCount = Math.max(4, Math.min(14, Math.round(9 * k)));
+    for (let i = 0; i < moteCount; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const rad = 0.25 + Math.random() * 3.1;
+      const ceilY = playerPos.y + 2.60 + Math.random() * 0.65;
+      this._v0.set(
+        playerPos.x + Math.cos(ang) * rad,
+        ceilY,
+        playerPos.z + Math.sin(ang) * rad
+      );
+
+      const moteCol = i % 2 === 0 ? 0xd6d0c4 : 0x9e988d;
+      this.spawnSmokePuff(
+        this._v0,
+        (Math.random() - 0.5) * 0.38,
+        -(0.85 + Math.random() * 0.95) * (0.8 + 0.2 * k),
+        (Math.random() - 0.5) * 0.38,
+        moteCol,
+        0.07 + Math.random() * 0.05,
+        0.19 + Math.random() * 0.14,
+        1.05 + Math.random() * 0.65,
+        clamp((0.32 + Math.random() * 0.16) * (0.7 + 0.3 * k), 0.16, 0.52),
+        0.85,
+        -2.15
+      );
     }
   }
 
@@ -1885,7 +1958,9 @@ export class CombatVFX {
     startScale: number,
     endScale: number,
     maxLife: number,
-    peakAlpha: number
+    peakAlpha: number,
+    drag = 2.2,
+    riseAcc = 0.75
   ): void {
     const idx = this.smokeCursor;
     this.smokeCursor = (this.smokeCursor + 1) % SMOKE_CAP;
@@ -1900,8 +1975,8 @@ export class CombatVFX {
     sm.endScale = endScale;
     sm.rot = Math.random() * Math.PI * 2;
     sm.rotSpeed = (Math.random() - 0.5) * 1.6;
-    sm.drag = 2.2;
-    sm.riseAcc = 0.75;
+    sm.drag = drag;
+    sm.riseAcc = riseAcc;
     sm.peakAlpha = peakAlpha;
 
     this._c0.setHex(colorHex);

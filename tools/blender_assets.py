@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-Headless Blender 4.0 AAA procedural 3D asset & rigging pipeline for ASHLINE.
+Headless Blender 4.0 AAA procedural 3D asset & rigging pipeline for ASHLINE v4.
 
-Produces 41 metric-scale, zero-embedded-texture .glb assets in public/assets/models/:
+Produces 65 metric-scale, zero-embedded-texture .glb assets in public/assets/models/:
 - 21 named shared PBR materials (remapped by AssetLoader.ts to shared GPU textures)
 - Baked Vertex Color AO (COLOR_0) with ground contact, overhang/crevice darkening & ash dust
-- Consistent world-meter triplanar UVs (0.25-0.33 UV/m for architecture)
-- 3 articulated 24-bone Identity-Rest-Frame SkinnedMesh humanoids
+- Consistent world-meter triplanar UVs (0.28-0.34 UV/m for interstitial architecture & props)
+- 3 articulated 24-bone Identity-Rest-Frame SkinnedMesh humanoids with widened hip/clavicle weights
 - 5 socketed weapons with Grip_L, Muzzle_Point, Eject_Port, Mag_Pivot & animated parts
 - Heavy biomechanical Harvester & Stalker TriPod kits with sockets, vent flaps & clawed feet
-- 21+ enterable architectural kits, vehicles, industrial cover, clutter & interactive props
+- 45+ enterable architectural kits, interstitial street props, vehicles & grounded loot containers
 """
 import math
 import os
@@ -1270,9 +1270,10 @@ def build_building_warehouse_enterable():
     # --- Steel I-Beam Portal Frames, Roof Trusses, Skylight Purlins & Roll-up Hoods ---
     bm_st = bmesh.new()
     for bx in (-9.6, -4.8, 0.0, 4.8, 9.6):
-        # Side steel I-beam columns
-        for sy in (-hd + 0.42, hd - 0.42):
-            add_box_bm(bm_st, size=(0.34, 0.40, eave_z), loc=(bx, sy, eave_z * 0.5))
+        # Side steel I-beam columns (skip bx=0.0 so front/rear 5.0m cargo bays stay 100% clear!)
+        if abs(bx) > 2.5:
+            for sy in (-hd + 0.42, hd - 0.42):
+                add_box_bm(bm_st, size=(0.34, 0.40, eave_z), loc=(bx, sy, eave_z * 0.5))
         # Pitched rafters & horizontal tie-truss chord
         add_box_bm(bm_st, size=(0.24, D - 0.6, 0.28), loc=(bx, 0.0, eave_z + 0.05))
         for side in (-1.0, 1.0):
@@ -1979,7 +1980,7 @@ def build_concrete_barricade():
         (-0.24, 0.34), (-0.40, 0.14),
     ]
     # Split into 2 slightly chipped halves with a battle-scarred spalled concrete block beside it
-    add_prism_bm(bm_c, jersey_prof, 2.35, axis="X", loc=(-0.42, 0.0, 0.0))
+    add_prism_bm(bm_c, jersey_prof, 2.33, axis="X", loc=(-0.42, 0.0, 0.0))
     jersey_chipped = [
         (-0.40, 0.00), (0.40, 0.00),
         (0.40, 0.14), (0.24, 0.34),
@@ -2624,48 +2625,60 @@ def _add_humanoid_base_anatomy(
     sy = torso_scale_y
     ls = limb_scale
 
-    # --- 1. Sculpted 10-Ring Anatomical Torso (Pelvis -> Waist -> Chest -> Broad Shoulder Yoke -> Collar) ---
+    # --- 1. Sculpted 11-Ring Athletic Torso (Pelvis -> Higher Tapered Waist -> Sleek Chest -> Athletic Shoulder Yoke) ---
     torso_specs = [
-        (0.0, 0.00, 0.86, 0.165 * sx, 0.115 * sy),  # pelvic base
-        (0.0, 0.00, 0.94, 0.175 * sx, 0.125 * sy),  # hip belt line
-        (0.0, 0.00, 1.03, 0.162 * sx, 0.118 * sy),  # tapered waist
-        (0.0, -0.01, 1.13, 0.180 * sx, 0.130 * sy), # lower ribcage
-        (0.0, -0.015, 1.24, 0.208 * sx, 0.145 * sy),# mid chest
-        (0.0, -0.01, 1.34, 0.232 * sx, 0.142 * sy), # upper chest / lats
-        (0.0, 0.00, 1.41, 0.242 * sx, 0.126 * sy),  # shoulder yoke (overlaps UpperArm at +/-0.21!)
-        (0.0, 0.00, 1.46, 0.155 * sx, 0.105 * sy),  # trapezius / parka cowl base
-        (0.0, -0.01, 1.50, 0.095, 0.092),           # neck collar
+        (0.0, 0.00, 0.85, 0.150 * sx, 0.102 * sy),   # lower pelvic seat
+        (0.0, 0.00, 0.90, 0.158 * sx, 0.108 * sy),   # mid pelvis hip hinge ring
+        (0.0, 0.00, 0.95, 0.164 * sx, 0.113 * sy),   # hip belt line
+        (0.0, 0.00, 1.05, 0.148 * sx, 0.104 * sy),   # higher tapered athletic waist
+        (0.0, -0.008, 1.15, 0.164 * sx, 0.114 * sy), # lower ribcage
+        (0.0, -0.012, 1.24, 0.180 * sx, 0.123 * sy), # mid chest (~15% sleeker profile)
+        (0.0, -0.010, 1.31, 0.194 * sx, 0.122 * sy), # lower clavicle / armpit transition ring
+        (0.0, -0.006, 1.36, 0.204 * sx, 0.118 * sy), # upper lats / clavicle blend ring
+        (0.0, 0.00, 1.41, 0.210 * sx, 0.108 * sy),   # sleeker shoulder yoke (frees UpperArm silhouette!)
+        (0.0, 0.00, 1.46, 0.146 * sx, 0.098 * sy),   # trapezius / parka cowl base
+        (0.0, -0.008, 1.50, 0.092, 0.089),           # neck collar
     ]
-    v_torso = add_elliptical_loft_bm(bm, torso_specs, segs=14, cap_start=True, cap_end=True, mat_idx=0, squircle=0.45)
+    v_torso = add_elliptical_loft_bm(bm, torso_specs, segs=14, cap_start=True, cap_end=True, mat_idx=0, squircle=0.42)
 
     def torso_weight_fn(co: Vector):
         z = co.z
-        # Outer shoulder yoke corners smoothly pull toward Shoulder_L / Shoulder_R
-        if z > 1.33 and abs(co.x) > 0.15:
+        # Widened clavicle & shoulder-yoke cosine blend (z > 1.28, |x| > 0.12) for pinch-free across-chest arm pumps
+        if z > 1.28 and abs(co.x) > 0.12:
             sh = "Shoulder_L" if co.x > 0 else "Shoulder_R"
-            f = smoothstep(0.15, 0.23, abs(co.x)) * smoothstep(1.33, 1.41, z)
-            return {"Chest": 1.0 - f * 0.65, sh: f * 0.65}
-        if z >= 1.44:
+            ua = "UpperArm_L" if co.x > 0 else "UpperArm_R"
+            fx = cosine_blend(abs(co.x), 0.12, 0.212 * sx)
+            fz = cosine_blend(z, 1.28, 1.415)
+            f = fx * fz
+            w_ua = f * 0.16 * cosine_blend(abs(co.x), 0.165 * sx, 0.212 * sx)
+            w_sh = max(0.0, f * 0.62 - w_ua * 0.5)
+            return {"Chest": max(0.0, 1.0 - w_sh - w_ua), sh: w_sh, ua: w_ua}
+        if z >= 1.43:
             t = cosine_blend(z, 1.43, 1.50)
             return {"Chest": 1.0 - t, "Neck": t}
-        if z >= 1.15:
-            t = cosine_blend(z, 1.15, 1.28)
+        if z >= 1.14:
+            t = cosine_blend(z, 1.14, 1.28)
             return {"Spine": 1.0 - t, "Chest": t}
-        if z >= 0.99:
-            t = cosine_blend(z, 0.99, 1.11)
+        if z >= 0.98:
+            t = cosine_blend(z, 0.98, 1.11)
             return {"Pelvis": 1.0 - t, "Spine": t}
+        # Lateral lower-pelvis thigh follow cushion prevents hip crease on deep 55-deg sprint/crouch flexion
+        if z < 0.93 and abs(co.x) > 0.07:
+            th = "Thigh_L" if co.x > 0 else "Thigh_R"
+            ft = cosine_blend(0.93 - z, 0.0, 0.08) * cosine_blend(abs(co.x), 0.07, 0.152 * sx) * 0.22
+            return {"Pelvis": 1.0 - ft, th: ft}
         return {"Pelvis": 1.0}
 
     sb.assign_custom(v_torso, torso_weight_fn, tint=fabric_tint)
 
-    # Heavy tactical utility belt + buckle (rigid Pelvis)
+    # Tactical utility belt + buckle matched to sleeker hip line (rigid Pelvis)
     v_belt = add_elliptical_loft_bm(
         bm,
-        [(0.0, 0.0, 0.91, 0.184 * sx, 0.132 * sy), (0.0, 0.0, 0.98, 0.184 * sx, 0.132 * sy)],
-        segs=14, cap_start=True, cap_end=True, mat_idx=1, squircle=0.5,
+        [(0.0, 0.0, 0.915, 0.172 * sx, 0.120 * sy), (0.0, 0.0, 0.98, 0.172 * sx, 0.120 * sy)],
+        segs=14, cap_start=True, cap_end=True, mat_idx=1, squircle=0.48,
     )
     sb.assign_rigid(v_belt, "Pelvis", tint=gear_tint)
-    v_bkl = add_box_bm(bm, size=(0.085, 0.04, 0.065), loc=(0.0, -0.135 * sy, 0.945), bevel=0.008, mat_idx=1)
+    v_bkl = add_box_bm(bm, size=(0.078, 0.036, 0.060), loc=(0.0, -0.123 * sy, 0.948), bevel=0.008, mat_idx=1)
     sb.assign_rigid(v_bkl, "Pelvis", tint=(0.95, 0.95, 0.95))
 
     # --- 2. Sculpted Sleeves, Elbows & Gloved Hands (UpperArm -> Forearm -> Hand) ---
@@ -2673,36 +2686,31 @@ def _add_humanoid_base_anatomy(
     for side, sign_x in (("R", -1.0), ("L", 1.0)):
         ax = sign_x * 0.21
         arm_specs = [
-            (ax, 0.0, 0.85, 0.042 * ls, 0.040 * ls),   # wrist cuff
-            (ax, 0.0, 0.92, 0.048 * ls, 0.046 * ls),   # lower forearm
-            (ax, 0.0, 1.04, 0.056 * ls, 0.054 * ls),   # upper forearm
-            (ax, 0.0, 1.09, 0.058 * ls, 0.056 * ls),   # elbow lower loop
-            (ax, 0.0, 1.12, 0.060 * ls, 0.058 * ls),   # elbow center hinge
-            (ax, 0.0, 1.15, 0.059 * ls, 0.058 * ls),   # elbow upper loop
-            (ax, 0.0, 1.26, 0.066 * ls, 0.064 * ls),   # bicep fullness
-            (ax - sign_x * 0.01, 0.0, 1.37, 0.075 * ls, 0.072 * ls),  # deltoid shoulder cap
-            (ax - sign_x * 0.04, 0.0, 1.44, 0.062 * ls, 0.060 * ls),  # upper shoulder tuck into torso
+            (ax, 0.0, 0.85, 0.041 * ls, 0.039 * ls),                    # wrist cuff
+            (ax, 0.0, 0.92, 0.046 * ls, 0.044 * ls),                    # lower forearm
+            (ax, 0.0, 1.04, 0.054 * ls, 0.052 * ls),                    # upper forearm
+            (ax, 0.0, 1.09, 0.056 * ls, 0.054 * ls),                    # elbow lower loop
+            (ax, 0.0, 1.12, 0.058 * ls, 0.056 * ls),                    # elbow center hinge
+            (ax, 0.0, 1.15, 0.057 * ls, 0.056 * ls),                    # elbow upper loop
+            (ax, 0.0, 1.25, 0.063 * ls, 0.061 * ls),                    # bicep fullness
+            (ax - sign_x * 0.005, 0.0, 1.32, 0.067 * ls, 0.065 * ls),   # lower deltoid blend ring
+            (ax - sign_x * 0.014, 0.0, 1.38, 0.070 * ls, 0.068 * ls),   # deltoid shoulder cap
+            (ax - sign_x * 0.036, 0.0, 1.44, 0.058 * ls, 0.056 * ls),   # upper shoulder tuck into clavicle
         ]
         v_arm = add_elliptical_loft_bm(bm, arm_specs, segs=10, cap_start=True, cap_end=True, mat_idx=0)
-        sb.assign_vertical_chain(
-            v_arm,
-            [
-                (0.86, f"Hand_{side}"),
-                (0.95, f"Forearm_{side}"),
-                (1.12, f"UpperArm_{side}"),  # Wait: midpoint between Forearm & UpperArm MUST be at 1.12!
-            ],
-            blend_half=0.045,
-            tint=fabric_tint,
-        )
-        # Re-assign exact hinge-centered smooth weights for crisp elbow & shoulder bending!
+
+        # Exact hinge-centered widened cosine weights for crisp elbow & armpit/clavicle bending!
         def make_arm_w(s):
             def _fn(co: Vector):
                 z = co.z
-                if z >= 1.38:
-                    t = cosine_blend(z, 1.37, 1.45)
-                    return {f"UpperArm_{s}": 1.0 - t * 0.7, f"Shoulder_{s}": t * 0.7}
-                if z >= 1.07:
-                    t = cosine_blend(z, 1.07, 1.17)
+                if z >= 1.31:
+                    t = cosine_blend(z, 1.31, 1.44)
+                    tc = cosine_blend(z, 1.39, 1.45) * 0.18
+                    w_sh = t * 0.68
+                    w_ua = max(0.0, 1.0 - w_sh - tc)
+                    return {f"UpperArm_{s}": w_ua, f"Shoulder_{s}": w_sh, "Chest": tc}
+                if z >= 1.06:
+                    t = cosine_blend(z, 1.06, 1.18)
                     return {f"Forearm_{s}": 1.0 - t, f"UpperArm_{s}": t}
                 if z >= 0.84:
                     t = cosine_blend(z, 0.84, 0.90)
@@ -2712,13 +2720,13 @@ def _add_humanoid_base_anatomy(
         sb.assign_custom(v_arm, make_arm_w(side), tint=fabric_tint)
 
         # Sculpted Tactical Gloved Hand (rigid Hand_L / Hand_R)
-        v_hand = add_box_bm(bm, size=(0.052 * ls, 0.088 * ls, 0.095 * ls), loc=(ax, -0.01, 0.805), bevel=0.014, mat_idx=1)
+        v_hand = add_box_bm(bm, size=(0.050 * ls, 0.086 * ls, 0.094 * ls), loc=(ax, -0.01, 0.805), bevel=0.014, mat_idx=1)
         sb.assign_rigid(v_hand, f"Hand_{side}", tint=gear_tint)
         # Thumb knuckle silhouette
-        v_th = add_box_bm(bm, size=(0.032, 0.045, 0.042), loc=(ax - sign_x * 0.022, -0.048, 0.815), rot=(0.2, 0, 0), bevel=0.008, mat_idx=1)
+        v_th = add_box_bm(bm, size=(0.030, 0.044, 0.040), loc=(ax - sign_x * 0.022, -0.047, 0.815), rot=(0.2, 0, 0), bevel=0.008, mat_idx=1)
         sb.assign_rigid(v_th, f"Hand_{side}", tint=gear_tint)
-        # Sculpted elbow guard pad (rigid Forearm)
-        v_ep = add_sphere_bm(bm, radius=0.056 * ls, scale=(0.85, 0.72, 1.05), loc=(ax, 0.046 * ls, 1.11), segs=8, rings=6, mat_idx=1)
+        # Sleek elbow guard pad (rigid Forearm — clear silhouette for TPS elbow drive!)
+        v_ep = add_sphere_bm(bm, radius=0.052 * ls, scale=(0.84, 0.70, 1.04), loc=(ax, 0.044 * ls, 1.11), segs=8, rings=6, mat_idx=1)
         sb.assign_rigid(v_ep, f"Forearm_{side}", tint=gear_tint)
 
     # --- 3. Sculpted Trousers, Knees, Knee Pads & Lug-Sole Combat Boots ---
@@ -2726,26 +2734,32 @@ def _add_humanoid_base_anatomy(
     for side, sign_x in (("R", -1.0), ("L", 1.0)):
         lx = sign_x * 0.105
         leg_specs = [
-            (lx, 0.0, 0.11, 0.058 * ls, 0.062 * ls),   # bloused cuff above boot
-            (lx, 0.005, 0.24, 0.064 * ls, 0.068 * ls), # lower shin
-            (lx, 0.01, 0.36, 0.072 * ls, 0.076 * ls),  # calf fullness
-            (lx, 0.0, 0.45, 0.068 * ls, 0.072 * ls),   # knee lower loop
-            (lx, -0.005, 0.48, 0.070 * ls, 0.074 * ls),# knee hinge center
-            (lx, 0.0, 0.51, 0.072 * ls, 0.076 * ls),   # knee upper loop
-            (lx, 0.0, 0.68, 0.084 * ls, 0.088 * ls),   # mid thigh
-            (lx, 0.0, 0.84, 0.094 * ls, 0.096 * ls),   # upper thigh
-            (lx * 0.85, 0.0, 0.94, 0.092 * ls, 0.095 * ls), # hip socket overlap
+            (lx, 0.0, 0.11, 0.056 * ls, 0.060 * ls),          # bloused cuff above boot
+            (lx, 0.005, 0.24, 0.062 * ls, 0.066 * ls),        # lower shin
+            (lx, 0.01, 0.36, 0.070 * ls, 0.074 * ls),         # calf fullness
+            (lx, 0.0, 0.45, 0.066 * ls, 0.070 * ls),          # knee lower loop
+            (lx, -0.005, 0.48, 0.068 * ls, 0.072 * ls),       # knee hinge center
+            (lx, 0.0, 0.51, 0.070 * ls, 0.074 * ls),          # knee upper loop
+            (lx, 0.0, 0.66, 0.080 * ls, 0.084 * ls),          # mid thigh
+            (lx, 0.0, 0.79, 0.086 * ls, 0.089 * ls),          # upper thigh base of hip blend
+            (lx * 0.95, 0.0, 0.85, 0.089 * ls, 0.091 * ls),   # lower hip flexion ring
+            (lx * 0.90, 0.0, 0.90, 0.088 * ls, 0.090 * ls),   # hip joint center ring
+            (lx * 0.84, 0.0, 0.95, 0.085 * ls, 0.088 * ls),   # upper pelvic socket overlap
         ]
         v_leg = add_elliptical_loft_bm(bm, leg_specs, segs=10, cap_start=True, cap_end=True, mat_idx=0)
 
         def make_leg_w(s):
             def _fn(co: Vector):
                 z = co.z
-                if z >= 0.86:
-                    t = cosine_blend(z, 0.86, 0.94)
-                    return {f"Thigh_{s}": 1.0 - t * 0.6, "Pelvis": t * 0.6}
-                if z >= 0.43:
-                    t = cosine_blend(z, 0.43, 0.53)
+                # Widened hip/pelvis cosine blend (z ~ 0.80..0.95) for pinch-free 55-deg sprint & crouch flexion!
+                if z >= 0.80:
+                    t = cosine_blend(z, 0.80, 0.95)
+                    in_seam = 1.0 - smoothstep(0.03, 0.11, abs(co.x))
+                    pelvis_max = 0.54 + 0.14 * in_seam
+                    wp = t * pelvis_max
+                    return {f"Thigh_{s}": 1.0 - wp, "Pelvis": wp}
+                if z >= 0.42:
+                    t = cosine_blend(z, 0.42, 0.54)
                     return {f"Shin_{s}": 1.0 - t, f"Thigh_{s}": t}
                 if z >= 0.10:
                     t = cosine_blend(z, 0.10, 0.16)
@@ -2755,70 +2769,70 @@ def _add_humanoid_base_anatomy(
         sb.assign_custom(v_leg, make_leg_w(side), tint=trouser_tint)
 
         # Sculpted Tactical Knee Pad (rigid Shin)
-        v_kp = add_sphere_bm(bm, radius=0.066 * ls, scale=(0.95, 0.65, 1.12), loc=(lx, -0.068 * ls, 0.48), segs=8, rings=6, mat_idx=1)
+        v_kp = add_sphere_bm(bm, radius=0.063 * ls, scale=(0.94, 0.64, 1.10), loc=(lx, -0.065 * ls, 0.48), segs=8, rings=6, mat_idx=1)
         sb.assign_rigid(v_kp, f"Shin_{side}", tint=gear_tint)
 
         # Lug-Sole Combat Boot (exact sole at Z=0.00, toe pointing forward along -Y!)
-        v_boot_shaft = add_cylinder_bm(bm, 0.062 * ls, 0.066 * ls, 0.14, segs=10, loc=(lx, 0.0, 0.12), mat_idx=1)
-        v_boot_foot = add_box_bm(bm, size=(0.105 * ls, 0.245, 0.088), loc=(lx, -0.048, 0.044), bevel=0.022, mat_idx=1)
-        v_boot_toe = add_sphere_bm(bm, radius=0.052 * ls, scale=(0.95, 1.25, 0.72), loc=(lx, -0.145, 0.038), segs=8, rings=6, mat_idx=1)
+        v_boot_shaft = add_cylinder_bm(bm, 0.060 * ls, 0.064 * ls, 0.14, segs=10, loc=(lx, 0.0, 0.12), mat_idx=1)
+        v_boot_foot = add_box_bm(bm, size=(0.102 * ls, 0.242, 0.088), loc=(lx, -0.048, 0.044), bevel=0.022, mat_idx=1)
+        v_boot_toe = add_sphere_bm(bm, radius=0.050 * ls, scale=(0.95, 1.25, 0.72), loc=(lx, -0.144, 0.038), segs=8, rings=6, mat_idx=1)
         sb.assign_rigid(v_boot_shaft + v_boot_foot + v_boot_toe, f"Foot_{side}", tint=gear_tint)
 
     # --- 4. 3-Panel Split Waterproof Coat Tail / Poncho / Armored Tabard (CoatTail_B / L / R) ---
     # Each panel smoothly bridges waist (Pelvis) to flowing lower hem (CoatTail_*)!
     if coat_style == "vanguard":
         tail_tint = fabric_tint
-        # Rear split trench flap (CoatTail_B)
+        # Rear split trench flap (CoatTail_B, tucked cleanly to sleeker waist)
         b_rings = [
-            [Vector((-0.14, 0.115, 0.92)), Vector((0.0, 0.135, 0.92)), Vector((0.14, 0.115, 0.92)),
-             Vector((0.14, 0.095, 0.92)), Vector((0.0, 0.115, 0.92)), Vector((-0.14, 0.095, 0.92))],
-            [Vector((-0.18, 0.155, 0.72)), Vector((0.0, 0.175, 0.72)), Vector((0.18, 0.155, 0.72)),
-             Vector((0.18, 0.135, 0.72)), Vector((0.0, 0.155, 0.72)), Vector((-0.18, 0.135, 0.72))],
-            [Vector((-0.22, 0.195, 0.45)), Vector((0.0, 0.215, 0.43)), Vector((0.22, 0.195, 0.45)),
-             Vector((0.22, 0.175, 0.45)), Vector((0.0, 0.195, 0.43)), Vector((-0.22, 0.175, 0.45))],
+            [Vector((-0.132, 0.105, 0.92)), Vector((0.0, 0.122, 0.92)), Vector((0.132, 0.105, 0.92)),
+             Vector((0.132, 0.088, 0.92)), Vector((0.0, 0.105, 0.92)), Vector((-0.132, 0.088, 0.92))],
+            [Vector((-0.165, 0.142, 0.72)), Vector((0.0, 0.160, 0.72)), Vector((0.165, 0.142, 0.72)),
+             Vector((0.165, 0.124, 0.72)), Vector((0.0, 0.142, 0.72)), Vector((-0.165, 0.124, 0.72))],
+            [Vector((-0.195, 0.176, 0.46)), Vector((0.0, 0.194, 0.44)), Vector((0.195, 0.176, 0.46)),
+             Vector((0.195, 0.158, 0.46)), Vector((0.0, 0.176, 0.44)), Vector((-0.195, 0.158, 0.46))],
         ]
         vb = add_loft_rings_bm(bm, b_rings, cap_start=True, cap_end=True, mat_idx=0)
-        sb.assign_custom(vb, lambda co: {"CoatTail_B": cosine_blend(0.92 - co.z, 0.0, 0.15), "Pelvis": 1.0 - cosine_blend(0.92 - co.z, 0.0, 0.15)}, tint=tail_tint)
+        sb.assign_custom(vb, lambda co: {"CoatTail_B": cosine_blend(0.92 - co.z, 0.0, 0.18), "Pelvis": 1.0 - cosine_blend(0.92 - co.z, 0.0, 0.18)}, tint=tail_tint)
         # Left & Right side coat panels (CoatTail_L / CoatTail_R)
         for side, sgn in (("R", -1.0), ("L", 1.0)):
             s_rings = [
-                [Vector((sgn * 0.155, -0.075, 0.92)), Vector((sgn * 0.172, 0.02, 0.92)), Vector((sgn * 0.145, 0.11, 0.92)),
-                 Vector((sgn * 0.125, 0.11, 0.92)), Vector((sgn * 0.152, 0.02, 0.92)), Vector((sgn * 0.135, -0.075, 0.92))],
-                [Vector((sgn * 0.195, -0.07, 0.72)), Vector((sgn * 0.215, 0.03, 0.72)), Vector((sgn * 0.185, 0.14, 0.72)),
-                 Vector((sgn * 0.165, 0.14, 0.72)), Vector((sgn * 0.195, 0.03, 0.72)), Vector((sgn * 0.175, -0.07, 0.72))],
-                [Vector((sgn * 0.235, -0.055, 0.49)), Vector((sgn * 0.255, 0.04, 0.47)), Vector((sgn * 0.225, 0.17, 0.46)),
-                 Vector((sgn * 0.205, 0.17, 0.46)), Vector((sgn * 0.235, 0.04, 0.47)), Vector((sgn * 0.215, -0.055, 0.49))],
+                [Vector((sgn * 0.144, -0.068, 0.92)), Vector((sgn * 0.160, 0.02, 0.92)), Vector((sgn * 0.136, 0.102, 0.92)),
+                 Vector((sgn * 0.118, 0.102, 0.92)), Vector((sgn * 0.142, 0.02, 0.92)), Vector((sgn * 0.126, -0.068, 0.92))],
+                [Vector((sgn * 0.178, -0.062, 0.72)), Vector((sgn * 0.196, 0.03, 0.72)), Vector((sgn * 0.170, 0.128, 0.72)),
+                 Vector((sgn * 0.152, 0.128, 0.72)), Vector((sgn * 0.178, 0.03, 0.72)), Vector((sgn * 0.160, -0.062, 0.72))],
+                [Vector((sgn * 0.212, -0.050, 0.50)), Vector((sgn * 0.230, 0.04, 0.48)), Vector((sgn * 0.204, 0.155, 0.47)),
+                 Vector((sgn * 0.186, 0.155, 0.47)), Vector((sgn * 0.212, 0.04, 0.48)), Vector((sgn * 0.194, -0.050, 0.50))],
             ]
             vs = add_loft_rings_bm(bm, s_rings, cap_start=True, cap_end=True, mat_idx=0)
             sb.assign_custom(
                 vs,
-                lambda co, bn=f"CoatTail_{side}": {bn: cosine_blend(0.92 - co.z, 0.0, 0.15), "Pelvis": 1.0 - cosine_blend(0.92 - co.z, 0.0, 0.15)},
+                lambda co, bn=f"CoatTail_{side}": {bn: cosine_blend(0.92 - co.z, 0.0, 0.18), "Pelvis": 1.0 - cosine_blend(0.92 - co.z, 0.0, 0.18)},
                 tint=tail_tint,
             )
 
     elif coat_style == "ash_runner":
         # Tattered asymmetrical ragged poncho tails! Longer jagged left/rear hem, shredded right flap
         b_rings = [
-            [Vector((-0.14, 0.11, 0.93)), Vector((0.0, 0.13, 0.93)), Vector((0.15, 0.11, 0.93)),
-             Vector((0.15, 0.09, 0.93)), Vector((0.0, 0.11, 0.93)), Vector((-0.14, 0.09, 0.93))],
-            [Vector((-0.18, 0.15, 0.70)), Vector((0.02, 0.18, 0.68)), Vector((0.20, 0.15, 0.72)),
-             Vector((0.20, 0.13, 0.72)), Vector((0.02, 0.16, 0.68)), Vector((-0.18, 0.13, 0.70))],
-            [Vector((-0.20, 0.18, 0.52)), Vector((0.04, 0.22, 0.36)), Vector((0.24, 0.20, 0.46)),
-             Vector((0.24, 0.18, 0.46)), Vector((0.04, 0.20, 0.36)), Vector((-0.20, 0.16, 0.52))],
+            [Vector((-0.13, 0.10, 0.93)), Vector((0.0, 0.118, 0.93)), Vector((0.138, 0.10, 0.93)),
+             Vector((0.138, 0.082, 0.93)), Vector((0.0, 0.10, 0.93)), Vector((-0.13, 0.082, 0.93))],
+            [Vector((-0.165, 0.138, 0.70)), Vector((0.02, 0.165, 0.68)), Vector((0.182, 0.138, 0.72)),
+             Vector((0.182, 0.120, 0.72)), Vector((0.02, 0.147, 0.68)), Vector((-0.165, 0.120, 0.70))],
+            [Vector((-0.185, 0.165, 0.53)), Vector((0.035, 0.198, 0.38)), Vector((0.215, 0.182, 0.47)),
+             Vector((0.215, 0.164, 0.47)), Vector((0.035, 0.180, 0.38)), Vector((-0.185, 0.147, 0.53))],
         ]
         vb = add_loft_rings_bm(bm, b_rings, cap_start=True, cap_end=True, mat_idx=0)
-        sb.assign_custom(vb, lambda co: {"CoatTail_B": cosine_blend(0.93 - co.z, 0.0, 0.16), "Pelvis": 1.0 - cosine_blend(0.93 - co.z, 0.0, 0.16)}, tint=fabric_tint)
-        for side, sgn, drop in (("R", -1.0, 0.60), ("L", 1.0, 0.40)):
+        sb.assign_custom(vb, lambda co: {"CoatTail_B": cosine_blend(0.93 - co.z, 0.0, 0.18), "Pelvis": 1.0 - cosine_blend(0.93 - co.z, 0.0, 0.18)}, tint=fabric_tint)
+        for side, sgn, drop in (("R", -1.0, 0.60), ("L", 1.0, 0.42)):
             s_rings = [
-                [Vector((sgn * 0.15, -0.08, 0.93)), Vector((sgn * 0.17, 0.02, 0.93)), Vector((sgn * 0.14, 0.11, 0.93)),
-                 Vector((sgn * 0.12, 0.11, 0.93)), Vector((sgn * 0.15, 0.02, 0.93)), Vector((sgn * 0.13, -0.08, 0.93))],
-                [Vector((sgn * 0.21, -0.06, drop + 0.12)), Vector((sgn * 0.24, 0.04, drop)), Vector((sgn * 0.20, 0.15, drop + 0.08)),
-                 Vector((sgn * 0.18, 0.15, drop + 0.08)), Vector((sgn * 0.22, 0.04, drop)), Vector((sgn * 0.19, -0.06, drop + 0.12))],
+                [Vector((sgn * 0.138, -0.072, 0.93)), Vector((sgn * 0.156, 0.02, 0.93)), Vector((sgn * 0.128, 0.10, 0.93)),
+                 Vector((sgn * 0.110, 0.10, 0.93)), Vector((sgn * 0.138, 0.02, 0.93)), Vector((sgn * 0.120, -0.072, 0.93))],
+                [Vector((sgn * 0.192, -0.055, drop + 0.12)), Vector((sgn * 0.218, 0.04, drop)), Vector((sgn * 0.182, 0.138, drop + 0.08)),
+                 Vector((sgn * 0.164, 0.138, drop + 0.08)), Vector((sgn * 0.200, 0.04, drop)), Vector((sgn * 0.174, -0.055, drop + 0.12))],
             ]
             vs = add_loft_rings_bm(bm, s_rings, cap_start=True, cap_end=True, mat_idx=0)
             sb.assign_custom(
                 vs,
-                lambda co, bn=f"CoatTail_{side}": {bn: cosine_blend(0.93 - co.z, 0.0, 0.16), "Pelvis": 1.0 - cosine_blend(0.93 - co.z, 0.0, 0.16)},
+                lambda co, bn=f"CoatTail_{side}": {bn: cosine_blend(0.93 - co.z, 0.0, 0.18), "Pelvis": 1.0 - cosine_blend(0.93 - co.z, 0.0, 0.18)},
                 tint=fabric_tint,
             )
 
@@ -2826,21 +2840,21 @@ def _add_humanoid_base_anatomy(
         # Deep crimson armored battle tabard (rear + front-low) & riveted armored thigh tassets!
         crimson_tabard = (0.86, 0.20, 0.18)
         b_rings = [
-            [Vector((-0.14, 0.13, 0.92)), Vector((0.0, 0.15, 0.92)), Vector((0.14, 0.13, 0.92)),
-             Vector((0.14, 0.105, 0.92)), Vector((0.0, 0.125, 0.92)), Vector((-0.14, 0.105, 0.92))],
-            [Vector((-0.16, 0.16, 0.66)), Vector((0.0, 0.18, 0.66)), Vector((0.16, 0.16, 0.66)),
-             Vector((0.16, 0.135, 0.66)), Vector((0.0, 0.155, 0.66)), Vector((-0.16, 0.135, 0.66))],
-            [Vector((-0.14, 0.18, 0.38)), Vector((0.0, 0.19, 0.34)), Vector((0.14, 0.18, 0.38)),
-             Vector((0.14, 0.155, 0.38)), Vector((0.0, 0.165, 0.34)), Vector((-0.14, 0.155, 0.38))],
+            [Vector((-0.132, 0.118, 0.92)), Vector((0.0, 0.136, 0.92)), Vector((0.132, 0.118, 0.92)),
+             Vector((0.132, 0.095, 0.92)), Vector((0.0, 0.114, 0.92)), Vector((-0.132, 0.095, 0.92))],
+            [Vector((-0.15, 0.146, 0.66)), Vector((0.0, 0.165, 0.66)), Vector((0.15, 0.146, 0.66)),
+             Vector((0.15, 0.124, 0.66)), Vector((0.0, 0.142, 0.66)), Vector((-0.15, 0.124, 0.66))],
+            [Vector((-0.135, 0.165, 0.39)), Vector((0.0, 0.175, 0.35)), Vector((0.135, 0.165, 0.39)),
+             Vector((0.135, 0.142, 0.39)), Vector((0.0, 0.152, 0.35)), Vector((-0.135, 0.142, 0.39))],
         ]
         vb = add_loft_rings_bm(bm, b_rings, cap_start=True, cap_end=True, mat_idx=0)
-        sb.assign_custom(vb, lambda co: {"CoatTail_B": cosine_blend(0.92 - co.z, 0.0, 0.14), "Pelvis": 1.0 - cosine_blend(0.92 - co.z, 0.0, 0.14)}, tint=crimson_tabard)
+        sb.assign_custom(vb, lambda co: {"CoatTail_B": cosine_blend(0.92 - co.z, 0.0, 0.16), "Pelvis": 1.0 - cosine_blend(0.92 - co.z, 0.0, 0.16)}, tint=crimson_tabard)
         # Side heavy armored hip tasset plates (CoatTail_L / CoatTail_R)
         for side, sgn in (("R", -1.0), ("L", 1.0)):
-            vt = add_box_bm(bm, size=(0.045, 0.22, 0.34), loc=(sgn * 0.205, 0.01, 0.75), rot=(0, -sgn * 0.16, 0), bevel=0.012, mat_idx=1)
+            vt = add_box_bm(bm, size=(0.040, 0.20, 0.32), loc=(sgn * 0.192, 0.01, 0.75), rot=(0, -sgn * 0.15, 0), bevel=0.012, mat_idx=1)
             sb.assign_custom(
                 vt,
-                lambda co, bn=f"CoatTail_{side}": {bn: cosine_blend(0.92 - co.z, 0.0, 0.12), "Pelvis": 1.0 - cosine_blend(0.92 - co.z, 0.0, 0.12)},
+                lambda co, bn=f"CoatTail_{side}": {bn: cosine_blend(0.92 - co.z, 0.0, 0.15), "Pelvis": 1.0 - cosine_blend(0.92 - co.z, 0.0, 0.15)},
                 tint=gear_tint,
             )
 
@@ -2868,80 +2882,79 @@ def build_survivor_character():
     # --- Sculpted Hooded Rain-Parka Head + Dual-Filter Respirator + Cyan Panoramic Visor (rigid Head) ---
     # Deep draped parka hood framing head (crown at Z=1.80m!)
     hood_specs = [
-        (0.0, 0.01, 1.48, 0.125, 0.130),
-        (0.0, 0.015, 1.56, 0.148, 0.155),
-        (0.0, 0.01, 1.66, 0.154, 0.162),
-        (0.0, 0.015, 1.75, 0.132, 0.144),
-        (0.0, 0.025, 1.81, 0.068, 0.075),
+        (0.0, 0.01, 1.48, 0.120, 0.125),
+        (0.0, 0.015, 1.56, 0.144, 0.150),
+        (0.0, 0.01, 1.66, 0.150, 0.158),
+        (0.0, 0.015, 1.75, 0.128, 0.140),
+        (0.0, 0.025, 1.81, 0.066, 0.072),
     ]
     v_hood = add_elliptical_loft_bm(bm, hood_specs, segs=14, cap_start=True, cap_end=True, mat_idx=0, squircle=0.25)
     sb.assign_rigid(v_hood, "Head", tint=parka_tint)
 
     # Forward brow hood peak & draped scarf cowl collar
-    v_peak = add_box_bm(bm, size=(0.24, 0.12, 0.045), loc=(0.0, -0.11, 1.73), rot=(0.22, 0, 0), bevel=0.015, mat_idx=0)
+    v_peak = add_box_bm(bm, size=(0.23, 0.115, 0.042), loc=(0.0, -0.108, 1.73), rot=(0.22, 0, 0), bevel=0.014, mat_idx=0)
     sb.assign_rigid(v_peak, "Head", tint=parka_tint)
 
     # Respirator half-mask + dual angled circular filter canisters (cheek left/right!)
-    v_mask = add_sphere_bm(bm, radius=0.102, scale=(0.95, 1.05, 0.92), loc=(0.0, -0.075, 1.60), segs=12, rings=8, mat_idx=1)
-    v_fl = add_cylinder_bm(bm, 0.036, 0.036, 0.055, segs=10, loc=(0.072, -0.145, 1.565), rot=(1.35, 0, -0.45), mat_idx=1)
-    v_fr = add_cylinder_bm(bm, 0.036, 0.036, 0.055, segs=10, loc=(-0.072, -0.145, 1.565), rot=(1.35, 0, 0.45), mat_idx=1)
+    v_mask = add_sphere_bm(bm, radius=0.098, scale=(0.95, 1.05, 0.92), loc=(0.0, -0.074, 1.60), segs=12, rings=8, mat_idx=1)
+    v_fl = add_cylinder_bm(bm, 0.034, 0.034, 0.052, segs=10, loc=(0.070, -0.142, 1.565), rot=(1.35, 0, -0.45), mat_idx=1)
+    v_fr = add_cylinder_bm(bm, 0.034, 0.034, 0.052, segs=10, loc=(-0.070, -0.142, 1.565), rot=(1.35, 0, 0.45), mat_idx=1)
     sb.assign_rigid(v_mask + v_fl + v_fr, "Head", tint=gear_tint)
 
     # Recessed Panoramic Cyan Visor (pbr_emissive_visor, mat_idx=2)
-    v_vis = add_sphere_bm(bm, radius=0.095, scale=(1.12, 0.62, 0.48), loc=(0.0, -0.128, 1.648), segs=12, rings=6, mat_idx=2)
+    v_vis = add_sphere_bm(bm, radius=0.092, scale=(1.12, 0.62, 0.48), loc=(0.0, -0.125, 1.648), segs=12, rings=6, mat_idx=2)
     sb.assign_rigid(v_vis, "Head", tint=(1.0, 1.0, 1.0))
 
-    # --- Layered Tactical Chest Rig w/ 3 Mag Pouches & Shoulder Radio Mic (rigid Chest) ---
-    v_rig = add_box_bm(bm, size=(0.35, 0.06, 0.25), loc=(0.0, -0.145, 1.24), bevel=0.018, mat_idx=1)
+    # --- Sleek Low-Profile Tactical Chest Rig w/ 3 Mag Pouches & Shoulder Radio Mic (~17% trimmer!) ---
+    v_rig = add_box_bm(bm, size=(0.292, 0.048, 0.215), loc=(0.0, -0.124, 1.245), bevel=0.015, mat_idx=1)
     v_pouches = []
-    for px in (-0.11, 0.0, 0.11):
-        v_pouches.extend(add_box_bm(bm, size=(0.082, 0.062, 0.155), loc=(px, -0.185, 1.19), bevel=0.012, mat_idx=1))
+    for px in (-0.092, 0.0, 0.092):
+        v_pouches.extend(add_box_bm(bm, size=(0.068, 0.048, 0.135), loc=(px, -0.156, 1.20), bevel=0.010, mat_idx=1))
     # Shoulder tactical radio PTT mic on left collarbone (+X)
-    v_mic = add_box_bm(bm, size=(0.048, 0.042, 0.072), loc=(0.125, -0.14, 1.38), bevel=0.008, mat_idx=1)
-    # Shoulder rig straps wrapping over chest
-    for sx in (-0.11, 0.11):
-        v_pouches.extend(add_box_bm(bm, size=(0.055, 0.24, 0.032), loc=(sx, 0.0, 1.435), bevel=0.008, mat_idx=1))
+    v_mic = add_box_bm(bm, size=(0.042, 0.036, 0.065), loc=(0.112, -0.118, 1.38), bevel=0.007, mat_idx=1)
+    # Low-profile shoulder rig straps wrapping over chest (clear of deltoid silhouette!)
+    for sx in (-0.095, 0.095):
+        v_pouches.extend(add_box_bm(bm, size=(0.046, 0.205, 0.026), loc=(sx, 0.0, 1.425), bevel=0.007, mat_idx=1))
     sb.assign_rigid(v_rig + v_pouches + v_mic, "Chest", tint=gear_tint)
 
-    # --- Compact Hard-Shell Tactical Backpack + Flexible Whip Antenna + Emerald Status LED (rigid Backpack_Bone) ---
-    v_bp = add_box_bm(bm, size=(0.30, 0.18, 0.40), loc=(0.0, 0.215, 1.26), bevel=0.035, mat_idx=1)
-    v_bp2 = add_box_bm(bm, size=(0.24, 0.09, 0.18), loc=(0.0, 0.305, 1.18), bevel=0.02, mat_idx=0)
-    # Rolled sleeping tarp / bedroll strapped under pack
-    v_roll = add_cylinder_bm(bm, 0.052, 0.052, 0.30, segs=10, loc=(0.0, 0.22, 1.03), rot=(0, math.pi * 0.5, 0), mat_idx=0)
+    # --- Sleeker Athletic Survivalist Backpack (~17% slimmer so upper arms & elbow drive read cleanly in TPS!) ---
+    v_bp = add_box_bm(bm, size=(0.252, 0.146, 0.355), loc=(0.0, 0.180, 1.265), bevel=0.030, mat_idx=1)
+    v_bp2 = add_box_bm(bm, size=(0.202, 0.072, 0.155), loc=(0.0, 0.256, 1.19), bevel=0.018, mat_idx=0)
+    # Compact rolled tarp strapped neatly under pack
+    v_roll = add_cylinder_bm(bm, 0.044, 0.044, 0.255, segs=10, loc=(0.0, 0.186, 1.055), rot=(0, math.pi * 0.5, 0), mat_idx=0)
     # Flexible radio whip antenna curving slightly back
     v_ant = add_tube_path_bm(
         bm,
-        [Vector((0.115, 0.23, 1.44)), Vector((0.12, 0.24, 1.68)), Vector((0.13, 0.27, 1.92))],
-        [0.011, 0.007, 0.004],
+        [Vector((0.098, 0.195, 1.43)), Vector((0.104, 0.21, 1.66)), Vector((0.114, 0.24, 1.89))],
+        [0.010, 0.0065, 0.0038],
         segs=6, mat_idx=1,
     )
     sb.assign_rigid(v_bp + v_bp2 + v_roll + v_ant, "Backpack_Bone", tint=gear_tint)
 
     # Pulsing Emerald Status LED on top-left corner of backpack (mat_idx=3)
-    v_led = add_box_bm(bm, size=(0.042, 0.03, 0.032), loc=(-0.10, 0.31, 1.40), bevel=0.005, mat_idx=3)
+    v_led = add_box_bm(bm, size=(0.038, 0.026, 0.028), loc=(-0.085, 0.256, 1.39), bevel=0.005, mat_idx=3)
     sb.assign_rigid(v_led, "Backpack_Bone", tint=(1.0, 1.0, 1.0))
 
     sb.build_object("Survivor_Mesh", arm, uv_scale=0.95)
 
-    # --- Toggleable Skinned Child Mesh: Armor_Plates_T2 (Ballistic Plate Carrier + Bicep Guards) ---
+    # --- Toggleable Skinned Child Mesh: Armor_Plates_T2 (Sleek Fitted Plate Carrier + Bicep Guards) ---
     sb2 = SkinnedMeshBuilder(["pbr_dark_alloy", "pbr_gunmetal"])
-    v_cf = add_box_bm(sb2.bm, size=(0.33, 0.055, 0.31), loc=(0.0, -0.158, 1.27), bevel=0.018, mat_idx=1)
-    v_cb = add_box_bm(sb2.bm, size=(0.31, 0.045, 0.28), loc=(0.0, 0.145, 1.27), bevel=0.016, mat_idx=1)
+    v_cf = add_box_bm(sb2.bm, size=(0.288, 0.046, 0.28), loc=(0.0, -0.136, 1.27), bevel=0.016, mat_idx=1)
+    v_cb = add_box_bm(sb2.bm, size=(0.272, 0.038, 0.25), loc=(0.0, 0.125, 1.27), bevel=0.014, mat_idx=1)
     sb2.assign_rigid(v_cf + v_cb, "Chest", tint=(0.88, 0.90, 0.94))
     for side, sgn in (("R", -1.0), ("L", 1.0)):
-        vb = add_box_bm(sb2.bm, size=(0.045, 0.13, 0.16), loc=(sgn * 0.275, 0.0, 1.32), rot=(0, -sgn * 0.12, 0), bevel=0.014, mat_idx=0)
+        vb = add_box_bm(sb2.bm, size=(0.040, 0.115, 0.145), loc=(sgn * 0.262, 0.0, 1.32), rot=(0, -sgn * 0.12, 0), bevel=0.012, mat_idx=0)
         sb2.assign_rigid(vb, f"UpperArm_{side}", tint=(0.86, 0.88, 0.92))
     sb2.build_object("Armor_Plates_T2", arm, uv_scale=1.0, ground_ao=False)
 
-    # --- Toggleable Skinned Child Mesh: Armor_Carapace_T3 (Heavy Carapace Pauldrons + Throat Gorget) ---
+    # --- Toggleable Skinned Child Mesh: Armor_Carapace_T3 (Fitted Carapace Pauldrons + Throat Gorget) ---
     sb3 = SkinnedMeshBuilder(["pbr_carapace", "pbr_emissive_cyan"])
-    # Armored throat gorget collar & sculpted pectoral carapace plate
-    v_gor = add_cylinder_bm(sb3.bm, 0.145, 0.125, 0.085, segs=10, loc=(0.0, -0.02, 1.465), mat_idx=0)
-    v_pec = add_box_bm(sb3.bm, size=(0.38, 0.075, 0.24), loc=(0.0, -0.175, 1.30), rot=(-0.12, 0, 0), bevel=0.025, mat_idx=0)
-    v_strip = add_box_bm(sb3.bm, size=(0.14, 0.02, 0.022), loc=(0.0, -0.215, 1.34), mat_idx=1)
+    v_gor = add_cylinder_bm(sb3.bm, 0.136, 0.118, 0.080, segs=10, loc=(0.0, -0.018, 1.465), mat_idx=0)
+    v_pec = add_box_bm(sb3.bm, size=(0.33, 0.064, 0.22), loc=(0.0, -0.152, 1.30), rot=(-0.12, 0, 0), bevel=0.022, mat_idx=0)
+    v_strip = add_box_bm(sb3.bm, size=(0.125, 0.018, 0.020), loc=(0.0, -0.186, 1.335), mat_idx=1)
     sb3.assign_rigid(v_gor + v_pec + v_strip, "Chest", tint=(1.0, 1.0, 1.0))
     for side, sgn in (("R", -1.0), ("L", 1.0)):
-        vp = add_sphere_bm(sb3.bm, radius=0.135, scale=(0.85, 1.08, 0.85), loc=(sgn * 0.26, 0.0, 1.40), rot=(0, -sgn * 0.28, 0), segs=10, rings=7, mat_idx=0)
+        vp = add_sphere_bm(sb3.bm, radius=0.118, scale=(0.84, 1.05, 0.84), loc=(sgn * 0.248, 0.0, 1.395), rot=(0, -sgn * 0.26, 0), segs=10, rings=7, mat_idx=0)
         sb3.assign_rigid(vp, f"UpperArm_{side}", tint=(1.0, 1.0, 1.0))
     sb3.build_object("Armor_Carapace_T3", arm, uv_scale=1.0, ground_ao=False)
 
@@ -2964,70 +2977,76 @@ def build_rival_ash_runner():
     trouser_tint = (0.52, 0.48, 0.44)
     gear_tint = (0.84, 0.80, 0.76)
 
-    # Leaner narrower silhouette (0.93x shoulders & limbs)
+    # Leaner athletic scavenger silhouette (0.92x shoulders & limbs)
     _add_humanoid_base_anatomy(
-        sb, torso_scale_x=0.92, torso_scale_y=0.94, limb_scale=0.93,
+        sb, torso_scale_x=0.92, torso_scale_y=0.93, limb_scale=0.92,
         fabric_tint=poncho_tint, trouser_tint=trouser_tint, gear_tint=gear_tint, coat_style="ash_runner",
     )
 
-    # --- Asymmetrical Draped Poncho Cape Over Shoulders (Chest) ---
+    # --- Sleeker Draped Poncho Cape Over Shoulders (smoothly weighted across Chest + Shoulders + UpperArms) ---
     p_specs = [
-        (0.02, 0.00, 1.15, 0.24, 0.17),
-        (0.01, 0.00, 1.32, 0.26, 0.16),
-        (0.00, 0.00, 1.45, 0.17, 0.13),
+        (0.015, 0.00, 1.16, 0.205, 0.144),
+        (0.008, 0.00, 1.32, 0.222, 0.138),
+        (0.000, 0.00, 1.45, 0.152, 0.114),
     ]
     v_poncho = add_elliptical_loft_bm(bm, p_specs, segs=12, cap_start=False, cap_end=True, mat_idx=0)
-    sb.assign_custom(
-        v_poncho,
-        lambda co: {"Chest": 0.75, "Shoulder_L": 0.25} if co.x > 0.12 else ({"Chest": 0.75, "Shoulder_R": 0.25} if co.x < -0.12 else {"Chest": 1.0}),
-        tint=poncho_tint,
-    )
+
+    def poncho_weight_fn(co: Vector):
+        ax = abs(co.x)
+        if ax > 0.10:
+            sh = "Shoulder_L" if co.x > 0 else "Shoulder_R"
+            ua = "UpperArm_L" if co.x > 0 else "UpperArm_R"
+            t = cosine_blend(ax, 0.10, 0.22)
+            return {"Chest": 1.0 - t * 0.58, sh: t * 0.42, ua: t * 0.16}
+        return {"Chest": 1.0}
+
+    sb.assign_custom(v_poncho, poncho_weight_fn, tint=poncho_tint)
 
     # --- Scavenger Hood + Twin-Eye Glowing Amber Gas Mask + Corrugated Hose to Hip Filter ---
     hood_specs = [
-        (0.0, 0.01, 1.49, 0.115, 0.120),
-        (0.0, 0.015, 1.59, 0.136, 0.144),
-        (0.0, 0.02, 1.71, 0.128, 0.138),
-        (0.0, 0.04, 1.79, 0.065, 0.085),
+        (0.0, 0.01, 1.49, 0.112, 0.118),
+        (0.0, 0.015, 1.59, 0.134, 0.142),
+        (0.0, 0.02, 1.71, 0.125, 0.135),
+        (0.0, 0.04, 1.79, 0.062, 0.082),
     ]
     v_h = add_elliptical_loft_bm(bm, hood_specs, segs=12, cap_start=True, cap_end=True, mat_idx=0)
-    v_snout = add_cylinder_bm(bm, 0.046, 0.036, 0.11, segs=10, loc=(0.0, -0.125, 1.57), rot=(1.22, 0, 0), mat_idx=1)
+    v_snout = add_cylinder_bm(bm, 0.044, 0.034, 0.105, segs=10, loc=(0.0, -0.122, 1.57), rot=(1.22, 0, 0), mat_idx=1)
     # Twin circular gas mask goggles (left & right eyes!)
-    v_el = add_cylinder_bm(bm, 0.032, 0.032, 0.03, segs=10, loc=(0.046, -0.128, 1.645), rot=(math.pi * 0.5, 0, -0.22), mat_idx=2)
-    v_er = add_cylinder_bm(bm, 0.032, 0.032, 0.03, segs=10, loc=(-0.046, -0.128, 1.645), rot=(math.pi * 0.5, 0, 0.22), mat_idx=2)
+    v_el = add_cylinder_bm(bm, 0.031, 0.031, 0.03, segs=10, loc=(0.045, -0.125, 1.645), rot=(math.pi * 0.5, 0, -0.22), mat_idx=2)
+    v_er = add_cylinder_bm(bm, 0.031, 0.031, 0.03, segs=10, loc=(-0.045, -0.125, 1.645), rot=(math.pi * 0.5, 0, 0.22), mat_idx=2)
     sb.assign_rigid(v_h + v_snout + v_el + v_er, "Head", tint=poncho_tint)
     sb.assign_rigid(v_el + v_er, "Head", tint=(1.0, 1.0, 1.0))
 
     # Looped corrugated gas-mask breathing hose curving from mask snout down across chest to hip filter canister!
     hose_pts = [
-        Vector((0.0, -0.155, 1.54)),
-        Vector((-0.07, -0.185, 1.42)),
-        Vector((-0.14, -0.17, 1.24)),
-        Vector((-0.18, -0.11, 1.04)),
-        Vector((-0.19, -0.02, 0.93)),
+        Vector((0.0, -0.150, 1.54)),
+        Vector((-0.065, -0.165, 1.42)),
+        Vector((-0.125, -0.148, 1.24)),
+        Vector((-0.162, -0.098, 1.04)),
+        Vector((-0.175, -0.02, 0.93)),
     ]
-    v_hose = add_tube_path_bm(bm, hose_pts, [0.021, 0.021, 0.021, 0.021, 0.021], segs=6, mat_idx=1)
+    v_hose = add_tube_path_bm(bm, hose_pts, [0.019, 0.019, 0.019, 0.019, 0.019], segs=6, mat_idx=1)
     sb.assign_vertical_chain(v_hose, [(0.95, "Pelvis"), (1.25, "Chest"), (1.55, "Head")], blend_half=0.08, tint=gear_tint)
-    v_can = add_cylinder_bm(bm, 0.055, 0.055, 0.14, segs=10, loc=(-0.20, 0.0, 0.90), mat_idx=3)
+    v_can = add_cylinder_bm(bm, 0.050, 0.050, 0.13, segs=10, loc=(-0.185, 0.0, 0.90), mat_idx=3)
     sb.assign_rigid(v_can, "Pelvis", tint=gear_tint)
 
-    # Scavenged Tire-Tread Shoulder Pad on Left Arm (+X, UpperArm_L)
-    v_tire = add_cylinder_bm(bm, 0.125, 0.115, 0.15, segs=10, loc=(0.245, 0.0, 1.38), rot=(0, 0.45, 0), mat_idx=1)
+    # Scavenged Tire-Tread Shoulder Pad on Left Arm (+X, UpperArm_L — trimmed ~15% for clean arm silhouette)
+    v_tire = add_cylinder_bm(bm, 0.106, 0.098, 0.132, segs=10, loc=(0.232, 0.0, 1.38), rot=(0, 0.45, 0), mat_idx=1)
     sb.assign_rigid(v_tire, "UpperArm_L", tint=(0.65, 0.65, 0.68))
 
     # Diagonal scavenged bandolier strap across chest
-    v_band = add_box_bm(bm, size=(0.06, 0.28, 0.44), loc=(0.0, 0.0, 1.24), rot=(0, 0.58, 0), bevel=0.01, mat_idx=3)
+    v_band = add_box_bm(bm, size=(0.052, 0.242, 0.39), loc=(0.0, 0.0, 1.24), rot=(0, 0.58, 0), bevel=0.009, mat_idx=3)
     sb.assign_rigid(v_band, "Chest", tint=gear_tint)
 
-    # Lopsided overstuffed scavenger rucksack + diagonal strapped bedroll (Backpack_Bone)
-    v_pk = add_box_bm(bm, size=(0.30, 0.22, 0.44), loc=(0.03, 0.22, 1.23), rot=(0.05, -0.14, 0.08), bevel=0.05, mat_idx=0)
-    v_bed = add_cylinder_bm(bm, 0.075, 0.075, 0.42, segs=10, loc=(-0.02, 0.24, 1.46), rot=(0.1, 1.32, 0.15), mat_idx=0)
-    v_tin = add_cylinder_bm(bm, 0.048, 0.048, 0.14, segs=8, loc=(0.17, 0.22, 1.12), mat_idx=3)
+    # Sleeker scavenger rucksack + diagonal strapped bedroll (~16% trimmer, Backpack_Bone)
+    v_pk = add_box_bm(bm, size=(0.252, 0.178, 0.38), loc=(0.024, 0.184, 1.235), rot=(0.05, -0.14, 0.08), bevel=0.042, mat_idx=0)
+    v_bed = add_cylinder_bm(bm, 0.062, 0.062, 0.355, segs=10, loc=(-0.018, 0.202, 1.44), rot=(0.1, 1.32, 0.15), mat_idx=0)
+    v_tin = add_cylinder_bm(bm, 0.042, 0.042, 0.125, segs=8, loc=(0.148, 0.186, 1.13), mat_idx=3)
     sb.assign_rigid(v_pk + v_bed + v_tin, "Backpack_Bone", tint=(0.78, 0.72, 0.62))
 
     # Wrapped cloth shin gaiters (Shin_L / Shin_R)
     for side, sgn in (("R", -1.0), ("L", 1.0)):
-        vg = add_cylinder_bm(bm, 0.072, 0.078, 0.22, segs=10, loc=(sgn * 0.105, 0.0, 0.24), mat_idx=0)
+        vg = add_cylinder_bm(bm, 0.068, 0.074, 0.21, segs=10, loc=(sgn * 0.105, 0.0, 0.24), mat_idx=0)
         sb.assign_rigid(vg, f"Shin_{side}", tint=(0.82, 0.72, 0.58))
 
     sb.build_object("AshRunner_Mesh", arm, uv_scale=0.95)
@@ -3035,8 +3054,8 @@ def build_rival_ash_runner():
 
 
 # ------------------------------------------------------------------------------
-# 28. RIVAL IRON CHOIR (Hulking broad-shouldered Zealot — enclosed gothic ballistic helm,
-#     crimson T-slit visor, massive pauldrons, cuirass, crimson tabard, box ammo pack)
+# 28. RIVAL IRON CHOIR (Broad-shouldered Armored Zealot — enclosed gothic ballistic helm,
+#     crimson T-slit visor, fitted pauldrons, cuirass, crimson tabard, box ammo pack)
 # ------------------------------------------------------------------------------
 def build_rival_iron_choir():
     clear_scene()
@@ -3050,55 +3069,53 @@ def build_rival_iron_choir():
     trouser_tint = (0.44, 0.44, 0.46)
     armor_tint = (0.86, 0.88, 0.92)
 
-    # Broad hulking zealot base proportions (1.14x shoulders, 1.12x thick limbs!)
+    # Powerful armored zealot proportions (1.09x shoulders, 1.07x limbs — imposing yet athletic!)
     _add_humanoid_base_anatomy(
-        sb, torso_scale_x=1.14, torso_scale_y=1.12, limb_scale=1.12,
+        sb, torso_scale_x=1.09, torso_scale_y=1.07, limb_scale=1.07,
         fabric_tint=cloth_tint, trouser_tint=trouser_tint, gear_tint=armor_tint, coat_style="iron_choir",
     )
 
     # --- Enclosed Angular Gothic Ballistic Helm + Welded Rebar Crown Crest + Crimson T-Slit Visor (Head) ---
     helm_specs = [
-        (0.0, 0.00, 1.48, 0.125, 0.135),
-        (0.0, -0.01, 1.58, 0.145, 0.158),
-        (0.0, 0.00, 1.70, 0.142, 0.155),
-        (0.0, 0.01, 1.80, 0.110, 0.125),
-        (0.0, 0.015, 1.85, 0.045, 0.055),  # gothic peaked helm apex!
+        (0.0, 0.00, 1.48, 0.122, 0.132),
+        (0.0, -0.01, 1.58, 0.142, 0.154),
+        (0.0, 0.00, 1.70, 0.138, 0.150),
+        (0.0, 0.01, 1.80, 0.106, 0.122),
+        (0.0, 0.015, 1.85, 0.044, 0.054),  # gothic peaked helm apex!
     ]
     v_helm = add_elliptical_loft_bm(bm, helm_specs, segs=8, cap_start=True, cap_end=True, mat_idx=1, squircle=0.45)
     # Angular armored chin/jaw faceplate & gothic median brow ridge
-    v_jaw = add_box_bm(bm, size=(0.20, 0.13, 0.14), loc=(0.0, -0.095, 1.56), bevel=0.02, mat_idx=1)
-    v_crest = add_box_bm(bm, size=(0.036, 0.25, 0.09), loc=(0.0, 0.0, 1.83), bevel=0.008, mat_idx=3)
+    v_jaw = add_box_bm(bm, size=(0.195, 0.126, 0.136), loc=(0.0, -0.094, 1.56), bevel=0.02, mat_idx=1)
+    v_crest = add_box_bm(bm, size=(0.034, 0.24, 0.088), loc=(0.0, 0.0, 1.83), bevel=0.008, mat_idx=3)
     sb.assign_rigid(v_helm + v_jaw + v_crest, "Head", tint=armor_tint)
 
     # Iconic Glowing Crimson T-Slit Visor (horizontal brow slit + vertical nose slit, mat_idx=2)
-    v_th = add_box_bm(bm, size=(0.175, 0.032, 0.030), loc=(0.0, -0.155, 1.665), bevel=0.004, mat_idx=2)
-    v_tv = add_box_bm(bm, size=(0.028, 0.035, 0.115), loc=(0.0, -0.158, 1.615), bevel=0.004, mat_idx=2)
+    v_th = add_box_bm(bm, size=(0.172, 0.032, 0.030), loc=(0.0, -0.152, 1.665), bevel=0.004, mat_idx=2)
+    v_tv = add_box_bm(bm, size=(0.028, 0.035, 0.112), loc=(0.0, -0.155, 1.615), bevel=0.004, mat_idx=2)
     sb.assign_rigid(v_th + v_tv, "Head", tint=(1.0, 1.0, 1.0))
 
-    # --- Thick Bolted Chest Cuirass + Welded Rebar Collar Gorget + Armored Groin Tasset ---
-    v_cuir_f = add_box_bm(bm, size=(0.43, 0.12, 0.36), loc=(0.0, -0.145, 1.27), rot=(-0.10, 0, 0), bevel=0.03, mat_idx=1)
-    v_cuir_b = add_box_bm(bm, size=(0.40, 0.10, 0.36), loc=(0.0, 0.135, 1.28), bevel=0.025, mat_idx=1)
+    # --- Fitted Bolted Chest Cuirass + Welded Rebar Collar Gorget + Armored Groin Tasset (~15% sleeker!) ---
+    v_cuir_f = add_box_bm(bm, size=(0.365, 0.098, 0.325), loc=(0.0, -0.128, 1.27), rot=(-0.10, 0, 0), bevel=0.026, mat_idx=1)
+    v_cuir_b = add_box_bm(bm, size=(0.342, 0.084, 0.325), loc=(0.0, 0.118, 1.28), bevel=0.022, mat_idx=1)
     # High welded gothic armor collar guard framing helm
-    v_col = add_cylinder_bm(bm, 0.195, 0.175, 0.11, segs=8, loc=(0.0, 0.01, 1.48), mat_idx=3)
+    v_col = add_cylinder_bm(bm, 0.178, 0.160, 0.102, segs=8, loc=(0.0, 0.008, 1.48), mat_idx=3)
     sb.assign_rigid(v_cuir_f + v_cuir_b + v_col, "Chest", tint=armor_tint)
 
-    v_groin = add_box_bm(bm, size=(0.24, 0.08, 0.24), loc=(0.0, -0.145, 0.84), rot=(0.12, 0, 0), bevel=0.02, mat_idx=1)
+    v_groin = add_box_bm(bm, size=(0.205, 0.068, 0.21), loc=(0.0, -0.128, 0.85), rot=(0.12, 0, 0), bevel=0.018, mat_idx=1)
     sb.assign_rigid(v_groin, "Pelvis", tint=armor_tint)
 
-    # --- Massive Overlapping Riveted Shoulder Pauldrons (UpperArm_L/R) & Heavy Forearm Bracers (Forearm_L/R) ---
+    # --- Riveted Shoulder Pauldrons (UpperArm_L/R) & Forearm Bracers (Forearm_L/R — trimmed for clean elbow read!) ---
     for side, sgn in (("R", -1.0), ("L", 1.0)):
-        # Double-tiered massive hulking pauldrons!
-        vp1 = add_sphere_bm(bm, radius=0.165, scale=(0.95, 1.15, 0.90), loc=(sgn * 0.275, 0.0, 1.41), rot=(0, -sgn * 0.32, 0), segs=10, rings=7, mat_idx=1)
-        vp2 = add_box_bm(bm, size=(0.08, 0.22, 0.18), loc=(sgn * 0.325, 0.0, 1.32), rot=(0, -sgn * 0.18, 0), bevel=0.02, mat_idx=3)
+        vp1 = add_sphere_bm(bm, radius=0.142, scale=(0.92, 1.10, 0.88), loc=(sgn * 0.258, 0.0, 1.405), rot=(0, -sgn * 0.30, 0), segs=10, rings=7, mat_idx=1)
+        vp2 = add_box_bm(bm, size=(0.068, 0.188, 0.155), loc=(sgn * 0.302, 0.0, 1.32), rot=(0, -sgn * 0.16, 0), bevel=0.018, mat_idx=3)
         sb.assign_rigid(vp1 + vp2, f"UpperArm_{side}", tint=armor_tint)
-        # Heavy forearm vambrace bracers
-        vbr = add_cylinder_bm(bm, 0.068, 0.082, 0.22, segs=8, loc=(sgn * 0.21, 0.0, 0.99), mat_idx=1)
+        vbr = add_cylinder_bm(bm, 0.062, 0.075, 0.20, segs=8, loc=(sgn * 0.21, 0.0, 0.99), mat_idx=1)
         sb.assign_rigid(vbr, f"Forearm_{side}", tint=armor_tint)
 
-    # --- Heavy Armored Box Ammo-Feed Pack w/ Twin Exhaust Stacks (Backpack_Bone) ---
-    v_box = add_box_bm(bm, size=(0.36, 0.23, 0.44), loc=(0.0, 0.24, 1.27), bevel=0.03, mat_idx=1)
-    v_exl = add_cylinder_bm(bm, 0.042, 0.036, 0.22, segs=8, loc=(0.12, 0.25, 1.56), mat_idx=3)
-    v_exr = add_cylinder_bm(bm, 0.042, 0.036, 0.22, segs=8, loc=(-0.12, 0.25, 1.56), mat_idx=3)
+    # --- Sleeker Armored Box Ammo-Feed Pack w/ Twin Exhaust Stacks (~16% trimmer, Backpack_Bone) ---
+    v_box = add_box_bm(bm, size=(0.304, 0.188, 0.385), loc=(0.0, 0.198, 1.27), bevel=0.026, mat_idx=1)
+    v_exl = add_cylinder_bm(bm, 0.036, 0.031, 0.195, segs=8, loc=(0.102, 0.206, 1.54), mat_idx=3)
+    v_exr = add_cylinder_bm(bm, 0.036, 0.031, 0.195, segs=8, loc=(-0.102, 0.206, 1.54), mat_idx=3)
     sb.assign_rigid(v_box + v_exl + v_exr, "Backpack_Bone", tint=armor_tint)
 
     sb.build_object("IronChoir_Mesh", arm, uv_scale=0.95)
@@ -3147,7 +3164,7 @@ def build_weapon_pistol():
 
     # Detachable Pistol Magazine (child of Mag_Pivot!)
     bm_m = bmesh.new()
-    add_box_bm(bm_m, size=(0.024, 0.038, 0.110), loc=(0.0, 0.006, -0.012), rot=(-0.22, 0, 0), bevel=0.003)
+    add_box_bm(bm_m, size=(0.022, 0.034, 0.108), loc=(0.0, 0.004, -0.017), rot=(-0.22, 0, 0), bevel=0.003)
     new_mesh_obj("Weapon_Mag", bm_m, "pbr_gunmetal", parent=mag_piv, smooth=False, ground_ao=False, uv_scale=2.0)
 
     export_glb("weapon_pistol.glb")
@@ -3207,12 +3224,12 @@ def build_weapon_shotgun():
     # Chunky receiver
     add_box_bm(bm, size=(0.052, 0.26, 0.088), loc=(0.0, -0.10, 0.035), bevel=0.008, mat_idx=0)
     # Heavy barrel w/ perforated heat shroud + spiked breacher choke reaching -Y = -0.58m!
-    add_cylinder_bm(bm, 0.019, 0.019, 0.38, segs=12, loc=(0.0, -0.39, 0.048), rot=(math.pi * 0.5, 0, 0), mat_idx=0)
-    add_cylinder_bm(bm, 0.024, 0.024, 0.24, segs=10, loc=(0.0, -0.34, 0.052), rot=(math.pi * 0.5, 0, 0), mat_idx=2)
+    add_cylinder_bm(bm, 0.0175, 0.0175, 0.38, segs=12, loc=(0.0, -0.39, 0.048), rot=(math.pi * 0.5, 0, 0), mat_idx=0)
+    add_cylinder_bm(bm, 0.025, 0.025, 0.24, segs=10, loc=(0.0, -0.34, 0.049), rot=(math.pi * 0.5, 0, 0), mat_idx=2)
     # Spiked breacher choke muzzle
     add_cylinder_bm(bm, 0.024, 0.022, 0.048, segs=8, loc=(0.0, -0.56, 0.048), rot=(math.pi * 0.5, 0, 0), mat_idx=0)
-    # Under-barrel tubular magazine
-    add_cylinder_bm(bm, 0.016, 0.016, 0.34, segs=10, loc=(0.0, -0.38, 0.005), rot=(math.pi * 0.5, 0, 0), mat_idx=0)
+    # Under-barrel tubular magazine (coaxial inside Weapon_Pump)
+    add_cylinder_bm(bm, 0.015, 0.015, 0.34, segs=10, loc=(0.0, -0.38, -0.004), rot=(math.pi * 0.5, 0, 0), mat_idx=0)
     # Ghost-ring iron sight + glowing amber bead
     add_cylinder_bm(bm, 0.015, 0.015, 0.016, segs=10, loc=(0.0, -0.04, 0.095), rot=(math.pi * 0.5, 0, 0), cap=False, mat_idx=0)
     add_sphere_bm(bm, radius=0.007, loc=(0.0, -0.54, 0.075), segs=8, rings=6, mat_idx=3)
@@ -3226,9 +3243,9 @@ def build_weapon_shotgun():
     # Ribbed Sliding Weapon_Pump at Bl(0, -0.30, -0.005) -> glTF(0, -0.005, +0.30)
     # WITH Grip_L parented directly to Weapon_Pump so pumping drives Left Arm IK!!
     bm_p = bmesh.new()
-    add_cylinder_bm(bm_p, 0.029, 0.029, 0.175, segs=10, loc=(0.0, 0.0, 0.0), rot=(math.pi * 0.5, 0, 0))
+    add_cylinder_bm(bm_p, 0.0285, 0.0285, 0.175, segs=10, loc=(0.0, 0.0, 0.0), rot=(math.pi * 0.5, 0, 0))
     for ry in (-0.06, -0.02, 0.02, 0.06):
-        add_cylinder_bm(bm_p, 0.033, 0.033, 0.014, segs=10, loc=(0.0, ry, 0.0), rot=(math.pi * 0.5, 0, 0))
+        add_cylinder_bm(bm_p, 0.0345, 0.0345, 0.014, segs=10, loc=(0.0, ry, 0.0), rot=(math.pi * 0.5, 0, 0))
     pump_obj = new_mesh_obj("Weapon_Pump", bm_p, "pbr_polymer", location=(0.0, -0.30, -0.005), smooth=True, ground_ao=False, uv_scale=2.0)
 
     # Grip_L parented to Weapon_Pump!
@@ -4495,6 +4512,1096 @@ def build_road_sign_gantry():
 
 
 # ==============================================================================
+# 8. V4 INTERSTITIAL ARCHITECTURE, STREET DETAILS & CONTEXTUAL CONTAINERS (18)
+#    Authored in exact glTF (X, Y-up, Z) metric space:
+#    - 0 embedded PNGs, ONLY existing 21 shared pbr_* materials
+#    - Linear COLOR_0 baked AO, metric 0.28-0.34 UV/m, 0 coplanar Z-fighting
+# ==============================================================================
+
+def _build_vert_tints(bm: bmesh.types.BMesh, tag_map: dict[bmesh.types.BMVert, tuple[float, float, float]]) -> dict[int, tuple[float, float, float]]:
+    bm.verts.ensure_lookup_table()
+    return {i: tag_map[v] for i, v in enumerate(bm.verts) if v in tag_map}
+
+
+def _tag_verts(tag_map: dict[bmesh.types.BMVert, tuple[float, float, float]], verts, rgb: tuple[float, float, float]):
+    for v in verts:
+        tag_map[v] = rgb
+
+
+# ------------------------------------------------------------------------------
+# V1. BUILDING BODEGA DINER (12.40m W(X) x 5.20m H(Y) x 9.20m D(Z), ~680 tris)
+#     Enterable corner neighborhood pharmacy / diner / bodega:
+#     - Wide open +Z front entrance: X in [-1.60, +1.60] (3.20m W >= 3.0m, 2.94m H)
+#     - Wide open -X side alley exit: Z in [-1.30, +1.30] (2.60m W >= 2.4m, 2.87m H)
+#     - Interior bodega L-counter (X in [+1.20, +5.10], Z in [-2.65, -0.75], Y=1.10m low cover)
+#     - Interior diner booth & table (X in [-5.15, -2.55], Z in [+1.45, +2.95], Y=1.10m low cover)
+#     - Solid blocksOverhead roof slab at Y in [3.60, 4.02] + striped +Z storefront awning
+# ------------------------------------------------------------------------------
+def build_building_bodega_diner():
+    clear_scene(arch=True)
+    recess = [
+        _gltf_recess(-5.55, 5.55, 0.0, 3.62, -4.05, 3.15, 0.74),
+        _gltf_recess(-5.90, 5.90, 0.0, 3.20, 3.15, 4.60, 0.86),
+    ]
+
+    # --- 1. Concrete: Floor Slab, Sidewalk Apron, Roof Slab, Piers, Kick-Walls & Coping ---
+    bm_c = bmesh.new()
+    # Flush interior floor slab + front sidewalk apron + -X alley threshold (non-overlapping!)
+    _gltf_box(bm_c, -6.00, 6.00, 0.00, 0.08, -4.50, 3.60)
+    _gltf_box(bm_c, -6.00, 6.00, 0.00, 0.05, 3.60, 4.56)
+    _gltf_box(bm_c, -6.20, -6.00, 0.00, 0.05, -1.50, 1.50)
+
+    # Solid blocksOverhead Roof Slab at Y = 3.60..4.02m (spans exact X=[-6.20, +6.20], Z=[-4.60, +3.72])
+    _gltf_box(bm_c, -6.20, 6.20, 3.60, 4.02, -4.60, 3.72)
+
+    # Front (+Z: Z in [+3.15, +3.60]) structural corner piers, door jambs, low kick-walls & header
+    _gltf_box(bm_c, -6.00, -5.20, 0.08, 3.02, 3.15, 3.60)  # front-left corner pier
+    _gltf_box(bm_c, 5.20, 6.00, 0.08, 3.02, 3.15, 3.60)    # front-right corner pier
+    _gltf_box(bm_c, -2.10, -1.60, 0.08, 3.02, 3.15, 3.60)  # left entrance jamb (door X >= -1.60)
+    _gltf_box(bm_c, 1.60, 2.10, 0.08, 3.02, 3.15, 3.60)    # right entrance jamb (door X <= +1.60)
+    _gltf_box(bm_c, -5.20, -2.10, 0.08, 0.98, 3.15, 3.60)  # diner window low kick-wall (0.98m low cover)
+    _gltf_box(bm_c, 2.10, 5.20, 0.08, 0.98, 3.15, 3.60)    # pharmacy display low kick-wall (0.98m low cover)
+    _gltf_box(bm_c, -6.00, 6.00, 3.02, 3.60, 3.15, 3.60)   # continuous front header lintel
+
+    # Side (-X) alley exit concrete lintel & right (+X) window sill band
+    _gltf_box(bm_c, -6.04, -5.53, 2.95, 3.18, -1.38, 1.38)
+    _gltf_box(bm_c, 5.53, 6.06, 1.24, 1.36, -3.40, 2.50)
+
+    # Corner crown coping cap peaking at exact Y = 5.20m!
+    _gltf_box(bm_c, -3.50, 3.50, 5.06, 5.20, 3.14, 3.66)
+    new_mesh_obj("Bodega_Concrete", bm_c, "pbr_concrete", smooth=False, uv_scale=0.30, recess_zones=recess)
+
+    # --- 2. Brick Ruin: Side/Rear Masonry Walls & Stepped Corner Storefront Parapet ---
+    bm_b = bmesh.new()
+    # Rear Wall (-Z: Z in [-4.50, -4.05]) solid full width X in [-6.00, +6.00]
+    _gltf_box(bm_b, -6.00, 6.00, 0.08, 3.60, -4.50, -4.05)
+
+    # Left Wall (-X: X in [-6.00, -5.55], strictly between rear & front Z in [-4.05, +3.15])
+    # Leaves wide 2.60m side alley doorway Z in [-1.30, +1.30], Y in [0.08, 2.95]!
+    _gltf_box(bm_b, -6.00, -5.55, 0.08, 3.60, -4.05, -1.30)
+    _gltf_box(bm_b, -6.00, -5.55, 0.08, 3.60, 1.30, 3.15)
+    _gltf_box(bm_b, -6.00, -5.55, 3.18, 3.60, -1.30, 1.30)
+
+    # Right Wall (+X: X in [+5.55, +6.00], Z in [-4.05, +3.15]) with 2 recessed high exterior windows
+    _gltf_box(bm_b, 5.55, 6.00, 0.08, 1.24, -4.05, 3.15)
+    _gltf_box(bm_b, 5.55, 6.00, 2.76, 3.60, -4.05, 3.15)
+    _gltf_box(bm_b, 5.55, 6.00, 1.36, 2.76, -4.05, -3.20)
+    _gltf_box(bm_b, 5.55, 6.00, 1.36, 2.76, -0.95, 0.15)
+    _gltf_box(bm_b, 5.55, 6.00, 1.36, 2.76, 2.35, 3.15)
+
+    # Stepped Rooftop Brick Parapet Walls (non-overlapping corners!)
+    _gltf_box(bm_b, -6.04, 6.04, 4.02, 4.68, 3.22, 3.58)     # full front parapet base
+    _gltf_box(bm_b, -3.40, 3.40, 4.68, 5.06, 3.22, 3.58)     # central crown pediment
+    _gltf_box(bm_b, -6.04, 6.04, 4.02, 4.46, -4.52, -4.16)   # rear parapet
+    _gltf_box(bm_b, -6.04, -5.68, 4.02, 4.54, -4.16, 3.22)   # left parapet
+    _gltf_box(bm_b, 5.68, 6.04, 4.02, 4.54, -4.16, 3.22)     # right parapet
+    new_mesh_obj("Bodega_Brick", bm_b, "pbr_brick_ruin", smooth=False, uv_scale=0.30, recess_zones=recess)
+
+    # --- 3. Window Facade: Surviving Corner Storefront Glass & +X High Window Backing ---
+    bm_w = bmesh.new()
+    _gltf_box(bm_w, 5.60, 5.76, 1.36, 2.76, -3.20, 2.35)
+    _gltf_box(bm_w, -5.20, -4.25, 0.98, 3.02, 3.33, 3.41)
+    _gltf_box(bm_w, 4.25, 5.20, 0.98, 3.02, 3.33, 3.41)
+    new_mesh_obj("Bodega_Windows", bm_w, "pbr_window_facade", smooth=False, ground_ao=False, uv_scale=0.32, tint=(0.84, 0.88, 0.92))
+
+    # --- 4. Painted Chassis: 5-Stripe Sloped Storefront Awning (+Z to +4.60m) & Corner Fascia Sign ---
+    bm_p = bmesh.new()
+    ptints: dict[bmesh.types.BMVert, tuple[float, float, float]] = {}
+    burgundy = (0.80, 0.23, 0.19)
+    cream = (0.93, 0.90, 0.82)
+    awn_len = math.hypot(0.98, 0.36)
+    awn_ang = math.atan2(0.36, 0.98)
+    for i in range(5):
+        cx = -4.68 + i * 2.34
+        col = burgundy if (i % 2 == 0) else cream
+        vs = add_box_bm(bm_p, size=(2.34, awn_len, 0.08), loc=(cx, -4.09, 3.34), rot=(awn_ang, 0.0, 0.0))
+        _tag_verts(ptints, vs, col)
+    # Weathered storefront sign board on upper front pediment (proud of brick at Z=3.58..3.66)
+    vs_sign = _gltf_box(bm_p, -3.05, 3.05, 4.20, 4.92, 3.58, 3.66)
+    _tag_verts(ptints, vs_sign, (0.24, 0.42, 0.36))
+    vs_trim = _gltf_box(bm_p, -2.75, 2.75, 4.48, 4.66, 3.66, 3.70)
+    _tag_verts(ptints, vs_trim, cream)
+    new_mesh_obj(
+        "Bodega_AwningSign", bm_p, "pbr_painted_chassis",
+        smooth=False, uv_scale=0.32, per_vert_tints=_build_vert_tints(bm_p, ptints), recess_zones=recess,
+    )
+
+    # --- 5. Rusted Metal: Interior L-Counter & Diner Booth (1.10m Low Cover), Mullions & Rooftop HVAC ---
+    bm_m = bmesh.new()
+    # Bodega / Pharmacy L-Counter (rear-right: X in [+1.20, +5.10], Z in [-2.65, -0.75], exact 1.10m H)
+    _gltf_box(bm_m, 1.24, 5.06, 0.08, 1.02, -2.61, -1.99)   # main counter base
+    _gltf_box(bm_m, 1.20, 5.10, 1.02, 1.10, -2.65, -1.95)   # main steel countertop
+    _gltf_box(bm_m, 1.24, 1.86, 0.08, 1.02, -1.99, -0.79)   # L-return base
+    _gltf_box(bm_m, 1.20, 1.90, 1.02, 1.10, -1.95, -0.75)   # L-return steel top
+    _gltf_box(bm_m, 2.30, 2.85, 1.10, 1.38, -2.48, -2.08)   # vintage cash register
+
+    # Diner Booth & Table (front-left window nook: X in [-5.15, -2.55], Z in [+1.45, +2.95], exact 1.10m H)
+    _gltf_box(bm_m, -5.15, -2.55, 0.08, 0.48, 1.45, 1.92)   # south-facing booth seat
+    _gltf_box(bm_m, -5.15, -2.55, 0.48, 1.10, 1.45, 1.62)   # booth high backrest (1.10m low cover!)
+    _gltf_box(bm_m, -5.15, -2.55, 0.08, 0.48, 2.48, 2.95)   # window-side booth seat
+    _gltf_box(bm_m, -5.15, -2.55, 0.48, 1.10, 2.78, 2.95)   # window-side backrest (1.10m low cover!)
+    _gltf_box(bm_m, -5.05, -2.65, 0.72, 0.78, 1.96, 2.44)   # diner booth tabletop
+    _gltf_box(bm_m, -3.95, -3.75, 0.08, 0.72, 2.12, 2.28)   # diner table pedestal
+
+    # Shattered front display window mullions + awning tie-rods + -X alley rain hood + rooftop HVAC
+    for mx in (-3.65, 3.65):
+        _gltf_box(bm_m, mx - 0.04, mx + 0.04, 0.98, 3.02, 3.33, 3.41)
+    for ax in (-5.40, 5.40):
+        _gltf_strut(bm_m, (ax, 3.20, 4.48), (ax, 3.85, 3.60), 0.05, 0.05)
+    _gltf_box(bm_m, -6.19, -6.00, 3.02, 3.12, -1.48, 1.48, rot=(0.0, -0.12, 0.0))
+    _gltf_box(bm_m, -4.40, -2.40, 4.02, 4.90, -2.80, -1.20)
+    _gltf_box(bm_m, -3.80, -3.00, 4.90, 5.14, -2.40, -1.60)
+    new_mesh_obj("Bodega_Metal", bm_m, "pbr_rusted_metal", smooth=False, uv_scale=0.33, recess_zones=recess)
+
+    export_glb("building_bodega_diner.glb")
+
+
+# ------------------------------------------------------------------------------
+# V2. BUILDING MOTEL STRIP (18.00m W(X) x 6.80m H(Y) x 8.60m D(Z), ~850 tris)
+#     Enterable 2-story roadside commuter motel / rowhouse block:
+#     - 2 walkable open ground-floor suites on +Z with 2.60m wide doorways:
+#       * Room A (West): interior X in [-6.95, +0.48], Z in [-3.75, +1.75], Doorway X in [-4.50, -1.90]
+#       * Room B (East): interior X in [+0.92, +8.35], Z in [-3.75, +1.75], Doorway X in [+3.30, +5.90]
+#     - Interior bed & desk low cover (0.88-0.95m) + rear bathroom alcoves in both suites
+#     - Exterior 2nd-story cantilevered concrete walkway (+Z) & -X end steel/concrete stair
+#     - Solid blocksOverhead ceiling/walkway slab (Y in [3.25, 3.58]) & upper roof (Y in [6.26, 6.80])
+# ------------------------------------------------------------------------------
+def build_building_motel_strip():
+    clear_scene(arch=True)
+    recess = [
+        _gltf_recess(-6.95, 0.48, 0.0, 3.28, -3.75, 1.75, 0.73),
+        _gltf_recess(0.92, 8.35, 0.0, 3.28, -3.75, 1.75, 0.73),
+        _gltf_recess(-8.90, 8.90, 0.0, 3.28, 2.20, 4.25, 0.85),
+    ]
+
+    # --- 1. Concrete: Floor & Breezeway Slab, 2nd-Floor Walkway Slab, Columns, Stairs & Roof ---
+    bm_c = bmesh.new()
+    # Ground interior floor + covered +Z breezeway sidewalk (non-overlapping!)
+    _gltf_box(bm_c, -7.40, 8.80, 0.00, 0.08, -4.20, 4.24)
+    _gltf_box(bm_c, -9.00, -7.40, 0.00, 0.08, -1.20, 4.24)
+
+    # Solid blocksOverhead 1st-Floor Ceiling & 2nd-Floor Cantilevered Walkway Slab (Y = 3.25..3.58)
+    _gltf_box(bm_c, -7.45, 9.00, 3.25, 3.58, -4.30, 4.26)
+    _gltf_box(bm_c, -9.00, -7.45, 3.25, 3.58, -1.20, 1.35)  # top stair landing platform
+
+    # 3 Front Breezeway Columns supporting 2nd-floor balcony (clear of both 2.60m doorways!)
+    for cx in (-7.20, 0.70, 8.60):
+        _gltf_box(bm_c, cx - 0.18, cx + 0.18, 0.08, 3.25, 3.88, 4.22)
+        _gltf_box(bm_c, cx - 0.18, cx + 0.18, 3.58, 6.26, 3.88, 4.22)
+
+    # Exterior -X End Staircase rising from (Z=+3.85, Y=0.08) up to landing (Z=+1.35, Y=3.25)
+    for s in range(4):
+        sy1 = 0.08 + (s + 1) * (3.17 / 4.0)
+        sy0 = sy1 - 0.30
+        sz1 = 3.85 - s * (2.50 / 4.0)
+        sz0 = sz1 - (2.50 / 4.0)
+        _gltf_box(bm_c, -8.88, -7.52, max(0.08, sy0), sy1, sz0, sz1)
+
+    # Ground Front Wall (+Z: Z in [+1.75, +2.20]) — Two 2.60m Wide Open Room Doorways!
+    # Room A Doorway: X in [-4.50, -1.90]; Room B Doorway: X in [+3.30, +5.90]
+    _gltf_box(bm_c, -1.90, -1.45, 0.08, 2.90, 1.75, 2.20)   # Room A right jamb
+    _gltf_box(bm_c, -1.45, 0.48, 0.08, 0.96, 1.75, 2.20)    # Room A window low kick-wall (0.96m cover)
+    _gltf_box(bm_c, 0.92, 2.85, 0.08, 0.96, 1.75, 2.20)     # Room B window low kick-wall (0.96m cover)
+    _gltf_box(bm_c, 2.85, 3.30, 0.08, 2.90, 1.75, 2.20)     # Room B left jamb
+    _gltf_box(bm_c, -7.40, 8.80, 2.90, 3.25, 1.75, 2.20)    # Continuous front lintel beam
+
+    # Interior Rear Bathroom Alcove Partition Walls & Vanity Desks (lowCover = 0.92m)
+    _gltf_box(bm_c, -3.25, -2.90, 0.08, 3.25, -3.75, -2.15)  # Room A rear alcove divider
+    _gltf_box(bm_c, 4.30, 4.65, 0.08, 3.25, -3.75, -2.15)    # Room B rear alcove divider
+    _gltf_box(bm_c, -0.82, 0.42, 0.08, 0.92, -1.35, 0.35)    # Room A desk low cover
+    _gltf_box(bm_c, 0.98, 2.22, 0.08, 0.92, -1.35, 0.35)     # Room B desk low cover
+
+    # Upper Roof Overhang Slab (Y = 6.26..6.56, exact X=[-9.00, +9.00], Z=[-4.30, +4.30])
+    _gltf_box(bm_c, -9.00, 9.00, 6.26, 6.56, -4.30, 4.30)
+    new_mesh_obj("Motel_Concrete", bm_c, "pbr_concrete", smooth=False, uv_scale=0.29, recess_zones=recess)
+
+    # --- 2. Brick Ruin: Ground Suite Perimeter/Party Walls & 2nd-Story Closed Room Facade ---
+    bm_b = bmesh.new()
+    # Ground front flanking brick piers (X in [-7.40, -4.50], [+0.48, +0.92], [+5.90, +8.80])
+    _gltf_box(bm_b, -7.40, -4.50, 0.08, 2.90, 1.75, 2.20)
+    _gltf_box(bm_b, 0.48, 0.92, 0.08, 2.90, 1.75, 2.20)
+    _gltf_box(bm_b, 5.90, 8.80, 0.08, 2.90, 1.75, 2.20)
+    # Ground Rear Wall (-Z: Z in [-4.20, -3.75]) solid full width
+    _gltf_box(bm_b, -7.40, 8.80, 0.08, 3.25, -4.20, -3.75)
+    # Ground Left (-X), Center Party Wall, and Right (+X) walls (strictly Z in [-3.75, +1.75]!)
+    _gltf_box(bm_b, -7.40, -6.95, 0.08, 3.25, -3.75, 1.75)
+    _gltf_box(bm_b, 0.48, 0.92, 0.08, 3.25, -3.75, 1.75)
+    _gltf_box(bm_b, 8.35, 8.80, 0.08, 3.25, -3.75, 1.75)
+
+    # 2nd-Story Closed Motel Block (Y = 3.58..6.26, X in [-7.40, +8.80], Z in [-4.20, +2.20])
+    _gltf_box(bm_b, -7.40, 8.80, 3.58, 6.26, -4.20, -3.75)  # 2nd-story rear wall
+    _gltf_box(bm_b, -7.40, -6.95, 3.58, 6.26, -3.75, 1.75)  # 2nd-story left wall
+    _gltf_box(bm_b, 8.35, 8.80, 3.58, 6.26, -3.75, 1.75)    # 2nd-story right wall
+    # 2nd-Story front wall with recessed window/door bays
+    _gltf_box(bm_b, -7.40, 8.80, 5.82, 6.26, 1.75, 2.20)    # upper lintel band
+    for x0, x1 in ((-7.40, -5.80), (-2.10, -1.30), (0.30, 1.10), (2.70, 3.50), (7.20, 8.80)):
+        _gltf_box(bm_b, x0, x1, 3.58, 5.82, 1.75, 2.20)
+    # Below-window spandrels on 2nd floor
+    for x0, x1 in ((-4.60, -2.10), (-1.30, 0.30), (1.10, 2.70), (4.70, 7.20)):
+        _gltf_box(bm_b, x0, x1, 3.58, 4.46, 1.75, 2.20)
+    new_mesh_obj("Motel_Brick", bm_b, "pbr_brick_ruin", smooth=False, uv_scale=0.30, recess_zones=recess)
+
+    # --- 3. Window Facade: 2nd-Story Recessed Dark Glass & Ground Window Corner Shards ---
+    bm_w = bmesh.new()
+    _gltf_box(bm_w, -6.90, 8.30, 4.46, 5.82, 1.80, 1.98)
+    _gltf_box(bm_w, -0.30, 0.48, 0.96, 2.90, 1.94, 2.02)
+    _gltf_box(bm_w, 0.92, 1.70, 0.96, 2.90, 1.94, 2.02)
+    new_mesh_obj("Motel_Windows", bm_w, "pbr_window_facade", smooth=False, ground_ao=False, uv_scale=0.32, tint=(0.82, 0.87, 0.92))
+
+    # --- 4. Painted Chassis: 2nd-Story Motel Room Doors, Mattresses & Roadside Roof Fascia Crest ---
+    bm_p = bmesh.new()
+    ptints = {}
+    door_teal = (0.26, 0.50, 0.52)
+    mattress_col = (0.82, 0.80, 0.74)
+    sign_ochre = (0.86, 0.64, 0.24)
+    # Two 2nd-story closed motel room doors at X in [-5.80, -4.60] and [+3.50, +4.70]
+    for x0, x1 in ((-5.80, -4.60), (3.50, 4.70)):
+        vd = _gltf_box(bm_p, x0, x1, 3.58, 5.76, 1.98, 2.08)
+        _tag_verts(ptints, vd, door_teal)
+    # Interior Motel Bed Mattresses in Room A & Room B (0.64..0.88m low cover!)
+    vm1 = _gltf_box(bm_p, -6.60, -4.85, 0.42, 0.68, -1.80, 0.32)
+    vm2 = _gltf_box(bm_p, 6.25, 8.00, 0.42, 0.68, -1.80, 0.32)
+    _tag_verts(ptints, vm1 + vm2, mattress_col)
+    # Roadside "STARLIGHT MOTEL" rooftop fascia crown peaking at exact Y = 6.80m!
+    vf1 = _gltf_box(bm_p, -4.20, 5.60, 6.56, 6.80, 3.92, 4.24)
+    _tag_verts(ptints, vf1, door_teal)
+    vf2 = _gltf_box(bm_p, -3.40, 4.80, 6.62, 6.74, 4.24, 4.29)
+    _tag_verts(ptints, vf2, sign_ochre)
+    new_mesh_obj(
+        "Motel_Painted", bm_p, "pbr_painted_chassis",
+        smooth=False, uv_scale=0.31, per_vert_tints=_build_vert_tints(bm_p, ptints), recess_zones=recess,
+    )
+
+    # --- 5. Rusted Metal: 2nd-Story Balcony Guardrail, Stair Stringer/Rail, Bed Frames & Through-Wall ACs ---
+    bm_m = bmesh.new()
+    # 2nd-Story +Z Walkway Guardrail (X in [-7.02, +8.42], Z = 4.16..4.24, Y = 3.58..4.56)
+    _gltf_box(bm_m, -7.02, 0.52, 4.48, 4.56, 4.16, 4.24)
+    _gltf_box(bm_m, 0.88, 8.42, 4.48, 4.56, 4.16, 4.24)
+    _gltf_box(bm_m, -7.02, 0.52, 4.00, 4.06, 4.17, 4.23)
+    _gltf_box(bm_m, 0.88, 8.42, 4.00, 4.06, 4.17, 4.23)
+    for rx in (-4.80, -2.40, 3.40, 6.20):
+        _gltf_box(bm_m, rx - 0.04, rx + 0.04, 3.58, 4.48, 4.17, 4.23)
+    # Landing & exterior -X stair guardrails
+    _gltf_box(bm_m, -8.98, -8.90, 4.48, 4.56, -1.18, 1.35)
+    _gltf_box(bm_m, -8.98, -7.45, 4.48, 4.56, -1.18, -1.10)
+    _gltf_strut(bm_m, (-8.94, 1.05, 3.85), (-8.94, 4.52, 1.35), 0.07, 0.07)
+    _gltf_strut(bm_m, (-8.94, 0.14, 3.85), (-8.94, 3.30, 1.35), 0.10, 0.18)
+
+    # Interior Steel Bed Frames & Headboards (0.88m low cover) in Room A & Room B
+    for x0, x1, hx0, hx1 in ((-6.65, -4.82, -6.65, -6.55), (6.22, 8.05, 7.95, 8.05)):
+        _gltf_box(bm_m, x0, x1, 0.08, 0.42, -1.84, 0.35)
+        _gltf_box(bm_m, hx0, hx1, 0.42, 0.88, -1.84, 0.35)
+    # Through-wall motel room AC boxes under front windows
+    _gltf_box(bm_m, -1.20, -0.45, 0.36, 0.82, 2.20, 2.48)
+    _gltf_box(bm_m, 1.85, 2.60, 0.36, 0.82, 2.20, 2.48)
+    new_mesh_obj("Motel_Metal", bm_m, "pbr_rusted_metal", smooth=False, uv_scale=0.33, recess_zones=recess)
+
+    export_glb("building_motel_strip.glb")
+
+
+# ------------------------------------------------------------------------------
+# V3. FEMA TRIAGE TENT (9.60m W(X) x 3.90m H(Y) x 6.40m D(Z), ~360 tris)
+#     Enterable disaster-relief medical triage tent:
+#     - Wide 3.40m open +Z and -Z end flaps: X in [-1.70, +1.70], clear height Y in [0.04, 2.75]
+#     - Interior medical folding cots & supply table along -X/+X walls (Y <= 0.98m low cover)
+#     - Solid blocksOverhead pbr_tactical_fabric canopy + pbr_dark_alloy steel arch ribs
+# ------------------------------------------------------------------------------
+def build_fema_triage_tent():
+    clear_scene(arch=True)
+    recess = [_gltf_recess(-4.45, 4.45, 0.0, 3.40, -3.00, 3.00, 0.78)]
+
+    # --- 1. Concrete / Ballast: Rubberized Ground Tarp Runner & 4 Corner Ballast Blocks (60 tris) ---
+    bm_c = bmesh.new()
+    _gltf_box(bm_c, -4.55, 4.55, 0.00, 0.04, -3.12, 3.12)
+    for sx in (-4.68, 4.68):
+        for sz in (-2.96, 2.96):
+            _gltf_box(bm_c, sx - 0.12, sx + 0.12, 0.00, 0.24, sz - 0.18, sz + 0.18)
+    new_mesh_obj("Tent_FloorBallast", bm_c, "pbr_concrete", smooth=False, uv_scale=0.30, recess_zones=recess)
+
+    # --- 2. Tactical Fabric: Side Walls, 3.40m Open End Flaps, Pitched Canopy & Cots (168 tris) ---
+    bm_f = bmesh.new()
+    # Left (-X) & Right (+X) tent walls (Y = 0.04..2.46, Z in [-3.02, +3.02])
+    _gltf_box(bm_f, -4.56, -4.44, 0.04, 2.46, -3.02, 3.02)
+    _gltf_box(bm_f, 4.44, 4.56, 0.04, 2.46, -3.02, 3.02)
+
+    # Front (+Z) & Rear (-Z) end walls leaving wide 3.40m open central doorways X in [-1.70, +1.70]!
+    for z0, z1 in ((3.02, 3.14), (-3.14, -3.02)):
+        _gltf_box(bm_f, -4.56, -1.70, 0.04, 2.46, z0, z1)
+        _gltf_box(bm_f, 1.70, 4.56, 0.04, 2.46, z0, z1)
+
+    # End gable triangles above Y=2.76 (clear doorway height 2.72m!) up to ridge Y=3.86m (32 tris)
+    gable_prof = [(-4.56, 2.46), (-1.70, 2.76), (1.70, 2.76), (4.56, 2.46), (0.0, 3.86)]
+    add_prism_bm(bm_f, gable_prof, 0.12, axis="Y", loc=(0.0, -3.08, 0.0))
+    add_prism_bm(bm_f, gable_prof, 0.12, axis="Y", loc=(0.0, 3.08, 0.0))
+
+    # Pitched Canopy Roof Slopes spanning exact Z in [-3.20, +3.20] (6.40m D, peak Y = 3.90m!)
+    slope_len = math.hypot(4.62, 1.40)
+    slope_ang = math.atan2(1.40, 4.62)
+    add_box_bm(bm_f, size=(slope_len, 6.40, 0.08), loc=(-2.31, 0.0, 3.16), rot=(0.0, -slope_ang, 0.0))
+    add_box_bm(bm_f, size=(slope_len, 6.40, 0.08), loc=(2.31, 0.0, 3.16), rot=(0.0, slope_ang, 0.0))
+
+    # Interior cot canvas mattresses (3 cots, Y=0.46..0.56)
+    _gltf_box(bm_f, -4.08, -2.22, 0.46, 0.56, -2.22, -0.38)
+    _gltf_box(bm_f, -4.08, -2.22, 0.46, 0.56, 0.38, 2.22)
+    _gltf_box(bm_f, 2.22, 4.08, 0.46, 0.56, 0.48, 2.28)
+    new_mesh_obj("Tent_Canopy", bm_f, "pbr_tactical_fabric", smooth=False, uv_scale=0.30, tint=(0.76, 0.80, 0.70), recess_zones=recess)
+
+    # --- 3. Dark Alloy: 2 Interior Steel Portal Arch Ribs, Ridge Purlin, Cot Frames & Table Legs (108 tris) ---
+    bm_d = bmesh.new()
+    for rz in (-1.05, 1.05):
+        for sx in (-1.0, 1.0):
+            _gltf_box(bm_d, sx * 4.38 - 0.05, sx * 4.38 + 0.05, 0.04, 2.42, rz - 0.05, rz + 0.05)
+            _gltf_strut(bm_d, (sx * 4.38, 2.42, rz), (0.0, 3.80, rz), 0.08, 0.08)
+    _gltf_box(bm_d, -0.05, 0.05, 3.74, 3.84, -3.02, 3.02)  # central ridge purlin
+
+    # Cot steel frames / headboards (0.88m low cover) & triage supply table support base
+    _gltf_box(bm_d, -4.12, -2.18, 0.04, 0.88, -2.26, -2.16)
+    _gltf_box(bm_d, -4.12, -2.18, 0.04, 0.88, 2.16, 2.26)
+    _gltf_box(bm_d, 2.18, 4.12, 0.04, 0.88, 2.22, 2.32)
+    _gltf_box(bm_d, 2.24, 4.06, 0.04, 0.90, -2.12, 0.02)
+    new_mesh_obj("Tent_Frame", bm_d, "pbr_dark_alloy", smooth=False, uv_scale=0.33, recess_zones=recess)
+
+    # --- 4. Painted Chassis: Stainless Triage Table Top (0.98m low cover) & Header Placard (24 tris) ---
+    bm_p = bmesh.new()
+    ptints = {}
+    vt = _gltf_box(bm_p, 2.15, 4.15, 0.90, 0.98, -2.20, 0.10)
+    _tag_verts(ptints, vt, (0.88, 0.90, 0.90))
+    vb = _gltf_box(bm_p, -1.25, 1.25, 2.82, 3.16, 3.14, 3.19)
+    _tag_verts(ptints, vb, (0.88, 0.88, 0.84))
+    new_mesh_obj("Tent_TableSign", bm_p, "pbr_painted_chassis", smooth=False, uv_scale=0.32, per_vert_tints=_build_vert_tints(bm_p, ptints))
+
+    export_glb("fema_triage_tent.glb")
+
+
+# ------------------------------------------------------------------------------
+# V4. FEMA CHECKPOINT BOOTH (3.20m W(X) x 2.90m H(Y) x 2.60m D(Z), ~208 tris)
+#     Armored highway quarantine guard booth + striped barrier swing-arm
+# ------------------------------------------------------------------------------
+def build_fema_checkpoint_booth():
+    clear_scene(arch=True)
+
+    # Concrete island pad (X in [-1.60, +0.92], Z in [-1.26, +1.26], Y = 0..0.18)
+    bm_c = bmesh.new()
+    _gltf_box(bm_c, -1.60, 0.92, 0.00, 0.18, -1.26, 1.26)
+    new_mesh_obj("Booth_Concrete", bm_c, "pbr_concrete", smooth=False, uv_scale=0.32)
+
+    # Painted Chassis: Guard Booth Body (X in [-1.54, +0.24], Z in [-1.14, +1.14]) + Striped Barrier Arm
+    bm_p = bmesh.new()
+    ptints = {}
+    booth_col = (0.82, 0.84, 0.80)
+    red_stripe = (0.86, 0.20, 0.18)
+    wht_stripe = (0.94, 0.93, 0.90)
+
+    vb1 = _gltf_box(bm_p, -1.54, 0.24, 0.18, 1.16, -1.14, 1.14)  # lower armored dado cabin
+    vb2 = _gltf_box(bm_p, -1.60, 0.32, 2.30, 2.52, -1.30, 1.30)  # overhanging booth roof slab
+    _tag_verts(ptints, vb1 + vb2, booth_col)
+    # 4 corner steel window mullions (Y = 1.16..2.30)
+    for cx in (-1.50, 0.20):
+        for cz in (-1.10, 1.10):
+            vm = _gltf_box(bm_p, cx - 0.04, cx + 0.04, 1.16, 2.30, cz - 0.04, cz + 0.04)
+            _tag_verts(ptints, vm, booth_col)
+
+    # Angled Red/White Striped Barrier Arm hinged at (X=+0.62, Y=1.08), reaching exact X=+1.60m!
+    arm_ang = -0.66
+    for k in range(4):
+        d = 0.175 + k * 0.35
+        gx = 0.46 + math.cos(0.66) * d
+        gy = 1.06 + math.sin(0.66) * d
+        vs = add_box_bm(bm_p, size=(0.35, 0.05, 0.11), loc=(gx, 0.0, gy), rot=(0.0, arm_ang, 0.0))
+        _tag_verts(ptints, vs, red_stripe if (k % 2 == 0) else wht_stripe)
+    new_mesh_obj("Booth_BodyArm", bm_p, "pbr_painted_chassis", smooth=False, uv_scale=0.32, per_vert_tints=_build_vert_tints(bm_p, ptints))
+
+    # Recessed Tinted Observation Glass Band (Y = 1.16..2.30)
+    bm_w = bmesh.new()
+    _gltf_box(bm_w, -1.46, 0.16, 1.16, 2.30, -1.06, 1.06)
+    new_mesh_obj("Booth_Glass", bm_w, "pbr_window_facade", smooth=False, ground_ao=False, uv_scale=0.32, tint=(0.82, 0.88, 0.92))
+
+    # Dark Alloy: Barrier Gate Pedestal, Counterweight & Rooftop HVAC/Searchlight (peaking at exact Y = 2.90m!)
+    bm_d = bmesh.new()
+    _gltf_box(bm_d, 0.44, 0.80, 0.18, 1.18, -0.22, 0.22)     # barrier motor housing
+    _gltf_box(bm_d, 0.30, 0.44, 0.98, 1.16, -0.14, 0.14)     # counterweight block
+    _gltf_box(bm_d, -1.15, -0.15, 2.52, 2.86, -0.75, 0.45)   # rooftop AC unit
+    _gltf_cyl(bm_d, 0.14, 0.11, 0.26, -0.05, 2.77, 0.95, segs=8, rot=(math.pi * 0.45, 0.0, 0.0))  # spotlight housing (exact Y = 2.90m!)
+    new_mesh_obj("Booth_Hardware", bm_d, "pbr_dark_alloy", smooth=False, uv_scale=0.34)
+
+    export_glb("fema_checkpoint_booth.glb")
+
+
+# ------------------------------------------------------------------------------
+# V5. BUS STOP SHELTER (4.20m W(X) x 2.65m H(Y) x 1.85m D(Z), ~168 tris)
+#     Commuter transit shelter (pbr_dark_alloy, pbr_window_facade, bench low cover)
+# ------------------------------------------------------------------------------
+def build_bus_stop_shelter():
+    clear_scene(arch=True)
+
+    # Flush sidewalk pad
+    bm_c = bmesh.new()
+    _gltf_box(bm_c, -2.10, 2.10, 0.00, 0.05, -0.925, 0.925)
+    new_mesh_obj("BusShelter_Pad", bm_c, "pbr_concrete", smooth=False, uv_scale=0.30)
+
+    # Dark Alloy Frame: 4 rear/side tubular posts, sloped roof canopy, ad lightbox frame & interior bench
+    bm_d = bmesh.new()
+    for px in (-1.96, -0.65, 0.65, 1.96):
+        _gltf_box(bm_d, px - 0.05, px + 0.05, 0.05, 2.46, -0.82, -0.72)
+    for px in (-1.96, 1.96):
+        _gltf_box(bm_d, px - 0.05, px + 0.05, 0.05, 2.54, 0.56, 0.66)
+    # Sloped cantilevered transit roof (Y = 2.46 at -Z rising to 2.65 at +Z)
+    add_box_bm(bm_d, size=(4.20, 1.85, 0.10), loc=(0.0, 0.0, 2.54), rot=(-0.06, 0.0, 0.0))
+    # Right side transit map / ad lightbox frame (X in [+1.88, +2.04])
+    _gltf_box(bm_d, 1.88, 2.04, 0.42, 2.22, -0.72, 0.56)
+    # Interior Commuter Bench Low Cover (X in [-1.50, +1.05], Y=0.48m seat + 0.88m back bar)
+    _gltf_box(bm_d, -1.50, 1.05, 0.44, 0.52, -0.58, -0.16)
+    _gltf_box(bm_d, -1.50, 1.05, 0.80, 0.88, -0.68, -0.62)
+    for lx in (-1.30, -0.22, 0.85):
+        _gltf_box(bm_d, lx - 0.04, lx + 0.04, 0.05, 0.44, -0.46, -0.28)
+    new_mesh_obj("BusShelter_Frame", bm_d, "pbr_dark_alloy", smooth=False, uv_scale=0.33)
+
+    # Tempered Glass Back & Left Wind-Screen Panels (inset cleanly between posts!)
+    bm_w = bmesh.new()
+    _gltf_box(bm_w, -1.91, -0.70, 0.24, 2.34, -0.79, -0.75)
+    _gltf_box(bm_w, -0.60, 0.60, 0.24, 2.34, -0.79, -0.75)
+    _gltf_box(bm_w, 0.70, 1.88, 0.24, 2.34, -0.79, -0.75)
+    _gltf_box(bm_w, -1.98, -1.94, 0.24, 2.38, -0.72, 0.56)
+    new_mesh_obj("BusShelter_Glass", bm_w, "pbr_window_facade", smooth=False, ground_ao=False, uv_scale=0.32, tint=(0.82, 0.88, 0.92))
+
+    # Painted Chassis: Route Map Panel & Front Header Strip
+    bm_p = bmesh.new()
+    ptints = {}
+    vh = _gltf_box(bm_p, -2.04, 2.04, 2.50, 2.62, 0.86, 0.925)
+    _tag_verts(ptints, vh, (0.22, 0.42, 0.56))
+    vm = _gltf_box(bm_p, 1.84, 1.88, 0.54, 2.10, -0.60, 0.44)
+    _tag_verts(ptints, vm, (0.86, 0.85, 0.80))
+    new_mesh_obj("BusShelter_Sign", bm_p, "pbr_painted_chassis", smooth=False, uv_scale=0.32, per_vert_tints=_build_vert_tints(bm_p, ptints))
+
+    export_glb("bus_stop_shelter.glb")
+
+
+# ------------------------------------------------------------------------------
+# V6. UTILITY POWER POLE (2.40m W(X) x 9.60m H(Y) x 0.80m D(Z), ~156 tris)
+#     Timber utility pole + concrete base collar, twin cross-arms at y=7.80m & 8.90m,
+#     pole-pig transformer (-Z), and 6 ceramic pin insulators:
+#     * Upper wire anchors (y=8.90m arm): (-1.05, 9.14, +0.18), (-0.38, 9.14, +0.18), (+1.05, 9.14, +0.18)
+#     * Lower wire anchors (y=7.80m arm): (-1.05, 8.04, +0.19), (+0.38, 8.04, +0.19), (+1.05, 8.04, +0.19)
+# ------------------------------------------------------------------------------
+def build_utility_power_pole():
+    clear_scene(arch=True)
+
+    # Reinforced concrete curb protector collar at base (Y = 0..0.65)
+    bm_c = bmesh.new()
+    _gltf_cyl(bm_c, 0.23, 0.20, 0.65, 0.0, 0.325, 0.0, segs=8)
+    new_mesh_obj("Pole_ConcreteBase", bm_c, "pbr_concrete", smooth=False, uv_scale=0.32)
+
+    # Creosote timber pole shaft (Y = 0.65..9.60) + twin cross-arms at Y = 7.80m & 8.90m (X in [-1.20, +1.20])
+    bm_t = bmesh.new()
+    _gltf_cyl(bm_t, 0.18, 0.115, 8.95, 0.0, 5.125, 0.0, segs=8)
+    _gltf_box(bm_t, -1.20, 1.20, 7.72, 7.88, 0.13, 0.25)  # lower cross-arm centered at y = 7.80m
+    _gltf_box(bm_t, -1.20, 1.20, 8.82, 8.98, 0.12, 0.24)  # upper cross-arm centered at y = 8.90m
+    new_mesh_obj("Pole_Timber", bm_t, "pbr_ash_earth", smooth=True, uv_scale=0.32, tint=(0.64, 0.58, 0.52))
+
+    # Dark Alloy: Cylindrical Pole-Pig Transformer (Z in [-0.55, -0.13]), V-Braces, Riser Pipe & 6 Ceramic Insulators
+    bm_d = bmesh.new()
+    dtints = {}
+    alloy_col = (0.85, 0.87, 0.90)
+    ceramic_col = (0.94, 0.96, 0.98)
+
+    # Pole-pig transformer drum at Y = 6.10..7.05, Z centered at -0.34 (spans Z in [-0.55, -0.13])
+    vt1 = _gltf_cyl(bm_d, 0.21, 0.21, 0.92, 0.0, 6.56, -0.34, segs=10)
+    vt2 = _gltf_box(bm_d, -0.10, 0.10, 6.22, 6.90, -0.15, 0.00)  # mounting bracket
+    vt3 = _gltf_cyl(bm_d, 0.025, 0.025, 6.20, 0.14, 3.75, -0.04, segs=6)  # conduit riser pipe
+    # Twin diagonal steel V-braces for both cross-arms
+    vb = []
+    for y_base, y_arm, z_arm in ((7.24, 7.72, 0.19), (8.34, 8.82, 0.18)):
+        vb.extend(_gltf_strut(bm_d, (0.0, y_base, 0.14), (-0.68, y_arm, z_arm), 0.035, 0.02))
+        vb.extend(_gltf_strut(bm_d, (0.0, y_base, 0.14), (0.68, y_arm, z_arm), 0.035, 0.02))
+    _tag_verts(dtints, vt1 + vt2 + vt3 + vb, alloy_col)
+
+    # 6 Ceramic Pin Insulators (exact wire anchor tips at Y=8.04m and Y=9.14m!)
+    ins_anchors = [
+        (-1.05, 7.88, 0.19), (0.38, 7.88, 0.19), (1.05, 7.88, 0.19),
+        (-1.05, 8.98, 0.18), (-0.38, 8.98, 0.18), (1.05, 8.98, 0.18),
+    ]
+    for ix, iy0, iz in ins_anchors:
+        vi = _gltf_cyl(bm_d, 0.052, 0.034, 0.18, ix, iy0 + 0.09, iz, segs=6)
+        _tag_verts(dtints, vi, ceramic_col)
+    # Two transformer high-voltage bushings on top of pole-pig
+    for bx in (-0.09, 0.09):
+        vbush = _gltf_cyl(bm_d, 0.035, 0.022, 0.20, bx, 7.12, -0.34, segs=6)
+        _tag_verts(dtints, vbush, ceramic_col)
+
+    new_mesh_obj("Pole_TransformerHardware", bm_d, "pbr_dark_alloy", smooth=True, uv_scale=0.34, per_vert_tints=_build_vert_tints(bm_d, dtints))
+
+    export_glb("utility_power_pole.glb")
+
+
+# ------------------------------------------------------------------------------
+# V7. VEHICLE PICKUP TRUCK (2.15m W(X) x 1.88m H(Y) x 5.15m D(Z), ~320 tris)
+#     Tintable pbr_painted_chassis cab (+Z front) + open rear cargo flatbed (-Z)
+#     with 1.25m low-cover bedsides hosting searchable Vehicle Trunk loot!
+# ------------------------------------------------------------------------------
+def build_vehicle_pickup_truck():
+    clear_scene(arch=True)
+
+    # --- 1. Tintable Painted Chassis Body (Cab + Hood + Open Rear Cargo Bed Sides & Tailgate) ---
+    bm_b = bmesh.new()
+    # Front hood & fenders (+Z: Z in [+0.86, +2.50], Y in [0.46, 1.20])
+    _gltf_box(bm_b, -0.96, 0.96, 0.62, 1.18, 0.86, 2.48)
+    for sx in (-1.0, 1.0):
+        # Front & rear flared wheel-arch fenders
+        _gltf_box(bm_b, sx * 0.86 if sx > 0 else -1.02, sx * 1.02 if sx > 0 else -0.86, 0.82, 1.16, 1.12, 2.04)
+        _gltf_box(bm_b, sx * 0.86 if sx > 0 else -1.02, sx * 1.02 if sx > 0 else -0.86, 0.82, 1.25, -2.02, -1.06)
+        # Side mirrors reaching exact X = +/-1.075m (2.15m W)
+        x0, x1 = (0.96, 1.075) if sx > 0 else (-1.075, -0.96)
+        _gltf_box(bm_b, x0, x1, 1.24, 1.38, 0.72, 0.86)
+
+    # Lower Cab Doors & Sill (Z in [-0.46, +0.86], Y in [0.44, 1.22])
+    _gltf_box(bm_b, -0.98, 0.98, 0.44, 1.22, -0.46, 0.86)
+    # Cab Roof Panel (Z in [-0.46, +0.58], Y in [1.74, 1.84]) + Hollow A & B/C Pillars!
+    _gltf_box(bm_b, -0.88, 0.88, 1.74, 1.84, -0.46, 0.58)
+    for sx in (-0.84, 0.84):
+        _gltf_strut(bm_b, (sx, 1.20, 0.84), (sx * 0.96, 1.76, 0.54), 0.10, 0.10)   # sloped A-pillar
+        _gltf_box(bm_b, sx - 0.05, sx + 0.05, 1.22, 1.74, -0.44, -0.28)            # rear cab C-pillar
+    _gltf_box(bm_b, -0.88, 0.88, 1.22, 1.42, -0.46, -0.36)  # rear cab bulkhead below rear window
+
+    # Open Rear Flatbed Cargo Box (Z in [-2.48, -0.48]): hollow interior bed!
+    # Left & Right 1.25m low-cover cargo bedsides + front bed bulkhead + slightly ajar tailgate
+    _gltf_box(bm_b, -1.00, -0.84, 0.52, 1.25, -2.48, -0.48)
+    _gltf_box(bm_b, 0.84, 1.00, 0.52, 1.25, -2.48, -0.48)
+    _gltf_box(bm_b, -0.84, 0.84, 0.58, 1.25, -0.60, -0.48)
+    # Slightly dropped/ajar tailgate at -Z (angled back ~16 deg for dynamic lootable silhouette!)
+    _gltf_box(bm_b, -0.84, 0.84, 0.56, 1.22, -2.52, -2.42, rot=(-0.26, 0.0, 0.0))
+    new_mesh_obj("Pickup_Body", bm_b, "pbr_painted_chassis", smooth=False, uv_scale=0.33)
+
+    # --- 2. Dark Alloy & Gunmetal: Chassis, Bed Liner, Bumpers, Grille, Cab Interior, Roll Bar & 4 Tires ---
+    bm_d = bmesh.new()
+    # Underframe + textured dark bed liner floor (Y = 0.48..0.58) + inner wheel-well tubs
+    _gltf_box(bm_d, -0.84, 0.84, 0.42, 0.58, -2.46, 2.35)
+    _gltf_box(bm_d, -0.84, -0.62, 0.58, 0.86, -1.96, -1.12)
+    _gltf_box(bm_d, 0.62, 0.84, 0.58, 0.86, -1.96, -1.12)
+    # Front heavy grille & front/rear steel bumpers (exact Z = -2.575..+2.575 = 5.15m!)
+    _gltf_box(bm_d, -0.86, 0.86, 0.66, 1.08, 2.48, 2.54)
+    _gltf_box(bm_d, -1.02, 1.02, 0.40, 0.62, 2.42, 2.575)
+    _gltf_box(bm_d, -1.02, 1.02, 0.38, 0.56, -2.575, -2.40)
+    # Cab dashboard & bench seat visible through hollow cab windows
+    _gltf_box(bm_d, -0.82, 0.82, 0.92, 1.18, 0.52, 0.80)
+    _gltf_box(bm_d, -0.80, 0.80, 0.62, 1.16, -0.34, -0.06)
+    # Tubular Steel Bed Roll-Bar peaking at exact Y = 1.88m (mat_idx=1 gunmetal)
+    _gltf_box(bm_d, -0.84, 0.84, 1.80, 1.88, -0.74, -0.64, mat_idx=1)
+    for sx in (-0.80, 0.80):
+        _gltf_box(bm_d, sx - 0.04, sx + 0.04, 1.25, 1.80, -0.74, -0.64, mat_idx=1)
+        _gltf_strut(bm_d, (sx, 1.82, -0.70), (sx, 1.25, -1.45), 0.06, 0.06, mat_idx=1)
+    # 4 All-Terrain Tires (r=0.41m) + Gunmetal Wheel Rims
+    for sx in (-0.88, 0.88):
+        for wz, steer in ((1.58, 0.16), (-1.54, 0.0)):
+            _gltf_cyl(bm_d, 0.41, 0.41, 0.26, sx, 0.41, wz, segs=12, rot=(0.0, math.pi * 0.5, steer))
+            rx = sx + math.copysign(0.12, sx)
+            _gltf_cyl(bm_d, 0.23, 0.23, 0.05, rx, 0.41, wz, segs=10, rot=(0.0, math.pi * 0.5, steer), mat_idx=1)
+    new_mesh_obj("Pickup_Details", bm_d, ["pbr_dark_alloy", "pbr_gunmetal"], smooth=False, uv_scale=0.34)
+
+    export_glb("vehicle_pickup_truck.glb")
+
+
+# ------------------------------------------------------------------------------
+# V8. VEHICLE DELIVERY VAN (2.35m W(X) x 2.55m H(Y) x 5.85m D(Z), ~312 tris)
+#     Tintable box delivery step-van / FEMA ambulance shell (+Z cab, -Z rear step bumper)
+# ------------------------------------------------------------------------------
+def build_vehicle_delivery_van():
+    clear_scene(arch=True)
+
+    # --- 1. Tintable Painted Chassis: Front Van Cab + Tall Box Cargo / Ambulance Shell ---
+    bm_b = bmesh.new()
+    # Short sloped van nose & front fenders (+Z: Z in [+2.02, +2.84])
+    _gltf_box(bm_b, -1.06, 1.06, 0.52, 1.24, 2.02, 2.84)
+    # Lower cab doors & hollow windshield/window cab (Z in [+1.08, +2.02], cab roof Y = 2.24m)
+    _gltf_box(bm_b, -1.08, 1.08, 0.48, 1.28, 1.08, 2.02)
+    _gltf_box(bm_b, -1.02, 1.02, 2.12, 2.24, 1.08, 1.84)
+    for sx in (-0.98, 0.98):
+        _gltf_strut(bm_b, (sx, 1.26, 2.00), (sx * 0.96, 2.16, 1.78), 0.10, 0.10)  # A-pillar
+        _gltf_box(bm_b, sx - 0.06, sx + 0.06, 1.28, 2.12, 1.08, 1.22)             # B-pillar
+        # Side mirrors reaching exact X = +/-1.175m (2.35m W)
+        x0, x1 = (1.08, 1.175) if sx > 0 else (-1.175, -1.08)
+        _gltf_box(bm_b, x0, x1, 1.38, 1.62, 1.74, 1.88)
+
+    # Box Cargo / Ambulance Shell (X in [-1.14, +1.14], Y in [0.52, 2.48], Z in [-2.72, +1.08])
+    _gltf_box(bm_b, -1.14, 1.14, 0.52, 2.48, -2.72, 1.08)
+    # Aerodynamic over-cab wind fairing / ambulance brow (Z in [+1.08, +1.68], Y in [2.24, 2.48])
+    _gltf_box(bm_b, -1.08, 1.08, 2.24, 2.48, 1.08, 1.68)
+    new_mesh_obj("Van_Body", bm_b, "pbr_painted_chassis", smooth=False, uv_scale=0.32)
+
+    # --- 2. Dark Alloy & Gunmetal: Rear Step Bumper, Grille, Tires, Roof Vent & Door Hardware ---
+    bm_d = bmesh.new()
+    # Underbody chassis rail + Front bumper & grille (+Z = +2.925) + Rear Heavy Step Bumper (-Z = -2.925)
+    _gltf_box(bm_d, -0.92, 0.92, 0.40, 0.52, -2.68, 2.68)
+    _gltf_box(bm_d, -1.10, 1.10, 0.40, 0.64, 2.76, 2.925)
+    _gltf_box(bm_d, -0.94, 0.94, 0.68, 1.12, 2.84, 2.90)
+    _gltf_box(bm_d, -1.14, 1.14, 0.36, 0.54, -2.925, -2.72)  # heavy diamond-plate rear step bumper!
+
+    # Cab interior dashboard & twin seats
+    _gltf_box(bm_d, -0.92, 0.92, 0.96, 1.24, 1.68, 1.96)
+    for sx in (-0.54, 0.54):
+        _gltf_box(bm_d, sx - 0.26, sx + 0.26, 0.66, 1.28, 1.18, 1.46)
+
+    # Side aluminum rub-rails, rear barn-door vertical locking bars & roof vent (peaking at Y = 2.55m!)
+    for sx in (-1.16, 1.16):
+        _gltf_box(bm_d, sx - 0.015, sx + 0.015, 0.98, 1.08, -2.68, 1.04, mat_idx=1)
+    for lx in (-0.12, 0.12):
+        _gltf_box(bm_d, lx - 0.025, lx + 0.025, 0.58, 2.40, -2.76, -2.72, mat_idx=1)
+    _gltf_box(bm_d, -0.58, 0.58, 2.48, 2.55, -0.95, -0.15, mat_idx=1)  # roof ventilator hatch
+    _gltf_box(bm_d, -0.72, 0.72, 2.48, 2.55, 1.18, 1.42)               # unlit roof lightbar housing
+
+    # 4 Commercial Van Wheels (r=0.42m) + Gunmetal Hub Rims
+    for sx in (-0.96, 0.96):
+        for wz in (1.84, -1.58):
+            _gltf_cyl(bm_d, 0.42, 0.42, 0.28, sx, 0.42, wz, segs=12, rot=(0.0, math.pi * 0.5, 0.0))
+            rx = sx + math.copysign(0.13, sx)
+            _gltf_cyl(bm_d, 0.24, 0.24, 0.05, rx, 0.42, wz, segs=10, rot=(0.0, math.pi * 0.5, 0.0), mat_idx=1)
+    new_mesh_obj("Van_Details", bm_d, ["pbr_dark_alloy", "pbr_gunmetal"], smooth=False, uv_scale=0.33)
+
+    # Rear cargo door recessed upper observation panes (proud of -2.72 rear door by 2cm)
+    bm_w = bmesh.new()
+    for wx in (-0.56, 0.56):
+        _gltf_box(bm_w, wx - 0.30, wx + 0.30, 1.62, 2.18, -2.745, -2.72)
+    new_mesh_obj("Van_RearGlass", bm_w, "pbr_window_facade", smooth=False, ground_ao=False, uv_scale=0.34)
+
+    export_glb("vehicle_delivery_van.glb")
+
+
+# ------------------------------------------------------------------------------
+# V9. DUMPSTER ALLEY BIN (2.10m W(X) x 1.42m H(Y) x 1.55m D(Z), ~132 tris)
+#     Heavy commercial steel dumpster (pbr_painted_chassis + pbr_polymer ribbed lids)
+# ------------------------------------------------------------------------------
+def build_dumpster_alley_bin():
+    clear_scene(arch=True)
+
+    # Tintable Painted Steel Hopper Body + Side Forklift Sleeves & Stiffening Ribs
+    bm_b = bmesh.new()
+    # Main hopper prism with sloped +Z front face (profile in Blender (Y=-Z, Z=Y), extruded along X=1.88m)
+    hopper_prof = [
+        (0.75, 0.10), (-0.58, 0.10), (-0.775, 1.20), (-0.68, 1.24), (0.75, 1.34),
+    ]
+    add_prism_bm(bm_b, hopper_prof, 1.88, axis="X", loc=(0.0, 0.0, 0.0))
+    # Side forklift fork sleeves reaching exact X = +/-1.05m (2.10m W) + 3 rear/front vertical ribs
+    for sx in (-1.0, 1.0):
+        x0, x1 = (0.94, 1.05) if sx > 0 else (-1.05, -0.94)
+        _gltf_box(bm_b, x0, x1, 0.72, 0.90, -0.62, 0.52)
+        rx0, rx1 = (0.94, 0.98) if sx > 0 else (-0.98, -0.94)
+        for rz in (-0.55, 0.0, 0.45):
+            _gltf_box(bm_b, rx0, rx1, 0.14, 1.24, rz - 0.05, rz + 0.05)
+    new_mesh_obj("Dumpster_Body", bm_b, "pbr_painted_chassis", smooth=False, uv_scale=0.33)
+
+    # Polymer Twin Ribbed Flip Lids (left lid closed, right lid slightly popped/ajar; peak Y = 1.42m)
+    bm_l = bmesh.new()
+    add_box_bm(bm_l, size=(0.90, 1.46, 0.06), loc=(-0.47, 0.02, 1.32), rot=(0.07, 0.0, 0.0))
+    for rx in (-0.74, -0.47, -0.20):
+        add_box_bm(bm_l, size=(0.08, 1.42, 0.04), loc=(rx, 0.02, 1.36), rot=(0.07, 0.0, 0.0))
+    # Right lid propped slightly ajar (~7 deg) reaching exact Y = 1.42m!
+    add_box_bm(bm_l, size=(0.90, 1.46, 0.06), loc=(0.47, 0.02, 1.35), rot=(-0.03, 0.0, 0.0))
+    for rx in (0.20, 0.47, 0.74):
+        add_box_bm(bm_l, size=(0.08, 1.42, 0.04), loc=(rx, 0.02, 1.39), rot=(-0.03, 0.0, 0.0))
+    new_mesh_obj("Dumpster_Lids", bm_l, "pbr_polymer", smooth=False, uv_scale=0.34)
+
+    # Dark Alloy Bottom Skids & Rear Lid Hinge Rod
+    bm_d = bmesh.new()
+    for sx in (-0.76, 0.76):
+        _gltf_box(bm_d, sx - 0.08, sx + 0.08, 0.00, 0.10, -0.72, 0.56)
+    _gltf_cyl(bm_d, 0.028, 0.028, 1.94, 0.0, 1.35, -0.75, segs=6, rot=(0.0, math.pi * 0.5, 0.0))
+    new_mesh_obj("Dumpster_Hardware", bm_d, "pbr_dark_alloy", smooth=False, uv_scale=0.34)
+
+    export_glb("dumpster_alley_bin.glb")
+
+
+# ------------------------------------------------------------------------------
+# V10. SUBURBAN MAILBOX CLUSTER (0.55m W(X) x 1.22m H(Y) x 0.65m D(Z), ~176 tris)
+#      Curbside T-post + twin curved suburban rural mailboxes & red signal flag
+# ------------------------------------------------------------------------------
+def build_suburban_mailbox_cluster():
+    clear_scene(arch=True)
+
+    # Dark Alloy Curbside Post, Footing Flange, Cross-Arm Plank & Diagonal Brace
+    bm_d = bmesh.new()
+    _gltf_box(bm_d, -0.11, 0.11, 0.00, 0.06, -0.11, 0.11)     # base anchor plate
+    _gltf_box(bm_d, -0.055, 0.055, 0.06, 0.96, -0.10, 0.01)   # main vertical post
+    _gltf_box(bm_d, -0.275, 0.26, 0.90, 0.96, -0.18, 0.18)    # cross-arm mounting board
+    _gltf_strut(bm_d, (0.0, 0.56, -0.04), (0.0, 0.90, 0.16), 0.07, 0.07)
+    new_mesh_obj("Mailbox_Post", bm_d, "pbr_dark_alloy", smooth=False, uv_scale=0.34)
+
+    # Painted Chassis: Twin Curved Suburban Mailboxes (X in [-0.275, +0.275], Z in [-0.325, +0.325]) + Red Flag
+    bm_p = bmesh.new()
+    ptints = {}
+    box_l_col = (0.82, 0.85, 0.88)
+    box_r_col = (0.54, 0.58, 0.54)
+    flag_red = (0.88, 0.21, 0.19)
+
+    for mx, col in ((-0.155, box_l_col), (0.145, box_r_col)):
+        vb = _gltf_box(bm_p, mx - 0.118, mx + 0.115, 0.96, 1.12, -0.325, 0.30)
+        vt = _gltf_cyl(bm_p, 0.115, 0.115, 0.625, mx, 1.10, -0.012, segs=8, rot=(math.pi * 0.5, 0.0, 0.0))
+        vp = _gltf_box(bm_p, mx - 0.04, mx + 0.04, 1.14, 1.19, 0.30, 0.325)
+        _tag_verts(ptints, vb + vt + vp, col)
+
+    # Raised red mail flag on +X outer side reaching exact X=+0.275, Y=1.22m!
+    vf1 = _gltf_box(bm_p, 0.262, 0.275, 1.02, 1.22, 0.14, 0.17)
+    vf2 = _gltf_box(bm_p, 0.262, 0.275, 1.15, 1.22, 0.05, 0.14)
+    _tag_verts(ptints, vf1 + vf2, flag_red)
+    new_mesh_obj("Mailbox_Boxes", bm_p, "pbr_painted_chassis", smooth=True, uv_scale=0.34, per_vert_tints=_build_vert_tints(bm_p, ptints))
+
+    export_glb("suburban_mailbox_cluster.glb")
+
+
+# ------------------------------------------------------------------------------
+# V11. FIRE HYDRANT (0.48m W(X) x 0.86m H(Y) x 0.48m D(Z), ~228 tris)
+#      Cast-iron street-corner hydrant (pbr_painted_chassis municipal red + iron caps)
+# ------------------------------------------------------------------------------
+def build_fire_hydrant():
+    clear_scene(arch=True)
+    bm = bmesh.new()
+    ptints = {}
+    hyd_red = (0.84, 0.22, 0.18)
+    iron_cap = (0.74, 0.76, 0.78)
+
+    # Base bolting flange + fluted barrel + upper collar + domed bonnet + top pentagon nut (Y = 0..0.86m)
+    v_base = _gltf_cyl(bm, 0.19, 0.17, 0.10, 0.0, 0.05, 0.0, segs=8)
+    v_body = _gltf_cyl(bm, 0.135, 0.145, 0.50, 0.0, 0.35, 0.0, segs=8)
+    v_ring = _gltf_cyl(bm, 0.175, 0.175, 0.06, 0.0, 0.63, 0.0, segs=8)
+    v_dome = _gltf_cyl(bm, 0.155, 0.075, 0.14, 0.0, 0.73, 0.0, segs=8)
+    _tag_verts(ptints, v_base + v_body + v_ring + v_dome, hyd_red)
+
+    v_nut = _gltf_cyl(bm, 0.036, 0.032, 0.06, 0.0, 0.83, 0.0, segs=6)
+    # Front (+Z) large steamer pumper nozzle & rear spine boss (Z in [-0.24, +0.24] = 0.48m)
+    v_noz_f = _gltf_cyl(bm, 0.088, 0.082, 0.11, 0.0, 0.44, 0.185, segs=8, rot=(math.pi * 0.5, 0.0, 0.0))
+    v_bos_b = _gltf_box(bm, -0.05, 0.05, 0.10, 0.58, -0.24, -0.13)
+    _tag_verts(ptints, v_bos_b, hyd_red)
+    # Left & Right 2.5-inch hose nozzles reaching exact X = +/-0.24m (0.48m W)
+    v_noz_l = _gltf_cyl(bm, 0.062, 0.058, 0.11, -0.185, 0.49, 0.0, segs=8, rot=(0.0, math.pi * 0.5, 0.0))
+    v_noz_r = _gltf_cyl(bm, 0.062, 0.058, 0.11, 0.185, 0.49, 0.0, segs=8, rot=(0.0, math.pi * 0.5, 0.0))
+    _tag_verts(ptints, v_nut + v_noz_f + v_noz_l + v_noz_r, iron_cap)
+
+    new_mesh_obj("Fire_Hydrant", bm, "pbr_painted_chassis", smooth=True, uv_scale=0.34, per_vert_tints=_build_vert_tints(bm, ptints))
+    export_glb("fire_hydrant.glb")
+
+
+# ------------------------------------------------------------------------------
+# V12. STREET SIGN POST (0.95m W(X) x 2.85m H(Y) x 0.95m D(Z), ~140 tris)
+#      Galvanized corner post (pbr_gunmetal) + crossed street-name blades & evac sign
+# ------------------------------------------------------------------------------
+def build_street_sign_post():
+    clear_scene(arch=True)
+
+    # Galvanized Corner Post + Base Socket Collar + Blade Brackets (Y = 0..2.85m)
+    bm_g = bmesh.new()
+    _gltf_cyl(bm_g, 0.095, 0.085, 0.18, 0.0, 0.09, 0.0, segs=8)
+    _gltf_cyl(bm_g, 0.038, 0.036, 2.67, 0.0, 1.515, 0.0, segs=8)  # peaks at exact Y = 2.85m!
+    _gltf_box(bm_g, -0.06, 0.06, 2.52, 2.56, -0.06, 0.06)
+    _gltf_box(bm_g, -0.06, 0.06, 2.74, 2.78, -0.06, 0.06)
+    new_mesh_obj("StreetSign_Post", bm_g, "pbr_gunmetal", smooth=True, uv_scale=0.34)
+
+    # Painted Chassis: Crossed Green Street-Name Blades (0.95m X x 0.95m Z) + Diamond Evac Route Sign
+    bm_p = bmesh.new()
+    ptints = {}
+    muni_green = (0.20, 0.46, 0.32)
+    legend_wht = (0.90, 0.90, 0.86)
+    evac_amber = (0.92, 0.68, 0.18)
+
+    vb_x = _gltf_box(bm_p, -0.475, 0.475, 2.56, 2.74, -0.015, 0.015)
+    vb_z = _gltf_box(bm_p, -0.015, 0.015, 2.34, 2.52, -0.475, 0.475)
+    _tag_verts(ptints, vb_x + vb_z, muni_green)
+
+    vl_x = _gltf_box(bm_p, -0.36, 0.36, 2.62, 2.68, -0.025, 0.025)
+    vl_z = _gltf_box(bm_p, -0.025, 0.025, 2.40, 2.46, -0.36, 0.36)
+    _tag_verts(ptints, vl_x + vl_z, legend_wht)
+
+    vd = add_box_bm(bm_p, size=(0.48, 0.024, 0.48), loc=(0.02, -0.06, 1.85), rot=(0.0, math.pi * 0.25, 0.04))
+    _tag_verts(ptints, vd, evac_amber)
+    new_mesh_obj("StreetSign_Blades", bm_p, "pbr_painted_chassis", smooth=False, uv_scale=0.34, per_vert_tints=_build_vert_tints(bm_p, ptints))
+
+    export_glb("street_sign_post.glb")
+
+
+# ------------------------------------------------------------------------------
+# V13. FALLEN TREE TRUNK (6.80m W(X) x 1.35m H(Y) x 2.10m D(Z), ~338 tris)
+#      Storm-uprooted oak trunk (1.12m crouch cover) & flared root ball (pbr_ash_earth)
+# ------------------------------------------------------------------------------
+def build_fallen_tree_trunk():
+    clear_scene(arch=True)
+    bm = bmesh.new()
+    ttints = {}
+    bark_col = (0.72, 0.68, 0.63)
+    root_col = (0.52, 0.48, 0.44)
+
+    # Main storm-uprooted gnarled oak trunk sweeping along X from -2.65m to +2.85m (glTF Z=-by, Y=bz)
+    trunk_pts = [
+        Vector((-2.62, 0.04, 0.56)),
+        Vector((-1.40, -0.10, 0.53)),
+        Vector((0.00, 0.12, 0.51)),
+        Vector((1.35, -0.06, 0.45)),
+        Vector((2.55, 0.08, 0.38)),
+    ]
+    trunk_r = [0.53, 0.47, 0.43, 0.36, 0.25]
+    vt = add_tube_path_bm(bm, trunk_pts, trunk_r, segs=7)
+    _tag_verts(ttints, vt, bark_col)
+
+    # Upturned Root Ball Mass at -X end (X in [-3.40, -2.35], Y in [0.00, 1.35], Z in [-1.05, +1.05] = 2.10m D!)
+    vr_ball = add_sphere_bm(bm, radius=0.66, scale=(0.60, 1.40, 0.98), loc=(-2.80, 0.0, 0.66), segs=8, rings=5)
+    _tag_verts(ttints, vr_ball, root_col)
+    root_spurs = [
+        [Vector((-2.70, 0.0, 0.72)), Vector((-3.12, -0.44, 1.06)), Vector((-3.37, -0.70, 1.31))],
+        [Vector((-2.72, 0.15, 0.68)), Vector((-3.16, 0.64, 0.94)), Vector((-3.36, 1.01, 1.10))],
+        [Vector((-2.68, -0.20, 0.55)), Vector((-3.08, -0.80, 0.42)), Vector((-3.32, -1.01, 0.18))],
+        [Vector((-2.62, 0.25, 0.38)), Vector((-3.04, 0.76, 0.22)), Vector((-3.30, 0.92, 0.05))],
+        [Vector((-2.50, -0.18, 0.32)), Vector((-2.94, -0.42, 0.12)), Vector((-3.26, -0.52, 0.05))],
+    ]
+    for pts in root_spurs:
+        vr = add_tube_path_bm(bm, pts, [0.17, 0.10, 0.038], segs=5)
+        _tag_verts(ttints, vr, root_col)
+
+    # 3 Shattered Upper Crown Limbs at +X end reaching exact X=+3.40m, Y=1.18m!
+    crown_limbs = [
+        ([Vector((1.85, -0.04, 0.52)), Vector((2.66, -0.48, 0.84)), Vector((3.36, -0.76, 1.15))], [0.21, 0.13, 0.045]),
+        ([Vector((2.15, 0.06, 0.42)), Vector((2.86, 0.56, 0.58)), Vector((3.35, 0.84, 0.72))], [0.18, 0.11, 0.042]),
+        ([Vector((0.45, 0.10, 0.62)), Vector((1.10, 0.52, 0.92)), Vector((1.65, 0.76, 1.12))], [0.15, 0.09, 0.038]),
+    ]
+    for pts, rads in crown_limbs:
+        vc = add_tube_path_bm(bm, pts, rads, segs=5)
+        _tag_verts(ttints, vc, bark_col)
+
+    # Clamp ground floor cleanly to Z >= 0.00 so minY == 0.00m!
+    for v in bm.verts:
+        if v.co.z < 0.0:
+            v.co.z = 0.0
+
+    new_mesh_obj("Fallen_Tree", bm, "pbr_ash_earth", smooth=True, uv_scale=0.32, per_vert_tints=_build_vert_tints(bm, ttints))
+    export_glb("fallen_tree_trunk.glb")
+
+
+# ------------------------------------------------------------------------------
+# V14. PROP MED CABINET (0.85m W(X) x 1.45m H(Y) x 0.42m D(Z), ~316 tris)
+#      Grounded clinical pharmacy/bathroom steel-and-glass medicine cabinet on stand
+# ------------------------------------------------------------------------------
+def build_prop_med_cabinet():
+    clear_scene(arch=True)
+
+    # Dark Alloy: Lower Stand Legs, Interior Clinical Shelves, Medicine Bottle Vials & Door Handles
+    bm_d = bmesh.new()
+    for sx in (-0.39, 0.39):
+        for sz in (-0.18, 0.18):
+            _gltf_box(bm_d, sx - 0.025, sx + 0.025, 0.00, 0.68, sz - 0.025, sz + 0.025)
+    # 2 interior stainless medicine shelves + stocked pill/antiseptic bottles visible behind glass!
+    for sy in (0.94, 1.18):
+        _gltf_box(bm_d, -0.37, 0.37, sy, sy + 0.025, -0.17, 0.09)
+    for bx, by, r, h in ((-0.26, 0.965, 0.036, 0.13), (-0.14, 0.965, 0.030, 0.11), (0.16, 0.965, 0.040, 0.15), (-0.20, 1.205, 0.034, 0.12), (0.08, 1.205, 0.038, 0.13)):
+        _gltf_cyl(bm_d, r, r, h, bx, by + h * 0.5, -0.03, segs=6)
+    # Door handles on +Z
+    _gltf_box(bm_d, -0.05, -0.025, 1.02, 1.14, 0.14, 0.17)
+    _gltf_box(bm_d, 0.03, 0.055, 1.02, 1.14, 0.18, 0.21)
+    new_mesh_obj("MedCabinet_Frame", bm_d, "pbr_dark_alloy", smooth=False, uv_scale=0.34)
+
+    # Painted Chassis: Enamel White Lower Cabinet + Countertop + Recessed Upper Cabinet Carcass & Medical Cross Emblem
+    bm_p = bmesh.new()
+    ptints = {}
+    enamel_wht = (0.90, 0.93, 0.92)
+    med_cross = (0.20, 0.62, 0.50)
+
+    vc1 = _gltf_box(bm_p, -0.37, 0.37, 0.10, 0.68, -0.17, 0.17)       # lower storage cupboard
+    vc2 = _gltf_box(bm_p, -0.425, 0.425, 0.68, 0.73, -0.21, 0.21)     # countertop lip (exact 0.85m W x 0.42m D!)
+    # Upper hutch carcass (back, left, right, top — hollow front facing +Z!)
+    vc3 = _gltf_box(bm_p, -0.40, 0.40, 0.73, 1.37, -0.20, -0.16)      # rear panel
+    vc4 = _gltf_box(bm_p, -0.40, -0.36, 0.73, 1.37, -0.16, 0.13)      # left side
+    vc5 = _gltf_box(bm_p, 0.36, 0.40, 0.73, 1.37, -0.16, 0.13)        # right side
+    vc6 = _gltf_box(bm_p, -0.41, 0.41, 1.37, 1.45, -0.205, 0.15)      # crown header (exact Y = 1.45m!)
+    _tag_verts(ptints, vc1 + vc2 + vc3 + vc4 + vc5 + vc6, enamel_wht)
+
+    # Grounded painted medical cross relief on crown header (non-emissive!)
+    vx1 = _gltf_box(bm_p, -0.025, 0.025, 1.38, 1.44, 0.15, 0.17)
+    vx2 = _gltf_box(bm_p, -0.065, 0.065, 1.398, 1.422, 0.15, 0.165)
+    _tag_verts(ptints, vx1 + vx2, med_cross)
+    new_mesh_obj("MedCabinet_Body", bm_p, "pbr_painted_chassis", smooth=False, uv_scale=0.34, per_vert_tints=_build_vert_tints(bm_p, ptints))
+
+    # Window Facade: Twin Clinical Glass Doors (left closed flush, right pried slightly ajar!)
+    bm_w = bmesh.new()
+    _gltf_box(bm_w, -0.35, -0.01, 0.75, 1.35, 0.11, 0.14)
+    _gltf_box(bm_w, 0.01, 0.35, 0.75, 1.35, 0.13, 0.16, rot=(0.0, 0.0, -0.14))
+    new_mesh_obj("MedCabinet_Glass", bm_w, "pbr_window_facade", smooth=False, ground_ao=False, uv_scale=0.34, tint=(0.84, 0.90, 0.94))
+
+    export_glb("prop_med_cabinet.glb")
+
+
+# ------------------------------------------------------------------------------
+# V15. PROP PANTRY SHELF (1.25m W(X) x 1.55m H(Y) x 0.52m D(Z), ~332 tris)
+#      Stocked household/bodega 4-tier metal pantry rack w/ ration tins & cartons
+# ------------------------------------------------------------------------------
+def build_prop_pantry_shelf():
+    clear_scene(arch=True)
+
+    # Rusted Metal: 4 Slotted Angle-Iron Corner Posts, Rear Cross-Braces & 4 Shelf Decks
+    bm_m = bmesh.new()
+    for sx in (-0.60, 0.60):
+        for sz in (-0.235, 0.235):
+            _gltf_box(bm_m, sx - 0.025, sx + 0.025, 0.00, 1.55, sz - 0.025, sz + 0.025)
+    for sy in (0.14, 0.58, 1.02, 1.44):
+        _gltf_box(bm_m, -0.625, 0.625, sy, sy + 0.04, -0.26, 0.26)
+    _gltf_strut(bm_m, (-0.58, 0.18, -0.24), (0.58, 1.44, -0.24), 0.025, 0.015)
+    _gltf_strut(bm_m, (0.58, 0.18, -0.24), (-0.58, 1.44, -0.24), 0.025, 0.015)
+    new_mesh_obj("Pantry_Rack", bm_m, "pbr_rusted_metal", smooth=False, uv_scale=0.34)
+
+    # Painted Chassis: Assorted Canned Ration Tins, Dry-Goods Cartons & Water Jug on Mid/Upper Shelves
+    bm_p = bmesh.new()
+    ptints = {}
+    olive_tin = (0.46, 0.52, 0.38)
+    ochre_box = (0.82, 0.68, 0.42)
+    red_tin = (0.76, 0.28, 0.22)
+    blue_jug = (0.42, 0.58, 0.72)
+
+    vb1 = _gltf_box(bm_p, -0.50, -0.24, 0.62, 0.90, -0.14, 0.12)
+    vb2 = _gltf_box(bm_p, -0.20, 0.02, 0.62, 0.86, -0.10, 0.14, rot=(0.0, 0.0, 0.10))
+    _tag_verts(ptints, vb1 + vb2, ochre_box)
+    vj = _gltf_box(bm_p, 0.20, 0.46, 0.62, 0.94, -0.14, 0.14)
+    _tag_verts(ptints, vj, blue_jug)
+
+    for tx, tz, h, col in ((-0.44, 0.04, 0.15, olive_tin), (-0.28, 0.08, 0.15, red_tin), (-0.36, -0.10, 0.16, olive_tin), (0.12, 0.02, 0.16, red_tin), (0.32, 0.05, 0.15, olive_tin)):
+        vt = _gltf_cyl(bm_p, 0.062, 0.062, h, tx, 1.06 + h * 0.5, tz, segs=8)
+        _tag_verts(ptints, vt, col)
+    vb3 = _gltf_box(bm_p, -0.34, 0.10, 1.48, 1.55, -0.14, 0.12)
+    _tag_verts(ptints, vb3, ochre_box)
+    new_mesh_obj("Pantry_Provisions", bm_p, "pbr_painted_chassis", smooth=False, uv_scale=0.34, per_vert_tints=_build_vert_tints(bm_p, ptints))
+
+    # Concrete / Burlap-Tone Bulk Grain Sacks on Bottom Shelf (Y = 0.18..0.46)
+    bm_c = bmesh.new()
+    _gltf_box(bm_c, -0.48, -0.04, 0.18, 0.38, -0.18, 0.16)
+    _gltf_box(bm_c, 0.04, 0.48, 0.18, 0.34, -0.16, 0.18, rot=(0.0, 0.0, -0.06))
+    new_mesh_obj("Pantry_Sacks", bm_c, "pbr_concrete", smooth=False, uv_scale=0.34, tint=(0.82, 0.78, 0.70))
+
+    export_glb("prop_pantry_shelf.glb")
+
+
+# ------------------------------------------------------------------------------
+# V16. PROP TOOLBOX BENCH (1.35m W(X) x 1.12m H(Y) x 0.62m D(Z), ~216 tris)
+#      Mechanic's steel workbench w/ vise & red/rusted multi-drawer tool chest
+# ------------------------------------------------------------------------------
+def build_prop_toolbox_bench():
+    clear_scene(arch=True)
+
+    # Dark Alloy: Heavy Steel Workbench Legs, Bench Vise (+Z/-X corner) & Drawer Pulls
+    bm_d = bmesh.new()
+    for sx in (-0.63, 0.63):
+        for sz in (-0.27, 0.27):
+            _gltf_box(bm_d, sx - 0.035, sx + 0.035, 0.00, 0.78, sz - 0.035, sz + 0.035)
+    _gltf_box(bm_d, -0.56, -0.38, 0.84, 0.98, 0.12, 0.31)
+    _gltf_box(bm_d, -0.54, -0.40, 0.90, 1.02, 0.02, 0.12)
+    for dy in (0.34, 0.50, 0.66):
+        _gltf_box(bm_d, 0.08, 0.54, dy, dy + 0.03, 0.24, 0.27)
+    for dy, dz in ((0.90, 0.25), (0.98, 0.19), (1.05, 0.19)):
+        _gltf_box(bm_d, 0.12, 0.52, dy, dy + 0.024, dz, dz + 0.025)
+    new_mesh_obj("ToolBench_Frame", bm_d, "pbr_dark_alloy", smooth=False, uv_scale=0.34)
+
+    # Rusted Metal: Thick Oil-Stained Steel Worktop (1.35m x 0.62m), Backstop Lip & Lower Shelf
+    bm_m = bmesh.new()
+    _gltf_box(bm_m, -0.675, 0.675, 0.78, 0.84, -0.31, 0.31)
+    _gltf_box(bm_m, -0.675, 0.675, 0.84, 0.94, -0.31, -0.26)
+    _gltf_box(bm_m, -0.63, 0.63, 0.14, 0.18, -0.27, 0.27)
+    new_mesh_obj("ToolBench_Top", bm_m, "pbr_rusted_metal", smooth=False, uv_scale=0.34)
+
+    # Painted Chassis: Weathered Mechanic-Red Lower 3-Drawer Cabinet + Top Multi-Drawer Tool Chest (Y up to 1.12m!)
+    bm_p = bmesh.new()
+    mech_red = (0.80, 0.20, 0.17)
+    _gltf_box(bm_p, 0.02, 0.60, 0.18, 0.78, -0.24, 0.24)
+    _gltf_box(bm_p, 0.06, 0.58, 0.84, 1.12, -0.23, 0.19)
+    _gltf_box(bm_p, 0.09, 0.55, 0.86, 0.93, 0.19, 0.25)
+    new_mesh_obj("ToolBench_Chests", bm_p, "pbr_painted_chassis", smooth=False, uv_scale=0.34, tint=mech_red)
+
+    export_glb("prop_toolbox_bench.glb")
+
+
+# ------------------------------------------------------------------------------
+# V17. PROP POLICE LOCKER (1.10m W(X) x 1.85m H(Y) x 0.55m D(Z), ~240 tris)
+#      Ventilated heavy steel twin-bay police/armory gear locker
+# ------------------------------------------------------------------------------
+def build_prop_police_locker():
+    clear_scene(arch=True)
+
+    # Dark Alloy: Heavy-Gauge Steel Locker Carcass, Sloped Dust Crown & Twin Locker Doors
+    bm_d = bmesh.new()
+    _gltf_box(bm_d, -0.55, 0.55, 0.00, 0.08, -0.275, 0.25)
+    _gltf_box(bm_d, -0.55, 0.55, 0.08, 1.78, -0.275, -0.22)  # rear wall
+    _gltf_box(bm_d, -0.55, -0.50, 0.08, 1.78, -0.22, 0.23)   # left side
+    _gltf_box(bm_d, 0.50, 0.55, 0.08, 1.78, -0.22, 0.23)     # right side
+    _gltf_box(bm_d, -0.02, 0.02, 0.08, 1.78, -0.22, 0.22)    # center bay partition
+    _gltf_box(bm_d, -0.55, 0.55, 1.78, 1.85, -0.275, 0.255)  # heavy top cap
+    _gltf_box(bm_d, -0.49, -0.03, 0.10, 1.76, 0.22, 0.255)   # Left Locker Door
+    _gltf_box(bm_d, 0.03, 0.49, 0.10, 1.76, 0.22, 0.255, rot=(0.0, 0.0, -0.08))  # Right Locker Door (exact Z<=+0.275!)
+    new_mesh_obj("PoliceLocker_Body", bm_d, "pbr_dark_alloy", smooth=False, uv_scale=0.33, tint=(0.78, 0.84, 0.90))
+
+    # Gunmetal: Louver Ventilation Grilles, Recessed Padlock Latch Hasps & Interior Armory Rack
+    bm_g = bmesh.new()
+    for ly in (0.26, 0.36, 1.50, 1.60):
+        _gltf_box(bm_g, -0.40, -0.12, ly, ly + 0.04, 0.255, 0.272)
+        _gltf_box(bm_g, 0.12, 0.40, ly, ly + 0.04, 0.258, 0.275)
+    _gltf_box(bm_g, -0.10, -0.05, 0.88, 1.02, 0.255, 0.275)
+    _gltf_box(bm_g, 0.05, 0.10, 0.88, 1.02, 0.258, 0.275)
+    _gltf_box(bm_g, 0.02, 0.50, 1.36, 1.40, -0.22, 0.18)
+    _gltf_box(bm_g, 0.16, 0.24, 0.10, 1.12, -0.12, -0.04)
+    new_mesh_obj("PoliceLocker_Hardware", bm_g, "pbr_gunmetal", smooth=False, uv_scale=0.34)
+
+    export_glb("prop_police_locker.glb")
+
+
+# ------------------------------------------------------------------------------
+# V18. PROP CIVILIAN DUFFEL (0.92m W(X) x 0.46m H(Y) x 0.52m D(Z), ~252 tris)
+#      Weatherproof canvas evacuation duffel bag & leaned survival pouch on ground
+# ------------------------------------------------------------------------------
+def build_prop_civilian_duffel():
+    clear_scene(arch=True)
+
+    # Tactical Fabric: Sculpted Stuffed Canvas Evacuation Duffel + Leaned Side Rucksack Pouch
+    bm_f = bmesh.new()
+    ftints = {}
+    duffel_khaki = (0.78, 0.76, 0.64)
+    pouch_olive = (0.62, 0.68, 0.58)
+
+    rings = []
+    duffel_specs = [
+        (-0.46, 0.10, 0.14),
+        (-0.38, 0.18, 0.19),
+        (-0.18, 0.205, 0.21),
+        (0.04, 0.20, 0.205),
+        (0.22, 0.175, 0.185),
+        (0.29, 0.09, 0.13),
+    ]
+    for gx, ry, rz in duffel_specs:
+        ring = []
+        for s in range(10):
+            a = (s / 10.0) * math.tau
+            ca, sa = math.cos(a), math.sin(a)
+            gy = max(0.01, 0.20 + sa * ry)
+            gz = -0.02 + ca * rz
+            ring.append(Vector((gx, -gz, gy)))
+        rings.append(ring)
+    vd = add_loft_rings_bm(bm_f, rings, cap_start=True, cap_end=True)
+    _tag_verts(ftints, vd, duffel_khaki)
+
+    # Leaned compact daypack / bedroll pouch resting against +X/+Z side (exact X in [-0.46, +0.46], Y in [0, 0.46], Z in [-0.26, +0.26]!)
+    vp1 = _gltf_box(bm_f, 0.18, 0.43, 0.02, 0.445, -0.14, 0.23, rot=(0.06, 0.0, 0.12))
+    vp2 = _gltf_cyl(bm_f, 0.082, 0.082, 0.44, -0.10, 0.085, -0.178, segs=8, rot=(0.0, math.pi * 0.5, 0.0))
+    _tag_verts(ftints, vp1 + vp2, pouch_olive)
+    new_mesh_obj("Duffel_Canvas", bm_f, "pbr_tactical_fabric", smooth=True, uv_scale=0.34, per_vert_tints=_build_vert_tints(bm_f, ftints))
+
+    # Polymer: Heavy Black Webbing Wrap Straps, Waterproof Skid Pad & Top Grab Handle
+    bm_p = bmesh.new()
+    _gltf_box(bm_p, -0.38, 0.22, 0.00, 0.03, -0.20, 0.17)
+    for sx in (-0.24, 0.06):
+        _gltf_box(bm_p, sx - 0.035, sx + 0.035, 0.02, 0.415, -0.235, 0.205)
+    _gltf_box(bm_p, -0.22, 0.04, 0.415, 0.455, -0.06, 0.02)
+    _gltf_box(bm_p, -0.30, 0.26, 0.01, 0.05, 0.18, 0.26)
+    new_mesh_obj("Duffel_Webbing", bm_p, "pbr_polymer", smooth=False, uv_scale=0.34)
+
+    # Dark Alloy: Heavy Top Zipper Track, End D-Rings & Strap Buckles
+    bm_d = bmesh.new()
+    _gltf_box(bm_d, -0.36, 0.20, 0.39, 0.415, -0.035, 0.005)
+    _gltf_box(bm_d, -0.46, -0.42, 0.18, 0.23, -0.05, 0.02)
+    _gltf_box(bm_d, 0.26, 0.30, 0.18, 0.23, -0.05, 0.02)
+    new_mesh_obj("Duffel_Hardware", bm_d, "pbr_dark_alloy", smooth=False, uv_scale=0.34)
+
+    export_glb("prop_civilian_duffel.glb")
+
+
+# ==============================================================================
 # MAIN BUILD ENTRYPOINT
 # ==============================================================================
 def main():
@@ -4508,6 +5615,29 @@ def main():
         build_building_garage_enterable,
         build_yard_fence_segment,
         build_road_sign_gantry,
+    ]
+    v4_builders = [
+        # 3 Enterable Interstitial Buildings / Shelters
+        build_building_bodega_diner,
+        build_building_motel_strip,
+        build_fema_triage_tent,
+        # 10 Logical Interstitial Street, Yard & Road Props
+        build_fema_checkpoint_booth,
+        build_bus_stop_shelter,
+        build_utility_power_pole,
+        build_vehicle_pickup_truck,
+        build_vehicle_delivery_van,
+        build_dumpster_alley_bin,
+        build_suburban_mailbox_cluster,
+        build_fire_hydrant,
+        build_street_sign_post,
+        build_fallen_tree_trunk,
+        # 5 Grounded Photorealistic Contextual Searchable Container Props
+        build_prop_med_cabinet,
+        build_prop_pantry_shelf,
+        build_prop_toolbox_bench,
+        build_prop_police_locker,
+        build_prop_civilian_duffel,
     ]
     builders = [
         # 1. Hero & Enterable Architecture (7 + 1 compat alias)
@@ -4559,10 +5689,19 @@ def main():
         build_tripod_leg_segment,
         # 7. Open-World Neighborhood Enterable Buildings & Street Landmarks (6)
         *expansion_builders,
+        # 8. v4 Interstitial Architecture, Street Details & Contextual Loot Containers (18)
+        *v4_builders,
     ]
 
     cli_args = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
-    if "--only-expansion" in cli_args:
+    if "--only-v4" in cli_args:
+        selected = [
+            build_survivor_character,
+            build_rival_ash_runner,
+            build_rival_iron_choir,
+            *v4_builders,
+        ]
+    elif "--only-expansion" in cli_args:
         selected = expansion_builders
     elif "--only" in cli_args:
         idx = cli_args.index("--only")
@@ -4578,4 +5717,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 

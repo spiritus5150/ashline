@@ -116,12 +116,58 @@ export interface DamageArc {
   intensity: number; // 0..1
 }
 
+export type ContainerArchetype =
+  | 'medicine_cabinet'
+  | 'pantry_rations'
+  | 'vehicle_trunk'
+  | 'workbench_toolbox'
+  | 'civilian_duffel'
+  | 'police_locker'
+  | 'drop_team_case';
+
+export type FieldCraftRecipeId =
+  | 'craft_bandage'
+  | 'craft_ammo'
+  | 'craft_plate'
+  | 'craft_flare'
+  | 'craft_emp';
+
+export type ConcealmentState = 'HIDDEN' | 'CONCEALED' | 'EXPOSED' | 'SPOTTED';
+
+export type OptionalObjectiveType =
+  | 'loot_containers'
+  | 'loot_archetype'
+  | 'hack_terminals'
+  | 'open_vaults'
+  | 'discover_pois'
+  | 'kill_stalkers'
+  | 'field_craft';
+
+export interface OptionalObjectiveDef {
+  id: string;
+  label: string;
+  type: OptionalObjectiveType;
+  targetCount: number;
+  containerArchetype?: ContainerArchetype;
+  bonusScrip: number;
+}
+
+export interface OptionalObjectiveProgress {
+  id: string;
+  label: string;
+  current: number;
+  target: number;
+  completed: boolean;
+  bonusScrip: number;
+}
+
 export type PlayerActionKind =
   | 'heal_wrap'
   | 'heal_inject'
   | 'suture'
   | 'plate'
   | 'ammo'
+  | 'eat_ration'
   | 'search'
   | 'breach'
   | 'hack'
@@ -179,8 +225,19 @@ export interface LootItemDef {
   value: number;
   weight: number;
   isQuest?: boolean;
-  usableInRaid?: 'heal' | 'plate' | 'ammo' | 'keycard';
+  craftMaterial?: boolean;
+  usableInRaid?: 'heal' | 'plate' | 'ammo' | 'keycard' | 'ration';
   description: string;
+}
+
+export interface FieldCraftRecipeDef {
+  id: FieldCraftRecipeId;
+  name: string;
+  subtitle: string;
+  category: 'med' | 'ammo' | 'armor' | 'tactical';
+  ingredients: { itemId: string; qty: number }[];
+  grantConsumable?: keyof PlayerLoadout['consumables'];
+  grantItem?: { itemId: string; qty: number };
 }
 
 export interface ItemStack {
@@ -219,7 +276,7 @@ export interface ChapterDef {
   subtitle: string;
   artPath: string;
   mapSize: number;
-  theme: 'overpass' | 'avenue' | 'depot' | 'cathedral' | 'cradle';
+  theme: 'suburbs' | 'overpass' | 'avenue' | 'depot' | 'cathedral' | 'cradle';
   harvesters: number;
   stalkers: number;
   ashRunners: number;
@@ -236,6 +293,7 @@ export interface ChapterDef {
   hasSupplyDrop: boolean;
   hasThermalSweep: boolean;
   objectives: ChapterObjectiveDef[];
+  optionalObjectives?: OptionalObjectiveDef[];
   briefingLines: { speaker: string; text: string }[];
   rewardScrip: number;
   isTutorial?: boolean;
@@ -305,6 +363,8 @@ export interface RaidResult {
   };
   logsFound: string[];
   objectiveComplete: boolean;
+  optionalObjectivesCompleted?: number;
+  optionalBonusScrip?: number;
   deathReason?: string;
 }
 

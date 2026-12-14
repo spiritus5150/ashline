@@ -541,18 +541,17 @@ async function bootstrap(): Promise<void> {
       }
     }
     if (activeRaid && !confirmOpen && !settingsOpen) {
-      if (
-        e.code === 'KeyZ' &&
-        !e.repeat &&
-        !e.ctrlKey &&
-        !e.metaKey &&
-        !e.altKey &&
-        raidHud.isMapOpen()
-      ) {
-        const tag = (e.target as HTMLElement | null)?.tagName;
-        if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      const inEditable = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+      if (!inEditable && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (e.code === 'KeyZ' && raidHud.isMapOpen()) {
           e.preventDefault();
           raidHud.toggleMapZoom();
+          return;
+        }
+        if (e.code === 'KeyC' && (e.shiftKey || raidHud.isBagOpen() || raidHud.isLootStripOpen())) {
+          e.preventDefault();
+          raidHud.toggleBag(true);
           return;
         }
       }

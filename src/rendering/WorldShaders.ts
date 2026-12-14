@@ -157,9 +157,9 @@ const FRAG_HEIGHT_FOG_APPLY = /* glsl */ `
   // Match overcast sky-dome zenith darkening so tall distant silhouettes never glow brighter than the sky behind them
   ashFogColor *= mix( 1.0, 0.68, smoothstep( 0.05, 0.38, max( 0.0, ashViewDir.y ) ) );
 
-  // Directional horizon Mie in-scattering across 180m-280m open-world vistas
-  float ashMie = pow( max( dot( ashViewDir, normalize( uSunDir ) ), 0.0 ), 4.0 ) * smoothstep( 24.0, 180.0, ashDist );
-  ashFogColor += uSunGlowColor * ashMie * 0.32;
+  // Directional horizon Mie in-scattering across 240m-520m open-world vistas
+  float ashMie = pow( max( dot( ashViewDir, normalize( uSunDir ) ), 0.0 ), 4.0 ) * smoothstep( 24.0, 250.0, ashDist );
+  ashFogColor += uSunGlowColor * ashMie * 0.34;
 
   // Storm sheet lightning scatter through mist
   ashFogColor += vec3( 0.28, 0.36, 0.50 ) * uLightningFlash * ( 0.35 + 0.65 * ashHeightMix );
@@ -234,9 +234,21 @@ vec2 ashRainRippleLayer( vec2 xz, float t, float cellScale ) {
 
 const FRAG_PUDDLE_MASK_AND_COLOR = /* glsl */ `
 #include <color_fragment>
-float ashUpMask = smoothstep( 0.74, 0.94, vAshWorldNormal.y );
+float ashUpMask = smoothstep( 0.72, 0.94, vAshWorldNormal.y );
 float ashHeightGate = smoothstep( uPuddleMaxHeight + 0.6, uPuddleMaxHeight - 0.5, vAshWorldPos.y );
-float ashNoise = ashPuddleFbm( vAshWorldPos.xz * uPuddleScale );
+
+// Dual-scale world-space macro modulation (0.028/m & 0.009/m) breaks up 4m UV tiling completely
+float ashMacroFine = ashPuddleFbm( vAshWorldPos.xz * 0.028 + vec2( 5.7, -11.3 ) );
+float ashMacroBroad = ashPuddleFbm( vAshWorldPos.xz * 0.009 + vec2( -19.4, 8.2 ) );
+float ashSootStreak = ashValueNoise(
+  vec2(
+    vAshWorldPos.x * 0.028 + vAshWorldPos.z * 0.009,
+    vAshWorldPos.z * 0.028 - vAshWorldPos.x * 0.009
+  ) + vec2( 31.1, 14.6 )
+);
+float ashMacroBlend = clamp( 0.50 * ashMacroFine + 0.32 * ashMacroBroad + 0.18 * ashSootStreak, 0.0, 1.0 );
+
+float ashNoise = ashPuddleFbm( vAshWorldPos.xz * uPuddleScale ) * 0.78 + ashMacroFine * 0.22;
 float ashDepress = clamp( -vAshWorldPos.y * uPuddleHeightBias, -0.18, 0.32 );
 float ashPuddleMask = smoothstep(
   uPuddleThreshold - uPuddleSoftness,
@@ -244,14 +256,22 @@ float ashPuddleMask = smoothstep(
   ashNoise + ashDepress
 ) * ashUpMask * ashHeightGate * clamp( uWetness, 0.0, 1.0 );
 
+// Subtle non-repeating soot streaks, damp patches & pale silicate ash drifts across ground expanses
+vec3 ashSootTint = vec3( 0.80, 0.82, 0.86 );
+vec3 ashDriftTint = vec3( 1.13, 1.11, 1.07 );
+vec3 ashMacroAlbedo = mix( ashSootTint, ashDriftTint, smoothstep( 0.16, 0.84, ashMacroBlend ) );
+diffuseColor.rgb *= mix( vec3( 1.0 ), ashMacroAlbedo, mix( 0.35, 0.92, ashUpMask ) );
+
 // Darken rain-soaked porous stone/asphalt; darken puddles further for deep wet contrast
-float ashDampFactor = mix( 1.0, mix( 0.82, uWetDarken, ashPuddleMask ), clamp( uWetness, 0.0, 1.0 ) );
+float ashDampPatch = mix( 0.88, 0.77, smoothstep( 0.62, 0.22, ashMacroFine ) );
+float ashDampFactor = mix( 1.0, mix( ashDampPatch, uWetDarken, ashPuddleMask ), clamp( uWetness, 0.0, 1.0 ) );
 diffuseColor.rgb *= ashDampFactor;
 `;
 
 const FRAG_PUDDLE_ROUGHNESS = /* glsl */ `
 #include <roughnessmap_fragment>
-float ashDampRough = roughnessFactor * mix( 1.0, 0.76, clamp( uWetness, 0.0, 1.0 ) );
+float ashMacroRoughMod = mix( 0.83, 1.09, smoothstep( 0.20, 0.82, ashMacroBlend ) );
+float ashDampRough = clamp( roughnessFactor * ashMacroRoughMod * mix( 1.0, 0.74, clamp( uWetness, 0.0, 1.0 ) ), 0.10, 0.99 );
 roughnessFactor = mix( ashDampRough, uPuddleRoughness, ashPuddleMask );
 `;
 

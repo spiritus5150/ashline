@@ -15,26 +15,26 @@ const STORAGE_KEY = 'ashline_save_v1';
 
 export function createDefaultSave(): SaveState {
   return {
-    version: 2,
-    scrip: 600,
+    version: 3,
+    scrip: 240,
     unlockedChapters: ['prologue', 'ch1'],
     completedChapters: [],
     tutorialDone: false,
     unlockedWeapons: ['m9s', 'k47'],
-    ownedArmorTiers: [0, 1],
+    ownedArmorTiers: [0],
     stash: [
-      { itemId: 'scrap_alloy', qty: 3 },
-      { itemId: 'suture_kit', qty: 1 },
+      { itemId: 'scrap_alloy', qty: 2 },
+      { itemId: 'antiseptic_cloth', qty: 1 },
     ],
     loadout: {
       primary: 'k47',
       sidearm: 'm9s',
-      armorTier: 1,
+      armorTier: 0,
       consumables: {
-        bandage: 2,
-        med_injector: 1,
-        decoy_flare: 2,
-        emp_charge: 1,
+        bandage: 1,
+        med_injector: 0,
+        decoy_flare: 1,
+        emp_charge: 0,
       },
       lockbox: [null, null],
       backpack: [],
@@ -114,6 +114,25 @@ class SaveManager {
           ? parsed.settings.adsMode
           : def.settings.adsMode;
 
+      const validChapterSet = new Set<ChapterId>(CHAPTER_ORDER);
+      const cleanUnlockedChapters: ChapterId[] = Array.isArray(parsed.unlockedChapters)
+        ? parsed.unlockedChapters.filter((c): c is ChapterId => validChapterSet.has(c))
+        : def.unlockedChapters;
+      if (!cleanUnlockedChapters.includes('prologue')) {
+        cleanUnlockedChapters.unshift('prologue');
+      }
+
+      const cleanCompletedChapters: ChapterId[] = Array.isArray(parsed.completedChapters)
+        ? parsed.completedChapters.filter((c): c is ChapterId => validChapterSet.has(c))
+        : [];
+
+      const cleanUnlockedWeapons: WeaponId[] = Array.isArray(parsed.unlockedWeapons)
+        ? parsed.unlockedWeapons.filter((w): w is WeaponId => typeof w === 'string' && Boolean(WEAPONS[w as WeaponId]))
+        : def.unlockedWeapons;
+      if (!cleanUnlockedWeapons.includes('m9s')) {
+        cleanUnlockedWeapons.unshift('m9s');
+      }
+
       const cleanStash: ItemStack[] = Array.isArray(parsed.stash)
         ? parsed.stash
             .filter(
@@ -127,15 +146,28 @@ class SaveManager {
             .map((s) => ({ itemId: s.itemId, qty: Math.floor(s.qty) }))
         : def.stash;
 
+      const cleanDiscoveredLogs: string[] = Array.isArray(parsed.discoveredLogs)
+        ? parsed.discoveredLogs.filter((l): l is string => typeof l === 'string' && l.length > 0)
+        : def.discoveredLogs;
+
       const merged: SaveState = {
         ...def,
         ...parsed,
-        version: 2,
+        version: 3,
+        scrip:
+          typeof parsed.scrip === 'number' && Number.isFinite(parsed.scrip) && parsed.scrip >= 0
+            ? Math.floor(parsed.scrip)
+            : def.scrip,
+        unlockedChapters: cleanUnlockedChapters,
+        completedChapters: cleanCompletedChapters,
+        unlockedWeapons: cleanUnlockedWeapons,
         ownedArmorTiers: this.normalizeOwnedArmorTiers(parsed.ownedArmorTiers, rawArmorTier),
         stash: cleanStash,
+        discoveredLogs: cleanDiscoveredLogs,
         loadout: {
           ...def.loadout,
           ...(parsed.loadout ?? {}),
+          sidearm: 'm9s',
           armorTier: rawArmorTier,
           consumables: { ...def.loadout.consumables, ...(parsed.loadout?.consumables ?? {}) },
           lockbox: Array.isArray(parsed.loadout?.lockbox) ? parsed.loadout.lockbox.slice() : def.loadout.lockbox,
@@ -322,7 +354,13 @@ class SaveManager {
     for (const s of this.state.stash) {
       const def = LOOT_ITEMS[s.itemId];
       if (!def) continue;
-      if (s.itemId === 'scrap_alloy' || s.itemId === 'harmonic_core' || s.itemId === 'conduit_keycard') {
+      if (
+        def.craftMaterial ||
+        Boolean(def.usableInRaid) ||
+        s.itemId === 'scrap_alloy' ||
+        s.itemId === 'harmonic_core' ||
+        s.itemId === 'conduit_keycard'
+      ) {
         keep.push(s);
       } else {
         gained += def.value * s.qty;

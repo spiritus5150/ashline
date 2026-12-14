@@ -42,17 +42,20 @@ export class TitleScreen {
       <div class="title-scrim"></div>
       <div class="title-content">
         <div class="title-top-bar">
-          <div class="title-kicker">SECTOR 04 // SURFACE EXTRACTION SURVIVAL</div>
+          <div class="title-kicker">STATION 14 // DAY 47 · ACOUSTIC ALERT LEVEL IV</div>
           <div style="display:flex; align-items:center; gap:6px;">
             <button class="hud-pill-btn accent-emerald" id="btn-title-audio" type="button">AUDIO READY</button>
           </div>
         </div>
 
-        <div class="title-hero">
-          <h1 class="title-logo">ASHLINE</h1>
-          <p class="title-tagline">
-            Day 47 after the First Harmonic. Scavenge the rain-choked ruins, outmaneuver rival survivor factions, and survive the 34-meter alien TriPods hunting every acoustic signature.
-          </p>
+        <div class="title-lower-deck">
+          <div class="title-hero">
+            <div class="title-subtitle-arc">OUTSKIRTS TO GROUND ZERO · SURVIVAL EXTRACTION</div>
+            <h1 class="title-logo">ASHLINE</h1>
+            <p class="title-tagline">
+              Day 47 after the First Harmonic. Scavenge rain-soaked suburbs to Ground Zero, field-craft scarce supplies, and survive 34-meter TriPods hunting every acoustic signature.
+            </p>
+          </div>
           <div class="title-actions">
             <button class="btn-tactical primary" id="btn-title-play" type="button">
               ${isFresh ? 'BEGIN PROLOGUE' : 'ENTER STATION 14'}
@@ -65,16 +68,15 @@ export class TitleScreen {
             <button class="btn-tactical" id="btn-title-settings" type="button">SETTINGS</button>
             <button class="btn-tactical" id="btn-title-reset" type="button">NEW CAMPAIGN</button>
           </div>
-        </div>
-
-        <div class="title-footer">
-          <span>ADAPTIVE ORCHESTRAL SCORE</span>
-          <span>${save.stats.extractions} EXTRACTIONS // ${save.stats.tripodsDestroyed} TRIPODS DOWN // ${save.discoveredLogs.length}/10 LOGS</span>
-          ${
-            isIOS && !isStandalone
-              ? '<span style="color:var(--amber-bright);">SAFARI TIP: SHARE → ADD TO HOME SCREEN FOR FULLSCREEN</span>'
-              : ''
-          }
+          <div class="title-footer">
+            <span>ADAPTIVE ORCHESTRAL SCORE</span>
+            <span>${save.stats.extractions} EXTRACTIONS // ${save.stats.tripodsDestroyed} TRIPODS DOWN // ${save.discoveredLogs.length}/10 LOGS</span>
+            ${
+              isIOS && !isStandalone
+                ? '<span style="color:var(--amber-bright);">SAFARI TIP: SHARE → ADD TO HOME SCREEN FOR FULLSCREEN</span>'
+                : ''
+            }
+          </div>
         </div>
       </div>
     `;
@@ -126,7 +128,7 @@ export class TitleScreen {
         this.callbacks.onRequestConfirm({
           title: 'START NEW CAMPAIGN?',
           message:
-            'This erases your current Station 14 Scrip, unlocked weapons, stash, bunker upgrades, and Signal Logs, then drops you into Day 47: The Dead Overpass.',
+            'This erases your current Station 14 Scrip, unlocked weapons, stash, bunker upgrades, and Signal Logs, then drops you into Day 47: Oakridge Suburbs with lean hardcore survival rations.',
           confirmLabel: 'RESET & BEGIN PROLOGUE',
           danger: true,
           onConfirm: doReset,

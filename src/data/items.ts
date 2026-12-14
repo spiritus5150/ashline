@@ -1,4 +1,9 @@
-import { BunkerUpgradeDef, LootItemDef } from '../types/game';
+import {
+  BunkerUpgradeDef,
+  ContainerArchetype,
+  FieldCraftRecipeDef,
+  LootItemDef,
+} from '../types/game';
 
 export const LOOT_ITEMS: Record<string, LootItemDef> = {
   scrap_alloy: {
@@ -7,7 +12,57 @@ export const LOOT_ITEMS: Record<string, LootItemDef> = {
     rarity: 'common',
     value: 95,
     weight: 0.8,
-    description: 'Milled titanium struts and copper wiring needed for Station 14 fabrication.',
+    craftMaterial: true,
+    description: 'Milled titanium struts and copper wiring needed for Station 14 fabrication and field repairs.',
+  },
+  antiseptic_cloth: {
+    id: 'antiseptic_cloth',
+    name: 'Sterile Gauze & Alcohol',
+    rarity: 'common',
+    value: 65,
+    weight: 0.2,
+    craftMaterial: true,
+    description:
+      'Sealed antiseptic dressing and isopropyl swabs from household medicine cabinets. Essential for crafting field wraps and salvaged armor patches.',
+  },
+  gunpowder_tin: {
+    id: 'gunpowder_tin',
+    name: 'Propellant & Primers',
+    rarity: 'common',
+    value: 85,
+    weight: 0.3,
+    craftMaterial: true,
+    description:
+      'Dry smokeless powder canister and brass percussion primers pulled from trunks and lockers. Used to fabricate field ammo packs and decoy flares.',
+  },
+  copper_coil: {
+    id: 'copper_coil',
+    name: 'Transformer Copper Coil',
+    rarity: 'uncommon',
+    value: 130,
+    weight: 0.4,
+    craftMaterial: true,
+    description:
+      'Heavy enamel-wound inductor stripped from utility transformers and workbenches. Core winding for EMP Arc Charges.',
+  },
+  chem_cell: {
+    id: 'chem_cell',
+    name: 'Thermal Lithium Cell',
+    rarity: 'uncommon',
+    value: 140,
+    weight: 0.3,
+    craftMaterial: true,
+    description:
+      'High-discharge industrial battery cell salvaged from vehicles and clinics. Fuels Acoustic Decoy Flares and EMP Arc Charges.',
+  },
+  canned_rations: {
+    id: 'canned_rations',
+    name: 'Sealed Pantry Rations',
+    rarity: 'common',
+    value: 80,
+    weight: 0.4,
+    usableInRaid: 'ration',
+    description: '+20 HP, +60 Stamina & 25s Well-Fed stamina boost.',
   },
   water_filter: {
     id: 'water_filter',
@@ -67,6 +122,7 @@ export const LOOT_ITEMS: Record<string, LootItemDef> = {
     rarity: 'alien',
     value: 980,
     weight: 1.4,
+    craftMaterial: true,
     description: 'Still humming at 19 Hz. Powers Station 14 shielding and XR-9 rail capacitors.',
   },
   blackbox_01: {
@@ -76,7 +132,7 @@ export const LOOT_ITEMS: Record<string, LootItemDef> = {
     value: 450,
     weight: 0.6,
     isQuest: true,
-    description: 'Flight-grade encrypted recorder recovered from the Viaduct squad.',
+    description: 'Flight-grade encrypted recorder recovered from the Oakridge Vanguard scout unit.',
   },
   scrubber_relay: {
     id: 'scrubber_relay',
@@ -106,6 +162,74 @@ export const LOOT_ITEMS: Record<string, LootItemDef> = {
     description: 'Dr. Vance’s prototype acoustic inversion bomb built to fracture TriPod shields.',
   },
 };
+
+export const CONTAINER_ARCHETYPE_META: Record<
+  ContainerArchetype,
+  { label: string; searchSec: number; noiseDb: number }
+> = {
+  medicine_cabinet: { label: 'Medicine Cabinet', searchSec: 0.9, noiseDb: 14 },
+  pantry_rations: { label: 'Pantry Rations', searchSec: 1.0, noiseDb: 16 },
+  vehicle_trunk: { label: 'Vehicle Trunk', searchSec: 1.3, noiseDb: 24 },
+  workbench_toolbox: { label: 'Workbench Toolbox', searchSec: 1.2, noiseDb: 22 },
+  civilian_duffel: { label: 'Civilian Duffel', searchSec: 1.0, noiseDb: 15 },
+  police_locker: { label: 'Police Locker', searchSec: 1.4, noiseDb: 24 },
+  drop_team_case: { label: 'Drop-Team Case', searchSec: 1.5, noiseDb: 22 },
+};
+
+export const FIELD_CRAFT_RECIPES: FieldCraftRecipeDef[] = [
+  {
+    id: 'craft_bandage',
+    name: 'Hemostatic Wrap',
+    subtitle: '+1 Hemostatic Wrap · Seals arterial bleed & restores +25 HP',
+    category: 'med',
+    ingredients: [{ itemId: 'antiseptic_cloth', qty: 2 }],
+    grantConsumable: 'bandage',
+  },
+  {
+    id: 'craft_ammo',
+    name: 'Field Ammo Pack',
+    subtitle: '+1 Surplus 5.56 Tin · Replenishes reserve weapon magazines in-raid',
+    category: 'ammo',
+    ingredients: [
+      { itemId: 'gunpowder_tin', qty: 1 },
+      { itemId: 'scrap_alloy', qty: 1 },
+    ],
+    grantItem: { itemId: 'ammo_tin', qty: 1 },
+  },
+  {
+    id: 'craft_plate',
+    name: 'Salvaged Armor Patch',
+    subtitle: '+1 Ceramic Strike Plate · Restores +50% armor or straps Tier-1 protection',
+    category: 'armor',
+    ingredients: [
+      { itemId: 'scrap_alloy', qty: 2 },
+      { itemId: 'antiseptic_cloth', qty: 1 },
+    ],
+    grantItem: { itemId: 'armor_plate', qty: 1 },
+  },
+  {
+    id: 'craft_flare',
+    name: 'Acoustic Decoy Flare',
+    subtitle: '+1 Decoy Flare · 900Hz pulse lures Harvesters & Stalkers away for 12s',
+    category: 'tactical',
+    ingredients: [
+      { itemId: 'gunpowder_tin', qty: 1 },
+      { itemId: 'chem_cell', qty: 1 },
+    ],
+    grantConsumable: 'decoy_flare',
+  },
+  {
+    id: 'craft_emp',
+    name: 'EMP Arc Charge',
+    subtitle: '+1 EMP Charge · Overloads TriPod optics & stuns Stalkers within 16m',
+    category: 'tactical',
+    ingredients: [
+      { itemId: 'copper_coil', qty: 1 },
+      { itemId: 'chem_cell', qty: 1 },
+    ],
+    grantConsumable: 'emp_charge',
+  },
+];
 
 export const BUNKER_UPGRADES: BunkerUpgradeDef[] = [
   {

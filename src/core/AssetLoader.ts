@@ -11,7 +11,7 @@ import {
 } from '../rendering/WorldShaders';
 
 export type ModelKey =
-  // 1. Hero & Enterable Architecture (11 + compat alias)
+  // 1. Hero & Enterable Architecture (14 + compat alias)
   | 'building_storefront_enterable'
   | 'building_apartment_shell'
   | 'building_warehouse_enterable'
@@ -19,14 +19,27 @@ export type ModelKey =
   | 'building_clinic_enterable'
   | 'building_gas_station'
   | 'building_garage_enterable'
+  | 'building_bodega_diner'
+  | 'building_motel_strip'
+  | 'fema_triage_tent'
   | 'overpass_deck_segment'
   | 'cathedral_arch_bay'
   | 'cathedral_facade_west'
   | 'subway_entrance'
   | 'ruined_building'
-  // 2. Vehicles, Cover, Industrial, Clutter & Landmarks (16)
+  // 2. Vehicles, Cover, Industrial, Street Details & Landmarks (26)
   | 'ruined_car'
   | 'abandoned_bus'
+  | 'vehicle_pickup_truck'
+  | 'vehicle_delivery_van'
+  | 'fema_checkpoint_booth'
+  | 'bus_stop_shelter'
+  | 'utility_power_pole'
+  | 'dumpster_alley_bin'
+  | 'suburban_mailbox_cluster'
+  | 'fire_hydrant'
+  | 'street_sign_post'
+  | 'fallen_tree_trunk'
   | 'shipping_container'
   | 'shipping_container_open'
   | 'sandbag_bunker'
@@ -41,11 +54,16 @@ export type ModelKey =
   | 'rubble_pile'
   | 'dead_tree'
   | 'alien_spire'
-  // 3. Interactive Props (4)
+  // 3. Interactive & Contextual Container Props (9)
   | 'extraction_hatch'
   | 'loot_crate'
   | 'supply_pod'
   | 'field_terminal'
+  | 'prop_med_cabinet'
+  | 'prop_pantry_shelf'
+  | 'prop_toolbox_bench'
+  | 'prop_police_locker'
+  | 'prop_civilian_duffel'
   // 4. Articulated 24-Bone Skinned Humanoids (3)
   | 'survivor_character'
   | 'rival_ash_runner'
@@ -151,7 +169,7 @@ const ALL_TEXTURE_SET_KEYS: TextureSetKey[] = [
 ];
 
 const ALL_MODEL_KEYS: ModelKey[] = [
-  // Hero & Enterable Architecture (11 + compat alias)
+  // Hero & Enterable Architecture (14 + compat alias)
   'building_storefront_enterable',
   'building_apartment_shell',
   'building_warehouse_enterable',
@@ -159,14 +177,27 @@ const ALL_MODEL_KEYS: ModelKey[] = [
   'building_clinic_enterable',
   'building_gas_station',
   'building_garage_enterable',
+  'building_bodega_diner',
+  'building_motel_strip',
+  'fema_triage_tent',
   'overpass_deck_segment',
   'cathedral_arch_bay',
   'cathedral_facade_west',
   'subway_entrance',
   'ruined_building',
-  // Vehicles, Cover, Industrial, Clutter & Landmarks (16)
+  // Vehicles, Cover, Industrial, Street Details & Landmarks (26)
   'ruined_car',
   'abandoned_bus',
+  'vehicle_pickup_truck',
+  'vehicle_delivery_van',
+  'fema_checkpoint_booth',
+  'bus_stop_shelter',
+  'utility_power_pole',
+  'dumpster_alley_bin',
+  'suburban_mailbox_cluster',
+  'fire_hydrant',
+  'street_sign_post',
+  'fallen_tree_trunk',
   'shipping_container',
   'shipping_container_open',
   'sandbag_bunker',
@@ -181,22 +212,27 @@ const ALL_MODEL_KEYS: ModelKey[] = [
   'rubble_pile',
   'dead_tree',
   'alien_spire',
-  // Interactive Props
+  // Interactive & Contextual Container Props (9)
   'extraction_hatch',
   'loot_crate',
   'supply_pod',
   'field_terminal',
-  // Skinned Humanoids
+  'prop_med_cabinet',
+  'prop_pantry_shelf',
+  'prop_toolbox_bench',
+  'prop_police_locker',
+  'prop_civilian_duffel',
+  // Skinned Humanoids (3)
   'survivor_character',
   'rival_ash_runner',
   'rival_iron_choir',
-  // Socketed Weapons
+  // Socketed Weapons (5)
   'weapon_pistol',
   'weapon_carbine',
   'weapon_shotgun',
   'weapon_dmr',
   'weapon_rail',
-  // TriPod Kits
+  // TriPod Kits (6 + compat alias)
   'tripod_harvester_body',
   'tripod_stalker_body',
   'tripod_leg_upper',

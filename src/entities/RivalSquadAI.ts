@@ -194,6 +194,7 @@ export class RivalSquadAI implements HumanTarget {
   private cachedCoverSpot: THREE.Vector3 | null = null;
   private coverSearchCd = 0;
   private isCulledFar = false;
+  private trackingPlayerTimer = 0;
 
   // Scratch vectors
   private readonly _v0 = new THREE.Vector3();
@@ -266,6 +267,10 @@ export class RivalSquadAI implements HumanTarget {
 
   getDistrictId(): string | null {
     return this.districtId;
+  }
+
+  isTrackingPlayer(): boolean {
+    return this.alive && this.trackingPlayerTimer > 0;
   }
 
   getMuzzleWorldPos(out?: THREE.Vector3): THREE.Vector3 {
@@ -581,6 +586,7 @@ export class RivalSquadAI implements HumanTarget {
     this.staggerTimer = Math.max(0, this.staggerTimer - dt);
     this.flushFlareCd = Math.max(0, this.flushFlareCd - dt);
     this.coverSearchCd = Math.max(0, this.coverSearchCd - dt);
+    this.trackingPlayerTimer = Math.max(0, this.trackingPlayerTimer - dt);
     this.lkpTimer = Math.max(0, this.lkpTimer - dt);
     if (this.lkpTimer <= 0) this.lastKnownEnemyPos = null;
     this.lastLoudShotAge += dt;
@@ -700,9 +706,12 @@ export class RivalSquadAI implements HumanTarget {
       const h = allHumans[i];
       if (!h.alive || h.faction === this.faction) continue;
       const d = Math.hypot(h.pos.x - this.pos.x, h.pos.z - this.pos.z);
-      // Respect player stealth crouch/cover sight reduction!
-      const effectiveRange = h.inCover ? bestHumanDist * 0.62 : h.isCrouching ? bestHumanDist * 0.78 : bestHumanDist;
-      const audible = d < h.noiseLevel * 0.68;
+      // Respect player stealth crouch/cover/underRoof sight & acoustic reduction!
+      let effectiveRange = h.inCover ? bestHumanDist * 0.62 : h.isCrouching ? bestHumanDist * 0.78 : bestHumanDist;
+      if (h.underRoof && !this.underRoof) {
+        effectiveRange *= 0.72;
+      }
+      const audible = d < h.noiseLevel * (h.underRoof !== this.underRoof ? 0.52 : 0.68);
       if (d > effectiveRange && !audible) continue;
 
       const tgtEye = this._v1.set(h.pos.x, h.pos.y + h.eyeHeight, h.pos.z);
@@ -750,6 +759,9 @@ export class RivalSquadAI implements HumanTarget {
 
     // 5. ENGAGE ENEMY HUMAN (Role-differentiated combat!)
     if (enemyHuman) {
+      if (enemyHuman.faction === 'player') {
+        this.trackingPlayerTimer = 1.6;
+      }
       this.lastKnownEnemyPos = enemyHuman.pos.clone();
       this.lkpTimer = 8.0;
       const dist = Math.hypot(enemyHuman.pos.x - this.pos.x, enemyHuman.pos.z - this.pos.z);
@@ -1074,6 +1086,14 @@ export class RivalSquadAI implements HumanTarget {
     // Skip expensive 24-bone IK when SkinnedMesh is distance-culled (> 105m) while preserving live macro patrol!
     if (this.isCulledFar) return;
 
+    const combatAlert =
+      this.isAds ||
+      this.lastKnownEnemyPos !== null ||
+      this.trackingPlayerTimer > 0 ||
+      this.aiState === 'ambush' ||
+      this.aiState === 'vulture' ||
+      this.aiState === 'defend_stalker';
+
     this.rig.update({
       dt,
       timeSec,
@@ -1092,6 +1112,7 @@ export class RivalSquadAI implements HumanTarget {
       alive: true,
       groundHeightAt: getHeightAt,
       panicLevel: this.panicLevel,
+      isCombatAlert: combatAlert,
     });
   }
 

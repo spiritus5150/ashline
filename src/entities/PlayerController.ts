@@ -90,6 +90,7 @@ export class PlayerController {
   readonly maxStamina = 100;
   staminaExhausted = false;
   adrenalineTimer = 0;
+  wellFedTimer = 0;
   private nearDeathAdrenalineCd = 0;
   suppression = 0;
   underRoof = false;
@@ -112,6 +113,10 @@ export class PlayerController {
   isMoving = false;
   noiseLevel = 8; // 0..100 acoustic signature
   lastLoudShotAge = 99;
+  lastDamageTakenAge = 99;
+  private isTutorialMode = false;
+  private tutorialSafetyAmmoGranted = false;
+  private onTutorialAmmoSafetyNet?: () => void;
   rollTimer = 0;
   private rollDir = new THREE.Vector3();
   private velX = 0;
@@ -503,13 +508,30 @@ export class PlayerController {
     return true;
   }
 
+  setTutorialMode(isTutorial: boolean, onSafetyAmmoNet?: () => void): void {
+    this.isTutorialMode = isTutorial;
+    this.onTutorialAmmoSafetyNet = onSafetyAmmoNet;
+  }
+
   startReload(): boolean {
     if (!this.alive || this.rollTimer > 0) return false;
     const slot = this.getActiveSlot();
     const def = WEAPONS[slot.id];
     const maxCap = slot.mag > 0 ? def.magSize + 1 : def.magSize;
     if (this.reloadTimer > 0 || slot.mag >= maxCap) return false;
-    if (slot.id !== 'm9s' && slot.reserve <= 0) return false;
+
+    // One-time Prologue tutorial safety net ONLY if completely out of ammo across ALL weapon slots!
+    if (slot.mag <= 0 && slot.reserve <= 0 && this.isTutorialMode && !this.tutorialSafetyAmmoGranted) {
+      const other = this.getSecondarySlot();
+      const otherSlotTotal = other ? other.mag + other.reserve : 0;
+      if (otherSlotTotal <= 0) {
+        this.tutorialSafetyAmmoGranted = true;
+        slot.reserve += 15;
+        this.onTutorialAmmoSafetyNet?.();
+      }
+    }
+
+    if (slot.reserve <= 0) return false;
 
     this.cancelAction();
     this.chargeTimer = 0;
@@ -591,6 +613,20 @@ export class PlayerController {
     return { weaponName: def.name, roundsAdded: added };
   }
 
+  applyRationEffect(): { healed: number; staminaRestored: number; wellFedSec: number } {
+    const oldHp = this.hp;
+    const oldStamina = this.stamina;
+    this.hp = Math.min(this.maxHp, this.hp + 20);
+    this.stamina = Math.min(this.maxStamina, this.stamina + 60);
+    this.staminaExhausted = false;
+    this.wellFedTimer = 25.0;
+    return {
+      healed: Math.round(this.hp - oldHp),
+      staminaRestored: Math.round(this.stamina - oldStamina),
+      wellFedSec: 25,
+    };
+  }
+
   addShake(amount: number): void {
     this.shakeTrauma = clamp(this.shakeTrauma + amount, 0, 1.0);
   }
@@ -636,6 +672,9 @@ export class PlayerController {
     }
 
     this.hp = Math.max(0, this.hp - dmg);
+    if (dmg > 0.05 || armorDmg > 0.05) {
+      this.lastDamageTakenAge = 0;
+    }
     this.addShake(Math.min(0.62, dmg / 42));
     this.addSuppression(Math.min(0.45, dmg / 55));
 
@@ -742,12 +781,12 @@ export class PlayerController {
     if (this.reloadTimer > 0 || this.fireCooldown > 0) return null;
 
     if (slot.mag <= 0) {
+      this.startReload();
       if (this.dryClickCooldown <= 0) {
         this.dryClickCooldown = 0.45;
-        this.noiseLevel = Math.max(this.noiseLevel, 20);
+        this.noiseLevel = Math.max(this.noiseLevel, 16);
         onDryClick?.();
       }
-      this.startReload();
       return null;
     }
 
@@ -786,9 +825,14 @@ export class PlayerController {
     );
 
     this.addShake(def.id === 'xr9' ? 0.34 : def.id === 'viper12' ? 0.24 : def.id === 'm24' ? 0.16 : 0.07);
-    this.noiseLevel = Math.max(this.noiseLevel, def.noiseRadius);
     if (def.noiseRadius > 45) {
+      // Unsuppressed gunfire spikes acoustic signature to 95..100%
+      const loudPct = clamp(Math.round(80 + def.noiseRadius * 0.2), 95, 100);
+      this.noiseLevel = Math.max(this.noiseLevel, loudPct);
       this.lastLoudShotAge = 0;
+    } else {
+      // Suppressed M9-S stays whisper-quiet around 24%
+      this.noiseLevel = Math.max(this.noiseLevel, 24);
     }
     return { fired: true, def, noiseRadius: def.noiseRadius };
   }
@@ -943,7 +987,8 @@ export class PlayerController {
       onBleedPulse?: () => void;
       onFootstep?: (footPos: THREE.Vector3, isLeft: boolean) => void;
       onReloadComplete?: () => void;
-    } = {}
+    } = {},
+    harvesterAlertLevel = 0
   ): void {
     // 1.6s Physical KIA Death Sequence (Gate 3 / #9)
     if (!this.alive) {
@@ -975,10 +1020,12 @@ export class PlayerController {
     this.fireCooldown = Math.max(0, this.fireCooldown - dt);
     this.dryClickCooldown = Math.max(0, this.dryClickCooldown - dt);
     this.lastLoudShotAge += dt;
+    this.lastDamageTakenAge += dt;
     this.adrenalineTimer = Math.max(0, this.adrenalineTimer - dt);
+    this.wellFedTimer = Math.max(0, this.wellFedTimer - dt);
     this.nearDeathAdrenalineCd = Math.max(0, this.nearDeathAdrenalineCd - dt);
     this.suppression = Math.max(0, this.suppression - dt * 0.38);
-    this.shakeTrauma = Math.max(0, this.shakeTrauma - dt * 1.65);
+    this.shakeTrauma = Math.max(0, this.shakeTrauma * Math.exp(-3.2 * dt) - dt * 0.04);
 
     // Smooth camera recoil & bloom recovery
     const recRate = activeDef.recoilRecovery * (this.isCrouching ? 1.18 : 1.0);
@@ -987,7 +1034,7 @@ export class PlayerController {
     this.camRecoilYaw *= recDecay;
     this.bloomRad = Math.max(0, this.bloomRad - dt * (this.isAds ? 0.14 : 0.1));
 
-    // Reload timer
+    // Reload timer — strictly consumes reserveAmmo across ALL weapons (0 free M9-S bullets!)
     if (this.reloadTimer > 0 && this.reloadingWeapon) {
       this.reloadTimer -= dt;
       if (this.reloadTimer <= 0) {
@@ -995,14 +1042,9 @@ export class PlayerController {
         const def = WEAPONS[s.id];
         const targetMag = this.isDryReload ? def.magSize : def.magSize + 1;
         const needed = Math.max(0, targetMag - s.mag);
-        if (s.id === 'm9s') {
-          s.mag = targetMag;
-          s.reserve = Math.max(0, s.reserve - needed);
-        } else {
-          const take = Math.min(needed, s.reserve);
-          s.mag += take;
-          s.reserve -= take;
-        }
+        const take = Math.min(needed, Math.max(0, s.reserve));
+        s.mag += take;
+        s.reserve = Math.max(0, s.reserve - take);
         this.reloadTimer = 0;
         this.reloadingWeapon = null;
         this.isDryReload = false;
@@ -1057,9 +1099,10 @@ export class PlayerController {
     this._vForward.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
     this._vRight.set(Math.cos(this.yaw), 0, -Math.sin(this.yaw));
 
-    // Encumbrance & Adrenaline modifiers (meaningful full-bag tension across 320m-480m cities!)
+    // Encumbrance, Adrenaline & Well-Fed (canned_rations: -25% sprint drain, +15% stamina regen) modifiers
     const encTier = this.getEncumbranceTier();
     const adrenaline = this.adrenalineTimer > 0;
+    const wellFed = this.wellFedTimer > 0;
     const limpActive = this.legTrauma && !adrenaline;
     const weightSpeedMult = adrenaline
       ? 1.15
@@ -1068,8 +1111,10 @@ export class PlayerController {
       : encTier === 'loaded'
       ? 0.87
       : 1.0;
-    const sprintDrainMult = encTier === 'loaded' ? 1.32 : 1.0;
-    const encRegenMult = encTier === 'overburdened' ? 0.68 : encTier === 'loaded' ? 0.82 : 1.0;
+    const sprintDrainMult = (encTier === 'loaded' ? 1.32 : 1.0) * (wellFed ? 0.75 : 1.0);
+    const encRegenMult =
+      (encTier === 'overburdened' ? 0.68 : encTier === 'loaded' ? 0.82 : 1.0) *
+      (wellFed ? 1.15 : 1.0);
     const rollStaminaCost = encTier === 'overburdened' && !adrenaline ? 34 : 24;
 
     // Dive-Roll (clears crouch cleanly via inputManager.setCrouch(false) — fixes P1-2!)
@@ -1155,7 +1200,7 @@ export class PlayerController {
         if (this.activeAction) speed *= 0.55;
 
         // Crisp stamina regen out of combat (~25/s light non-sprint) while keeping firefights & loaded bags tense
-        const inCombat = this.lastLoudShotAge < 4.0 || this.suppression > 0.15;
+        const inCombat = this.lastLoudShotAge < 4.0 || this.lastDamageTakenAge < 4.0 || this.suppression > 0.15;
         const baseRegen = inCombat
           ? this.isCrouching || !moving
             ? 22
@@ -1172,10 +1217,23 @@ export class PlayerController {
 
       if (moving) {
         const clampedInputMag = Math.min(1, moveLen);
-        this.pos.addScaledVector(this._vMove, speed * weightSpeedMult * clampedInputMag * dt);
-        const encNoiseBonus = encTier === 'overburdened' ? 16 : encTier === 'loaded' ? 8 : 0;
-        const moveNoise =
-          (this.isSprinting ? 58 : this.isCrouching ? 10 : 25) + encNoiseBonus;
+        const effSpeed = speed * weightSpeedMult * clampedInputMag;
+        this.pos.addScaledVector(this._vMove, effSpeed * dt);
+        const encNoiseBonus = encTier === 'overburdened' ? 12 : encTier === 'loaded' ? 6 : 0;
+        let moveNoise: number;
+        if (this.isSprinting) {
+          // Open-street sprinting: 76..88% acoustic signature (62..74% indoors under roof)
+          moveNoise = (this.underRoof ? 62 : 76) + encNoiseBonus;
+        } else if (this.isCrouching) {
+          // Crouched slow-sneak (< 2.2 m/s) -> 9..13%; full crouch-walk -> 12..16%
+          moveNoise = (effSpeed < 2.2 ? 9 : 12) + Math.round(encNoiseBonus * 0.34);
+        } else if (effSpeed < 2.2 && (this.inCover || this.underRoof)) {
+          // Slow-sneak indoors / hugging cover -> 12..16%
+          moveNoise = 12 + Math.round(encNoiseBonus * 0.34);
+        } else {
+          // Upright patrol walk/jog -> 24..36% indoors, 30..42% open street
+          moveNoise = (this.underRoof ? 24 : 30) + encNoiseBonus;
+        }
         this.noiseLevel = Math.max(this.noiseLevel, moveNoise);
       }
     }
@@ -1205,7 +1263,13 @@ export class PlayerController {
       if (this.activeAction) {
         this.noiseLevel = Math.max(
           this.noiseLevel,
-          this.activeAction.kind === 'breach' ? 54 : this.activeAction.kind === 'hack' ? 26 : 20
+          this.activeAction.kind === 'breach'
+            ? 56
+            : this.activeAction.kind === 'hack'
+            ? 24
+            : this.activeAction.kind === 'eat_ration'
+            ? 14
+            : 18
         );
         this.activeAction.elapsed += dt;
         if (this.activeAction.elapsed >= this.activeAction.duration) {
@@ -1216,8 +1280,9 @@ export class PlayerController {
       }
     }
 
-    // Decay acoustic signature smoothly
-    this.noiseLevel = Math.max(6, this.noiseLevel - dt * 34);
+    // Decay acoustic signature smoothly (6% quiet crouched/sheltered floor, 8% open-street upright floor)
+    const idleFloor = this.isCrouching || this.inCover || this.underRoof ? 6 : 8;
+    this.noiseLevel = Math.max(idleFloor, this.noiseLevel - dt * 34);
 
     // Sync world root & run 4-pass procedural IK HumanoidAnimRig!
     this.root.position.copy(this.pos);
@@ -1229,6 +1294,8 @@ export class PlayerController {
 
     const rollProgress = this.rollTimer > 0 ? clamp(1 - this.rollTimer / ROLL_DURATION, 0, 1) : 0;
     const actionSnap = this.getActionState();
+    const recentCombat =
+      this.lastLoudShotAge < 3.5 || this.lastDamageTakenAge < 4.0 || this.suppression > 0.18;
 
     this.rig.update({
       dt,
@@ -1257,6 +1324,7 @@ export class PlayerController {
       alive: true,
       groundHeightAt: getHeightAt,
       onFootstep: callbacks.onFootstep,
+      isCombatAlert: harvesterAlertLevel > 0.35 || recentCombat,
     });
 
     // Adaptive FOV (never alters aim pitch — fixes P0-5/P0-6!)
@@ -1266,7 +1334,7 @@ export class PlayerController {
     const targetFov =
       (this.isAds ? adsFov : this.isSprinting ? 67 : 62) + (this.isAds ? harvFactor * 3 : harvFactor * 8);
     this.adaptiveFov += (targetFov - this.adaptiveFov) * Math.min(1, dt * 7);
-    this.cameraPhase += dt * (this.isSprinting ? 12 : this.isMoving ? 8 : 2);
+    this.cameraPhase += dt * (this.isSprinting ? 12 : this.isMoving ? 8 : this.shakeTrauma > 0.01 ? 5.5 : 2);
   }
 
   updateCamera(
@@ -1346,12 +1414,13 @@ export class PlayerController {
       this.camCurrentPos.lerp(this._vDesiredCam, Math.min(1, dt * 20));
     }
 
-    // Damped multi-frequency sinusoidal trauma shake (smooth, cinematic, zero harsh jitter)
-    const tr2 = this.shakeTrauma * this.shakeTrauma;
+    // Escalating distance camera tremor curve (0.35*tr + 0.65*tr^2 so 100m-140m Harvester steps shiver palpably)
+    const tr = this.shakeTrauma;
+    const trCurve = 0.35 * tr + 0.65 * tr * tr;
     const t = this.cameraPhase * 4.5;
-    const shakeX = (Math.sin(t * 2.7) * 0.6 + Math.sin(t * 5.9) * 0.4) * tr2 * 0.16;
-    const shakeY = (Math.cos(t * 3.3) * 0.6 + Math.sin(t * 7.1) * 0.4) * tr2 * 0.14;
-    const shakeZ = Math.sin(t * 4.1) * tr2 * 0.08;
+    const shakeX = (Math.sin(t * 2.7) * 0.6 + Math.sin(t * 5.9) * 0.4) * trCurve * 0.16;
+    const shakeY = (Math.cos(t * 3.3) * 0.6 + Math.sin(t * 7.1) * 0.4) * trCurve * 0.14;
+    const shakeZ = Math.sin(t * 4.1) * trCurve * 0.08;
 
     camera.position.set(
       this.camCurrentPos.x + shakeX,

@@ -62,6 +62,8 @@ export interface HumanoidAnimInput {
   aimTargetWorld?: THREE.Vector3 | null;
   /** Optional 0..1 panic intensity (Ash-Runner over-shoulder threat checks). */
   panicLevel?: number;
+  /** Optional combat-alert flag keeping weapon shouldered in combat-ready stance. */
+  isCombatAlert?: boolean;
 }
 
 interface WeaponStanceConfig {
@@ -137,6 +139,19 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
 
 function dampAlpha(rate: number, dt: number): number {
   return 1 - Math.exp(-rate * dt);
+}
+
+/** C-infinity smooth max(0, x) eliminating |cos| derivative cusps. */
+function smoothMax0(x: number, k = 0.008): number {
+  return 0.5 * (x + Math.sqrt(x * x + k * k));
+}
+
+/** Wraps angle (rad) cleanly into [-PI, +PI]. */
+function wrapAnglePi(a: number): number {
+  const twoPi = Math.PI * 2;
+  let w = (a + Math.PI) % twoPi;
+  if (w < 0) w += twoPi;
+  return w - Math.PI;
 }
 
 interface Spring1D {
@@ -240,6 +255,8 @@ export class HumanoidAnimRig {
   private crouchBlend = 0;
   private coverBlend = 0;
   private adsBlend = 0;
+  private combatHoldTimer = 0;
+  private combatReadyBlend = 0;
   private limpBlend = 0;
   private reloadBlend = 0;
   private actionBlend = 0;
@@ -249,8 +266,16 @@ export class HumanoidAnimRig {
   private breathPhase = 0;
   private smoothLocalX = 0;
   private smoothLocalZ = 0;
+  private prevLocalX = 0;
+  private prevLocalZ = 0;
+  private hasPrevVel = false;
+  private smoothAccelX = 0;
+  private smoothAccelZ = 0;
+  private smoothGaitDir = 1;
+  private smoothLowerYaw = 0;
   private smoothYawRate = 0;
-  private lastFootSin = 0;
+  private prevInSwingL = false;
+  private prevInSwingR = false;
 
   // Weapon fire / pump / throw / rail discharge state
   private boltBlowback = 0;
@@ -597,7 +622,7 @@ export class HumanoidAnimRig {
 
   /**
    * Injects recoil impulse into the weapon & upper-torso springs, kicks bolt blowback,
-   * and triggers Viper-12 shotgun pump cycle or XR-9 discharge glow.
+   * raises weapon into combat-ready shoulder pocket for 1.65s, and triggers Viper-12 pump or XR-9 glow.
    */
   triggerFireRecoil(kickBack: number, pitchKick: number, isShotgun?: boolean): void {
     const kb = clamp(kickBack, 0.01, 0.25);
@@ -610,6 +635,7 @@ export class HumanoidAnimRig {
     this.torsoKick.vel -= pk * 11;
 
     this.boltBlowback = 1.0;
+    this.combatHoldTimer = Math.max(this.combatHoldTimer, 1.65);
 
     if (isShotgun || this.weaponId === 'viper12') {
       this.pumpDelay = 0.07;
@@ -618,6 +644,16 @@ export class HumanoidAnimRig {
     if (this.weaponId === 'xr9') {
       this.railDischargeGlow = 1.0;
     }
+  }
+
+  /** Optionally extends the shouldered combat-ready stance hold timer without firing. */
+  triggerCombatAlert(holdSec = 1.65): void {
+    this.combatHoldTimer = Math.max(this.combatHoldTimer, holdSec);
+  }
+
+  /** Current 0..1 blend weight between relaxed patrol carry (0) and shouldered combat-ready stance (1). */
+  getCombatReadyBlend(): number {
+    return this.combatReadyBlend;
   }
 
   /**
@@ -685,6 +721,8 @@ export class HumanoidAnimRig {
     this.crouchBlend = 0;
     this.coverBlend = 0;
     this.adsBlend = 0;
+    this.combatHoldTimer = 0;
+    this.combatReadyBlend = 0;
     this.limpBlend = 0;
     this.reloadBlend = 0;
     this.actionBlend = 0;
@@ -692,8 +730,16 @@ export class HumanoidAnimRig {
     this.strideAmp = 0;
     this.smoothLocalX = 0;
     this.smoothLocalZ = 0;
+    this.prevLocalX = 0;
+    this.prevLocalZ = 0;
+    this.hasPrevVel = false;
+    this.smoothAccelX = 0;
+    this.smoothAccelZ = 0;
+    this.smoothGaitDir = 1;
+    this.smoothLowerYaw = 0;
     this.smoothYawRate = 0;
-    this.lastFootSin = 0;
+    this.prevInSwingL = false;
+    this.prevInSwingR = false;
 
     this.boltBlowback = 0;
     this.pumpTimer = -1;
@@ -832,7 +878,7 @@ export class HumanoidAnimRig {
     }
 
     // -------------------------------------------------------------------------
-    // PASS 1 — Base Pose, Locomotion, Crouch, Directional Dive-Roll & Sky-Aim Pitch
+    // PASS 1 — Biomechanical Locomotion, 3-Axis Pelvis, Spinal Wave & Dive-Roll
     // -------------------------------------------------------------------------
     const sinY = Math.sin(input.yaw);
     const cosY = Math.cos(input.yaw);
@@ -855,11 +901,30 @@ export class HumanoidAnimRig {
     const targetCover = !isRolling && Boolean(input.isInCover) && targetCrouch > 0.5 ? 1 : 0;
     const targetAds = !isRolling && !isReloading && !isActing && !targetSprint && Boolean(input.isAds) ? 1 : 0;
 
+    // Track 1.65s combat-ready hold timer & 0.13s crisp snap-to-shoulder blend
+    const chargeActive = (input.weaponCharge ?? 0) > 0.01;
+    if (Boolean(input.isAds) || Boolean(input.isCombatAlert) || chargeActive) {
+      this.combatHoldTimer = Math.max(this.combatHoldTimer, 1.65);
+    } else {
+      this.combatHoldTimer = Math.max(0, this.combatHoldTimer - dt);
+    }
+    const wantCombatReady =
+      !isRolling &&
+      !isReloading &&
+      !isActing &&
+      targetSprint < 0.5 &&
+      (Boolean(input.isAds) || Boolean(input.isCombatAlert) || targetCrouch > 0.5 || chargeActive || this.combatHoldTimer > 0.001);
+    this.combatReadyBlend = lerp(
+      this.combatReadyBlend,
+      wantCombatReady ? 1 : 0,
+      dampAlpha(wantCombatReady ? 26.0 : 6.8, dt)
+    );
+
     this.moveBlend = lerp(this.moveBlend, isMoving && !isRolling ? 1 : 0, dampAlpha(14, dt));
     this.sprintBlend = lerp(this.sprintBlend, targetSprint, dampAlpha(10, dt));
     this.crouchBlend = lerp(this.crouchBlend, targetCrouch, dampAlpha(11, dt));
     this.coverBlend = lerp(this.coverBlend, targetCover, dampAlpha(10, dt));
-    this.adsBlend = lerp(this.adsBlend, targetAds, dampAlpha(14, dt));
+    this.adsBlend = lerp(this.adsBlend, targetAds, dampAlpha(18, dt));
     this.limpBlend = lerp(this.limpBlend, input.limping ? 1 : 0, dampAlpha(7, dt));
     this.reloadBlend = lerp(this.reloadBlend, isReloading ? 1 : 0, dampAlpha(16, dt));
     this.actionBlend = lerp(this.actionBlend, isActing ? 1 : 0, dampAlpha(12, dt));
@@ -867,6 +932,41 @@ export class HumanoidAnimRig {
     this.smoothLocalX = lerp(this.smoothLocalX, localX, dampAlpha(12, dt));
     this.smoothLocalZ = lerp(this.smoothLocalZ, localZ, dampAlpha(12, dt));
     this.smoothYawRate = lerp(this.smoothYawRate, clamp(input.yawRate ?? 0, -6, 6), dampAlpha(10, dt));
+
+    // Zero-GC smoothed local dv/dt inertial acceleration (clamped ±14 m/s^2)
+    if (!this.hasPrevVel) {
+      this.prevLocalX = localX;
+      this.prevLocalZ = localZ;
+      this.hasPrevVel = true;
+    }
+    const invAccDt = 1 / Math.max(0.004, dt);
+    const rawAccX = clamp((localX - this.prevLocalX) * invAccDt, -14, 14);
+    const rawAccZ = clamp((localZ - this.prevLocalZ) * invAccDt, -14, 14);
+    this.prevLocalX = localX;
+    this.prevLocalZ = localZ;
+
+    const accAlpha = dampAlpha(10, dt);
+    this.smoothAccelX = lerp(this.smoothAccelX, isRolling ? 0 : rawAccX, accAlpha);
+    this.smoothAccelZ = lerp(this.smoothAccelZ, isRolling ? 0 : rawAccZ, accAlpha);
+
+    const targetGaitDir = speed > 0.15 && localZ < -0.20 ? -1 : 1;
+    this.smoothGaitDir = lerp(this.smoothGaitDir, targetGaitDir, dampAlpha(9, dt));
+
+    // AAA TPS diagonal lower-body heading twist (up to ±0.52 rad / ~30° when |dirLX| > 0.35),
+    // rotating Pelvis + leg stride into diagonal travel while Spine/Chest counter-rotate back to aim
+    const smoothSpd = Math.hypot(this.smoothLocalX, this.smoothLocalZ);
+    const moveDirLX = smoothSpd > 0.05 ? this.smoothLocalX / smoothSpd : 0;
+    const moveDirLZ = smoothSpd > 0.05 ? this.smoothLocalZ / smoothSpd : 1;
+    const absDirLX = Math.abs(moveDirLX);
+    const diagEngage =
+      !isRolling && speed > 0.15
+        ? smoothstep(0.24, 0.46, absDirLX) * (1 - this.actionBlend * 0.85)
+        : 0;
+    const hemiSign = lerp(-1, 1, smoothstep(-0.35, -0.05, moveDirLZ));
+    const maxLowerYaw = lerp(0.52, 0.38, Math.max(this.adsBlend, targetCrouch * 0.55));
+    const rawDiagYaw = Math.atan2(moveDirLX, Math.abs(moveDirLZ) + 0.04) * hemiSign;
+    const targetLowerYaw = clamp(rawDiagYaw, -maxLowerYaw, maxLowerYaw) * diagEngage;
+    this.smoothLowerYaw = lerp(this.smoothLowerYaw, targetLowerYaw, dampAlpha(11, dt));
 
     // Archetype cadence & posture character
     const cadenceMult = this.archetype === 'ash_runner' ? 1.08 : this.archetype === 'iron_choir' ? 0.86 : 1.0;
@@ -883,44 +983,26 @@ export class HumanoidAnimRig {
     this.breathPhase += dt * breathFreq;
     const breath = Math.sin(this.breathPhase);
 
-    // Continuous elliptical stride phase (decays amplitude smoothly on stop, NEVER snaps to 0)
+    // Speed-matched stride cadence (sneak: 6.4, walk/jog: 9.8, sprint: 13.4 rad/s)
+    const r = clamp(this.sprintBlend, 0, 1);
+    const c = clamp(this.crouchBlend, 0, 1);
     const speedNorm = clamp(speed / 5.2, 0, 1.45);
     const targetAmp = isMoving && !isRolling ? clamp(0.45 + speedNorm * 0.55, 0, 1.0) : 0;
     this.strideAmp = lerp(this.strideAmp, targetAmp, dampAlpha(13, dt));
 
     const baseCadence = lerp(
-      lerp(9.4, 6.8, this.crouchBlend),
-      13.8,
-      this.sprintBlend
+      lerp(9.8, 6.4, c),
+      13.4,
+      r
     ) * cadenceMult * (1 - this.limpBlend * 0.22);
 
     const prevStride = this.stridePhase;
     if (this.strideAmp > 0.02 && !isRolling) {
-      this.stridePhase += dt * baseCadence * clamp(0.65 + speedNorm * 0.35, 0.5, 1.2);
+      this.stridePhase += dt * baseCadence * clamp(0.68 + speedNorm * 0.32, 0.5, 1.22);
     }
 
     const phaseWarped = this.stridePhase + 0.28 * this.limpBlend * Math.sin(this.stridePhase);
     const sinP = Math.sin(phaseWarped);
-    const cosP = Math.cos(phaseWarped);
-
-    // Footstep sync on stance touchdown crossing
-    if (input.onFootstep && this.strideAmp > 0.26 && !isRolling && this.stridePhase > prevStride) {
-      // cosP flips from positive (swing lift) to negative (grounded push-off) at sinP peaks
-      if (this.lastFootSin <= 0 && sinP > 0) {
-        if (this.footR) {
-          this.footR.updateWorldMatrix(true, false);
-          this._v15.setFromMatrixPosition(this.footR.matrixWorld);
-          input.onFootstep(this._v15, false);
-        }
-      } else if (this.lastFootSin >= 0 && sinP < 0) {
-        if (this.footL) {
-          this.footL.updateWorldMatrix(true, false);
-          this._v15.setFromMatrixPosition(this.footL.matrixWorld);
-          input.onFootstep(this._v15, true);
-        }
-      }
-    }
-    this.lastFootSin = sinP;
 
     // Stance configuration for active weapon
     const stance = WEAPON_STANCES[this.weaponId] ?? WEAPON_STANCES.k47;
@@ -931,41 +1013,66 @@ export class HumanoidAnimRig {
         ? 0.19 * this.actionBlend
         : 0;
 
-    // Pelvis height & lateral sway
+    // -------------------------------------------------------------------------
+    // 3-Axis Pelvis Dynamics (Smooth 2*omega bounce, 0 |cos| V-cusps, Groucho glide)
+    // -------------------------------------------------------------------------
     const restPelvisY = this.pelvis ? (this.restPos.get(this.pelvis)?.y ?? 0.95) : 0.95;
-    const crouchDrop = this.crouchBlend * lerp(0.36, 0.42, this.coverBlend);
-    const strideBob = -Math.abs(cosP) * (0.040 + 0.038 * this.sprintBlend) * this.strideAmp;
-    const limpDip = -0.06 * this.limpBlend * Math.max(0, -sinP) * this.strideAmp;
+    const crouchDrop = c * lerp(0.36, 0.42, this.coverBlend);
+    // Groucho combat-glide damps vertical bob by 42% in ADS / combat-ready / crouch-sneak
+    const glideDamp = 1 - 0.42 * this.combatReadyBlend * (1 - r);
+    const glideDrop = 0.034 * this.combatReadyBlend * this.strideAmp * (1 - c) * (1 - r);
+
+    const bounceCos = Math.cos(2 * phaseWarped + 2.44);
+    const floatPulse = smoothMax0(-bounceCos, 0.05);
+    const ay1 = lerp(lerp(0.024, 0.014, c), 0.038, r) * glideDamp;
+    const ay0 = lerp(lerp(0.042, 0.018, c), 0.052, r) + glideDrop;
+    const strideBob = (-ay1 * bounceCos - ay0 + 0.018 * r * floatPulse) * this.strideAmp;
+    const limpDip = -0.06 * this.limpBlend * smoothMax0(-sinP, 0.04) * this.strideAmp;
+
+    // Lateral stance shift (+X over planted Left foot during Left mid-stance) & idle breathing sway
+    const stanceLoadWave = -Math.cos(phaseWarped + 0.42);
     const idleWeightShiftX = (1 - this.strideAmp) * Math.sin(t * 0.85) * 0.022;
-    const walkSwayX = sinP * 0.032 * this.strideAmp;
+    const walkSwayX = stanceLoadWave * lerp(0.034, 0.018, r) * this.strideAmp * glideDamp;
 
     let pelvisY = restPelvisY - crouchDrop - actionCrouchDip + strideBob + limpDip;
     const pelvisX = idleWeightShiftX + walkSwayX;
-    let pelvisZ = 0;
+    let pelvisZ = Math.sin(2 * phaseWarped + 2.44) * (0.008 + 0.012 * r) * this.strideAmp;
 
-    // Pelvis counter-rotation during gait
-    const pelvisRy = sinP * (0.12 + 0.07 * this.sprintBlend) * this.strideAmp;
-    const pelvisRz = -sinP * (0.045 + 0.03 * this.sprintBlend) * this.strideAmp;
+    // 3-axis Pelvis rotations:
+    // - pelvisRx: dynamic anterior tilt + 2*omega sagittal rock
+    // - pelvisRy: lower-body diagonal heading yaw + contralateral gait oscillation
+    // - pelvisRz: frontal hip-drop obliquity (lifts loaded stance hip, drops unloaded swing hip)
+    const lowerYaw = isRolling ? 0 : this.smoothLowerYaw;
+    const pelvisRx = (0.062 * r + 0.020 * this.moveBlend * (1 - c) + 0.028 * Math.cos(2 * phaseWarped + 2.14)) * this.strideAmp + c * 0.075;
+    const pelvisGaitRy = -this.smoothGaitDir * sinP * (0.11 + 0.07 * r) * this.strideAmp;
+    const pelvisRy = lowerYaw + pelvisGaitRy;
+    const pelvisRz = stanceLoadWave * (0.055 + 0.025 * r) * this.strideAmp;
 
     // Aim pitch distribution (supports +1.24 rad / +71 deg sky aiming at 34m Harvesters!)
     const aimPitch = clamp(input.pitch, -0.82, 1.26);
-    const pitchActive = (1 - this.sprintBlend * 0.78) * (1 - this.reloadBlend * 0.25) * (1 - this.actionBlend * 0.65);
+    const pitchActive = (1 - r * 0.78) * (1 - this.reloadBlend * 0.25) * (1 - this.actionBlend * 0.65);
     const effPitch = aimPitch * pitchActive;
 
-    // Bladed rifleman torso yaw (left shoulder forward so Hand_L reaches Grip_L cleanly on all 5 weapons!)
-    const combatBladeYaw = lerp(stance.bladeYaw, stance.adsBladeYaw, this.adsBlend) *
-      (1 - this.sprintBlend) * (1 - this.reloadBlend * 0.55) * (1 - this.actionBlend * 0.7);
+    // Bladed rifleman torso yaw: relaxes by 55% in un-ADS exploration patrol carry, un-blades in sprint!
+    const fullBladeYaw = lerp(stance.bladeYaw, stance.adsBladeYaw, this.adsBlend);
+    const bladeScale = lerp(0.45, 1.0, this.combatReadyBlend);
+    const effectiveBladeYaw = fullBladeYaw * bladeScale * (1 - r) * (1 - this.reloadBlend * 0.55) * (1 - this.actionBlend * 0.7);
 
-    // Lean forward for crouch, sprint, search/breach/hack, archetype posture
-    const sprintLean = this.sprintBlend * 0.34;
-    const crouchLean = this.crouchBlend * 0.36;
+    // Forward lean (sprint, crouch, channeled actions, archetype posture, and dv/dt inertial acceleration!)
+    const sprintLean = r * 0.32;
+    const crouchLean = c * 0.34;
     const actionLean = (actionKind === 'search' || actionKind === 'breach' || actionKind === 'hack' || actionKind === 'extract')
       ? 0.28 * this.actionBlend
-      : (actionKind === 'heal_wrap' || actionKind === 'suture')
+      : (actionKind === 'heal_wrap' || actionKind === 'suture' || actionKind === 'eat_ration')
         ? 0.14 * this.actionBlend
         : 0;
-    const turnBank = clamp(-this.smoothYawRate * 0.09, -0.16, 0.16) * (0.35 + 0.65 * this.strideAmp);
-    const ironSwagger = this.archetype === 'iron_choir' ? sinP * 0.05 * this.strideAmp : 0;
+    const accelLeanX = clamp(this.smoothAccelZ * 0.022, -0.18, 0.22) * (1 - this.actionBlend * 0.6);
+    const turnBank = clamp(
+      -this.smoothAccelX * 0.018 - this.smoothYawRate * 0.095 * (0.3 + 0.7 * this.strideAmp),
+      -0.20,
+      0.20
+    );
+    const ironSwagger = this.archetype === 'iron_choir' ? stanceLoadWave * 0.045 * this.strideAmp : 0;
 
     // Throw torso twist
     let throwTwistRy = 0;
@@ -979,37 +1086,54 @@ export class HumanoidAnimRig {
       }
     }
 
-    // Apply Spine / Chest / Neck / Head rotations (upward chain: Rx < 0 = arch back / look UP, Rx > 0 = lean forward)
-    const spineRx = archHunch * 0.45 + (sprintLean + crouchLean + actionLean) * 0.52 - effPitch * 0.25 + tkVal * 0.16 + fRx * 0.35;
-    const spineRy = -sinP * 0.08 * this.strideAmp + combatBladeYaw * 0.38 + fRy * 0.35 + throwTwistRy * 0.4;
-    const spineRz = turnBank * 0.55 + ironSwagger + this.limpBlend * 0.11 * Math.max(0, -sinP) * this.strideAmp + fRz * 0.45;
+    // -------------------------------------------------------------------------
+    // Phase-Lagged Spinal Wave (Spine: phi - 0.22, Chest: phi - 0.42) + Lower-Body Counter-Yaw
+    // Contralateral opposition: Chest.ry > 0 drives Right shoulder (-X) forward (+Z) when Left leg (+X) swings forward!
+    // -------------------------------------------------------------------------
+    const totalTorsoLean = archHunch + sprintLean + crouchLean + actionLean + accelLeanX;
+    const sinSpine = Math.sin(phaseWarped - 0.22);
+    const sinChest = Math.sin(phaseWarped - 0.42);
+    const spineGaitRy = this.smoothGaitDir * sinSpine * (0.085 + 0.045 * r) * this.strideAmp;
+    const chestGaitRy = this.smoothGaitDir * sinChest * (0.165 + 0.095 * r) * this.strideAmp;
+    const spinePulseRx = 0.018 * Math.cos(2 * phaseWarped + 1.78) * this.strideAmp;
+    const chestPulseRx = 0.014 * Math.cos(2 * phaseWarped + 1.48) * this.strideAmp;
 
-    const chestRx = archHunch * 0.55 + (sprintLean + crouchLean + actionLean) * 0.48 - effPitch * 0.35 + breath * 0.025 + tkVal * 0.32 + fRx * 0.65;
-    const chestRy = -sinP * (0.13 + 0.06 * this.sprintBlend) * this.strideAmp + combatBladeYaw * 0.62 + fRy * 0.65 + throwTwistRy * 0.6;
-    const chestRz = turnBank * 0.45 - sinP * 0.04 * this.strideAmp + fRz * 0.55;
+    const spineRx = totalTorsoLean * 0.50 + spinePulseRx - effPitch * 0.25 + tkVal * 0.16 + fRx * 0.35;
+    const spineRy = spineGaitRy - lowerYaw * 0.48 + effectiveBladeYaw * 0.48 + fRy * 0.35 + throwTwistRy * 0.4;
+    const spineRz = turnBank * 0.55 - pelvisRz * 0.52 + ironSwagger + this.limpBlend * 0.11 * smoothMax0(-sinP, 0.04) * this.strideAmp + fRz * 0.45;
 
-    // Head counters torso blade to look straight along aim +Z, plus ADS cheek-weld & action look-down
+    const chestRx = totalTorsoLean * 0.50 + chestPulseRx - effPitch * 0.35 + breath * 0.025 + tkVal * 0.32 + fRx * 0.65;
+    const chestRy = chestGaitRy - lowerYaw * 0.52 + effectiveBladeYaw * 0.52 + fRy * 0.65 + throwTwistRy * 0.6;
+    const chestRz = turnBank * 0.45 - pelvisRz * 0.48 - this.smoothGaitDir * Math.sin(phaseWarped - 0.35) * 0.035 * this.strideAmp + fRz * 0.55;
+
+    // -------------------------------------------------------------------------
+    // Horizon-Stabilized Neck + Head (cancels 92% forward pitch & 88% axial gait twist!)
+    // -------------------------------------------------------------------------
     const actionHeadPitch = (actionKind === 'heal_wrap' || actionKind === 'suture')
       ? 0.34 * this.actionBlend
       : (actionKind === 'plate' || actionKind === 'ammo')
         ? 0.26 * this.actionBlend
-        : (actionKind === 'search' || actionKind === 'breach' || actionKind === 'hack' || actionKind === 'extract')
-          ? 0.24 * this.actionBlend
-          : 0;
+        : (actionKind === 'eat_ration')
+          ? 0.16 * this.actionBlend
+          : (actionKind === 'search' || actionKind === 'breach' || actionKind === 'hack' || actionKind === 'extract')
+            ? 0.24 * this.actionBlend
+            : 0;
     const panicLookRy = (input.panicLevel ?? 0) > 0.05
       ? Math.sin(t * 7.2 + this.seed) * 0.42 * clamp(input.panicLevel ?? 0, 0, 1)
-      : (this.archetype === 'ash_runner' && this.sprintBlend > 0.5 ? Math.sin(t * 5.8) * 0.30 * this.sprintBlend : 0);
+      : (this.archetype === 'ash_runner' && r > 0.5 ? Math.sin(t * 5.8) * 0.30 * r : 0);
 
-    // Subtle aim-yaw lead lag on head
     const headLeadRy = clamp(this.smoothYawRate * 0.075, -0.26, 0.26);
+    const accumForwardPitch = (pelvisRx + archHunch + sprintLean + crouchLean + accelLeanX + spinePulseRx + chestPulseRx) * (1 - this.actionBlend * 0.72);
+    const accumGaitRy = pelvisGaitRy + spineGaitRy + chestGaitRy;
+    const accumRollRz = pelvisRz + spineRz + chestRz;
 
-    const neckRx = -(sprintLean + crouchLean) * 0.35 - effPitch * 0.25 + actionHeadPitch * 0.45 + hfRx * 0.35;
-    const neckRy = -combatBladeYaw * 0.45 + headLeadRy * 0.45 + panicLookRy * 0.35;
-    const neckRz = -turnBank * 0.35 + this.adsBlend * 0.035;
+    const neckRx = -0.52 * accumForwardPitch - effPitch * 0.25 + actionHeadPitch * 0.45 + hfRx * 0.35;
+    const neckRy = -0.46 * accumGaitRy - effectiveBladeYaw * 0.45 + headLeadRy * 0.45 + panicLookRy * 0.35;
+    const neckRz = -0.38 * accumRollRz + this.adsBlend * 0.035;
 
-    const headRx = -(sprintLean + crouchLean) * 0.25 - effPitch * 0.15 + actionHeadPitch * 0.55 + hfRx * 0.65;
-    const headRy = -combatBladeYaw * 0.55 + headLeadRy * 0.55 + panicLookRy * 0.65 - this.adsBlend * 0.05;
-    const headRz = this.adsBlend * 0.095; // Cheek-weld tilt toward right shoulder (-X => Rz > 0)
+    const headRx = -0.40 * accumForwardPitch - effPitch * 0.15 + actionHeadPitch * 0.55 + hfRx * 0.65;
+    const headRy = -0.42 * accumGaitRy - effectiveBladeYaw * 0.55 + headLeadRy * 0.55 + panicLookRy * 0.65 - this.adsBlend * 0.04;
+    const headRz = -0.44 * accumRollRz + this.adsBlend * 0.095; // Cheek-weld tilt toward right shoulder (-X => Rz > 0)
 
     // -------------------------------------------------------------------------
     // 3-PHASE DIRECTIONAL TUCKED DIVE-ROLL OVERRIDE (0 < rollProgress < 1)
@@ -1086,7 +1210,7 @@ export class HumanoidAnimRig {
     } else {
       if (this.pelvis) {
         this.pelvis.position.set(pelvisX, pelvisY, pelvisZ);
-        this.setEuler(this.pelvis, 0, pelvisRy, pelvisRz);
+        this.setEuler(this.pelvis, pelvisRx, pelvisRy, pelvisRz);
       }
       this.setEuler(this.spine, spineRx, spineRy, spineRz);
       this.setEuler(this.chest, chestRx, chestRy, chestRz);
@@ -1094,15 +1218,20 @@ export class HumanoidAnimRig {
       this.setEuler(this.head, headRx, headRy, headRz);
     }
 
-    // Clavicle/Shoulder protraction, sky-aim elevation & breathing swell
+    // Clavicle/Shoulder scapular protraction, sky-aim elevation & breathing swell
     const skyUp = effPitch > 0.2 ? clamp((effPitch - 0.2) / 1.05, 0, 1) * (1 - rollTuck) : 0;
+    const protractEnv = (1 - rollTuck) * (1 - this.actionBlend * 0.5);
     if (this.shoulderL) {
       const restSL = this.restPos.get(this.shoulderL);
       if (restSL) {
-        this.shoulderL.position.set(restSL.x, restSL.y + breath * 0.007 + skyUp * 0.02, restSL.z);
+        const freeLeftPistol = stance.isPistol ? r : 0;
+        const scZ = 0.032 * protractEnv * (1 - freeLeftPistol);
+        const scX = -0.015 * protractEnv * (1 - freeLeftPistol);
+        const scY = breath * 0.007 + skyUp * 0.02 - 0.008 * (1 - this.combatReadyBlend) * protractEnv;
+        this.shoulderL.position.set(restSL.x + scX, restSL.y + scY, restSL.z + scZ);
       }
       // Protract left shoulder forward (Ry < 0) and elevate slightly on steep upward sky-aim (Rz > 0 lifts +X shoulder UP)
-      const protractL = (-0.26 - 0.08 * this.adsBlend) * (1 - this.sprintBlend * 0.6) * (1 - rollTuck);
+      const protractL = (-0.30 - 0.06 * this.adsBlend) * (1 - (stance.isPistol ? r * 0.85 : r * 0.15)) * (1 - rollTuck);
       this.setEuler(this.shoulderL, 0, protractL, breath * 0.02 + skyUp * 0.18);
     }
     if (this.shoulderR) {
@@ -1110,26 +1239,27 @@ export class HumanoidAnimRig {
       if (restSR) {
         this.shoulderR.position.set(restSR.x, restSR.y + breath * 0.007 + skyUp * 0.015, restSR.z);
       }
-      const retractR = (-0.10 - 0.06 * this.adsBlend) * (1 - this.sprintBlend) * (1 - rollTuck);
+      const retractR = (-0.10 - 0.06 * this.adsBlend) * (1 - r * 0.65) * (1 - rollTuck);
       this.setEuler(this.shoulderR, 0, retractR, -breath * 0.02 - skyUp * 0.12);
     }
 
     // -------------------------------------------------------------------------
-    // PASS 3A — Analytical 2-Bone Leg Foot-Planting IK (Terrain-Adaptive)
+    // PASS 3A — 4-Phase Asymmetric Multi-Harmonic Gait & Grounded 2-Bone Leg IK
     // -------------------------------------------------------------------------
     this.characterRoot.updateMatrixWorld(true);
     if (legIkWeight > 0.005 && this.pelvis && this.thighL && this.shinL && this.footL && this.thighR && this.shinR && this.footR) {
-      this.solveGroundedLegs(input, phaseWarped, legIkWeight, rollTuck);
+      this.solveGroundedLegs(input, phaseWarped, prevStride, isRolling, legIkWeight, rollTuck);
     }
 
     // -------------------------------------------------------------------------
-    // PASS 2 & 3B — Weapon Target Stance, Reload, Channeled Actions & 2-Bone Arm IK
+    // PASS 2 & 3B — 3-Stance Weapon Controller, Reload, Actions & 2-Bone Arm IK
     // -------------------------------------------------------------------------
     this.updateWeaponAndArms(
       input,
       stance,
       t,
-      sinP,
+      phaseWarped,
+      effectiveBladeYaw,
       effPitch,
       rzVal,
       rpVal,
@@ -1149,53 +1279,141 @@ export class HumanoidAnimRig {
     // -------------------------------------------------------------------------
     // PASS 4B — Secondary Cloth & Backpack Springs
     // -------------------------------------------------------------------------
-    this.updateSecondarySprings(dt, t, speed, localZ, localX, sinP, cosP, rollTuck);
+    this.updateSecondarySprings(dt, t, speed, localZ, localX, phaseWarped, rollTuck);
 
     // Final world matrix sync so getMuzzleWorldPos / getMuzzleWorldDir / getEjectWorldPos are exact this frame
     this.characterRoot.updateMatrixWorld(true);
   }
 
+  /**
+   * Evaluates the asymmetric 4-phase multi-harmonic Fourier foot trajectory & ankle pitch:
+   * Contact (heel-strike dorsiflexion) -> Down compression -> Mid-stance flat plant ->
+   * Push-off extension (+0.38 rad plantarflexion) -> High-heel swing fold (~115 deg sprint butt-kick).
+   * Writes [sz, sy, ankleRx, pivotLift, inSwing] into pre-allocated scratch vector/fields (zero allocations).
+   */
+  private evalFootGaitPhase(
+    psi: number,
+    halfWin: number,
+    r: number,
+    dirLZ: number,
+    scale: number,
+    outVec: THREE.Vector4
+  ): boolean {
+    const wpsi = wrapAnglePi(psi);
+    const inSwing = Math.abs(wpsi) < halfWin && this.strideAmp > 0.03;
+
+    // Multi-harmonic fore-aft Fourier curve: fast swing + late-swing ground-speed retraction + monotonic zero-slip stance
+    const sz = (Math.sin(psi) + (0.14 + 0.07 * r) * Math.sin(2 * psi + 0.52) - 0.035 * r * Math.sin(3 * psi)) * scale;
+
+    let sy = 0;
+    let rawAnkleRx = 0;
+    if (inSwing) {
+      const uSw = (wpsi + halfWin) / (2 * halfWin); // 0 (toe-off) -> 1 (heel-strike)
+      const thetaSw = uSw * Math.PI;
+      const uSin = Math.max(0, Math.sin(thetaSw));
+      // Asymmetric high-heel swing curve peaking in early-mid swing (~0.36*PI) for crisp running knee fold
+      sy = Math.pow(uSin, 1.15) * (1 + (0.42 + 0.38 * r) * Math.cos(thetaSw - 0.32)) * scale;
+
+      const pushDecay = Math.pow(1 - Math.min(1, uSw / 0.48), 1.6);
+      const strikeRise = Math.pow(Math.max(0, (uSw - 0.58) / 0.42), 1.5);
+      rawAnkleRx = 0.38 * (0.72 + 0.28 * r) * pushDecay - 0.24 * strikeRise;
+    } else {
+      const stSpan = Math.max(1e-4, 2 * (Math.PI - halfWin));
+      const stAng = wpsi >= halfWin ? wpsi - halfWin : wpsi + 2 * Math.PI - halfWin;
+      const uSt = stAng / stSpan; // 0 (heel-strike) -> 1 (toe-off)
+      if (uSt < 0.18) {
+        const tr = 1 - uSt / 0.18;
+        rawAnkleRx = -0.24 * tr * tr;
+      } else if (uSt > 0.72) {
+        const tp = (uSt - 0.72) / 0.28;
+        rawAnkleRx = 0.38 * (0.72 + 0.28 * r) * tp * tp;
+      } else {
+        rawAnkleRx = 0;
+      }
+    }
+
+    const ankleRx = rawAnkleRx * dirLZ * this.strideAmp * scale;
+    // Anatomical heel (-0.05m) & ball/toe (+0.12m) sole pivot clearance so boots NEVER sink below ground y=0!
+    const pivotLift = ankleRx > 0 ? 0.12 * Math.sin(ankleRx) : 0.05 * Math.sin(-ankleRx);
+    outVec.set(sz, sy, ankleRx, pivotLift);
+    return inSwing;
+  }
+
+  private readonly _gaitL = new THREE.Vector4();
+  private readonly _gaitR = new THREE.Vector4();
+
   private solveGroundedLegs(
     input: HumanoidAnimInput,
     phaseWarped: number,
+    prevStride: number,
+    isRolling: boolean,
     legIkWeight: number,
     rollTuck: number
   ): void {
-    // Determine directional stride axis in character local space
+    const r = clamp(this.sprintBlend, 0, 1);
+    const c = clamp(this.crouchBlend, 0, 1);
+
+    const lowerYaw = this.smoothLowerYaw * (1 - rollTuck);
+    const cosLY = Math.cos(lowerYaw);
+    const sinLY = Math.sin(lowerYaw);
+
+    // Directional stride axis expressed in the lower-body gait frame (Ry(-lowerYaw))
     const spd = Math.hypot(this.smoothLocalX, this.smoothLocalZ);
-    const dirLX = spd > 0.05 ? this.smoothLocalX / spd : 0;
-    const dirLZ = spd > 0.05 ? this.smoothLocalZ / spd : 1;
+    const rawDirLX = spd > 0.05 ? this.smoothLocalX / spd : 0;
+    const rawDirLZ = spd > 0.05 ? this.smoothLocalZ / spd : 1;
+    const dirLX = rawDirLX * cosLY - rawDirLZ * sinLY;
+    const dirLZ = rawDirLX * sinLY + rawDirLZ * cosLY;
 
-    const strideHalf = lerp(lerp(0.35, 0.25, this.crouchBlend), 0.47, this.sprintBlend);
-    const liftMax = lerp(lerp(0.14, 0.09, this.crouchBlend), 0.24, this.sprintBlend);
+    // Duty-cycle skew: ~57% grounded stance in sneak, ~53% in walk/jog, ~44% stance + ~12% airborne flight in sprint
+    const dutyBias = -0.08 - 0.08 * c + 0.28 * r;
+    const halfWin = Math.acos(clamp(-dutyBias, -0.95, 0.95));
 
-    // Combat weaver stance foot offsets (local to characterRoot, boot sole at y=0, Foot bone at y=0.08)
-    const idleLX = lerp(0.12, 0.14, this.crouchBlend);
-    const idleLZ = lerp(0.10, 0.17, this.crouchBlend);
-    const idleRX = lerp(-0.13, -0.15, this.crouchBlend);
-    const idleRZ = lerp(-0.11, -0.20, this.crouchBlend);
+    const backpedalScale = 1 - 0.18 * r * clamp(-dirLZ, 0, 1);
+    const strideLen = lerp(lerp(0.35, 0.25, c), 0.45, r) * backpedalScale * this.strideAmp;
+    const latStrideLen = strideLen * 0.65;
+    const liftHeight = lerp(lerp(0.16, 0.09, c), 0.28, r) * this.strideAmp;
 
-    // Left leg ellipse
-    const sinL = Math.sin(phaseWarped);
-    const cosL = Math.cos(phaseWarped);
-    const liftL = Math.max(0, cosL) * liftMax * this.strideAmp;
-    const footLX = idleLX + dirLX * sinL * strideHalf * this.strideAmp + Math.abs(dirLX) * 0.03 * this.strideAmp;
-    const footLZ = idleLZ + dirLZ * sinL * strideHalf * this.strideAmp;
+    // Decay combat weaver split-stance stagger smoothly to 0 as strideAmp -> 0.55 (eliminates 21cm running limp!)
+    const weaverWeight = 1 - smoothstep(0.08, 0.55, this.strideAmp);
+    // Speed-narrowed lateral foot track: ±0.115m idle -> ±0.058m jog -> ±0.044m sprint
+    const runTrackX = lerp(0.058, 0.044, r) + 0.022 * c * (1 - r);
+    const baseLX = lerp(lerp(0.115, 0.138, c), runTrackX, this.strideAmp);
+    const baseRX = -lerp(lerp(0.122, 0.145, c), runTrackX, this.strideAmp);
+    const idleLZ = lerp(0.10, 0.17, c) * weaverWeight;
+    const idleRZ = lerp(-0.11, -0.20, c) * weaverWeight;
 
-    // Right leg ellipse (180 deg out of phase; shortened when limping)
     const rightScale = 1 - 0.35 * this.limpBlend;
-    const sinR = -sinL;
-    const cosR = -cosL;
-    const liftR = Math.max(0, cosR) * liftMax * this.strideAmp * rightScale;
-    const footRX = idleRX + dirLX * sinR * strideHalf * this.strideAmp * rightScale - Math.abs(dirLX) * 0.03 * this.strideAmp;
-    const footRZ = idleRZ + dirLZ * sinR * strideHalf * this.strideAmp * rightScale;
+    const inSwingL = this.evalFootGaitPhase(phaseWarped, halfWin, r, dirLZ, 1.0, this._gaitL);
+    const inSwingR = this.evalFootGaitPhase(phaseWarped + Math.PI, halfWin, r, dirLZ, rightScale, this._gaitR);
 
-    // Convert local foot targets into world space
+    // Clamp cross-body lateral foot targets so Left (+X) never crosses past -0.025m and Right (-X) never crosses past +0.025m
+    const liftL = liftHeight * this._gaitL.y + this._gaitL.w;
+    const footLX = clamp(
+      baseLX + dirLX * latStrideLen * this._gaitL.x + Math.abs(dirLX) * 0.020 * this.strideAmp,
+      -0.025,
+      0.34
+    );
+    const footLZ = idleLZ + dirLZ * strideLen * this._gaitL.x;
+
+    const liftR = liftHeight * this._gaitR.y + this._gaitR.w;
+    const footRX = clamp(
+      baseRX + dirLX * latStrideLen * this._gaitR.x - Math.abs(dirLX) * 0.020 * this.strideAmp,
+      -0.34,
+      0.025
+    );
+    const footRZ = idleRZ + dirLZ * strideLen * this._gaitR.x;
+
+    // Rotate lower-body foot targets by Ry(lowerYaw) into characterRoot local space, then to world space
+    const rootFootLX = footLX * cosLY + footLZ * sinLY;
+    const rootFootLZ = -footLX * sinLY + footLZ * cosLY;
+    const rootFootRX = footRX * cosLY + footRZ * sinLY;
+    const rootFootRZ = -footRX * sinLY + footRZ * cosLY;
+
     const rootMat = this.characterRoot.matrixWorld;
-    this._v8.set(footLX, 0.08 + liftL, footLZ).applyMatrix4(rootMat); // footL world
-    this._v9.set(footRX, 0.08 + liftR, footRZ).applyMatrix4(rootMat); // footR world
+    this._v8.set(rootFootLX, 0.08 + liftL, rootFootLZ).applyMatrix4(rootMat); // footL world
+    this._v9.set(rootFootRX, 0.08 + liftR, rootFootRZ).applyMatrix4(rootMat); // footR world
 
-    // Ground height adaptation (ramps, curbs, craters, stairs) with pelvis drop to prevent knee hyperextension
+    // Terrain height adaptation (ramps, curbs, craters, stairs)
     if (input.groundHeightAt && rollTuck < 0.1) {
       this._v10.setFromMatrixPosition(rootMat);
       const rootGroundY = input.groundHeightAt(this._v10.x, this._v10.z);
@@ -1204,31 +1422,76 @@ export class HumanoidAnimRig {
       const dL = clamp(gL - rootGroundY, -0.34, 0.32);
       const dR = clamp(gR - rootGroundY, -0.34, 0.32);
 
-      // Drop pelvis smoothly to reach lowest foot without stretching knee past limit
-      const minDelta = Math.min(0, Math.min(dL, dR));
-      if (this.pelvis && minDelta < -0.005) {
-        this.pelvis.position.y += minDelta * 0.88;
-        this.pelvis.updateWorldMatrix(true, false);
-      }
-
       this._v8.y = this._v10.y + dL + 0.08 + liftL;
       this._v9.y = this._v10.y + dR + 0.08 + liftR;
     }
 
-    // World knee pole vectors (forward + slight outward splay so knees never collide)
-    this._v10.set(0.16, 0.22, 1.0).transformDirection(rootMat).normalize(); // Left knee pole
-    this._v11.set(-0.16, 0.22, 1.0).transformDirection(rootMat).normalize(); // Right knee pole
+    // Smooth C-infinity compass-gait pelvis reach compliance weighted strictly by grounded stanceW
+    // (airborne high-heel swing feet have stanceW = 0 and NEVER pull Pelvis down; reqDrop <= 0.075m)
+    if (this.pelvis && rollTuck < 0.1) {
+      const maxLegReach = (this.legL1 + this.legL2) * 0.992 - 0.002;
+      const maxReachSq = maxLegReach * maxLegReach;
+
+      this.thighL!.updateWorldMatrix(true, false);
+      this.thighR!.updateWorldMatrix(true, false);
+      this._v10.setFromMatrixPosition(this.thighL!.matrixWorld);
+      this._v11.setFromMatrixPosition(this.thighR!.matrixWorld);
+
+      const stanceWL = clamp(1 - this._gaitL.y * 3.5, 0, 1);
+      const stanceWR = clamp(1 - this._gaitR.y * 3.5, 0, 1);
+
+      const dxL = this._v8.x - this._v10.x;
+      const dzL = this._v8.z - this._v10.z;
+      const maxVertL = Math.sqrt(Math.max(0.04, maxReachSq - dxL * dxL - dzL * dzL));
+      const overL = ((this._v10.y - this._v8.y) - maxVertL) * stanceWL;
+
+      const dxR = this._v9.x - this._v11.x;
+      const dzR = this._v9.z - this._v11.z;
+      const maxVertR = Math.sqrt(Math.max(0.04, maxReachSq - dxR * dxR - dzR * dzR));
+      const overR = ((this._v11.y - this._v9.y) - maxVertR) * stanceWR;
+
+      const dropL = stanceWL > 0.0001 ? smoothMax0(overL, 0.005) * stanceWL : 0;
+      const dropR = stanceWR > 0.0001 ? smoothMax0(overR, 0.005) * stanceWR : 0;
+      const reqDrop = Math.min(0.075, Math.max(dropL, dropR));
+      if (reqDrop > 0.0001) {
+        this.pelvis.position.y -= reqDrop;
+        this.pelvis.updateMatrixWorld(true);
+      }
+    }
+
+    // World knee pole vectors rotated with lower-body heading (forward + slight outward splay so knees never collide)
+    this._v10
+      .set(0.15 * cosLY + 1.0 * sinLY, 0.24, -0.15 * sinLY + 1.0 * cosLY)
+      .transformDirection(rootMat)
+      .normalize(); // Left knee pole
+    this._v11
+      .set(-0.15 * cosLY + 1.0 * sinLY, 0.24, 0.15 * sinLY + 1.0 * cosLY)
+      .transformDirection(rootMat)
+      .normalize(); // Right knee pole
 
     this.solveTwoBoneIK(this.thighL!, this.shinL!, this._v8, this._v10, this.legL1, this.legL2, true, legIkWeight);
     this.solveTwoBoneIK(this.thighR!, this.shinR!, this._v9, this._v11, this.legL1, this.legL2, true, legIkWeight);
 
-    // Plant boots flat on terrain with subtle heel-strike / toe-off ankle pitch
+    // 4-Phase ankle pitch + lower-body heading yaw orientation
     this.characterRoot.getWorldQuaternion(this._q6);
-    const pitchL = (sinL > 0 ? -0.18 * sinL : 0.24 * -sinL) * Math.min(1, liftL * 8 + 0.35 * this.strideAmp) * this.strideAmp;
-    const pitchR = (sinR > 0 ? -0.18 * sinR : 0.24 * -sinR) * Math.min(1, liftR * 8 + 0.35 * this.strideAmp) * this.strideAmp;
+    this.orientFootFlat(this.shinL!, this.footL!, this._q6, this._gaitL.z, lowerYaw, legIkWeight);
+    this.orientFootFlat(this.shinR!, this.footR!, this._q6, this._gaitR.z, lowerYaw, legIkWeight);
 
-    this.orientFootFlat(this.shinL!, this.footL!, this._q6, pitchL, legIkWeight);
-    this.orientFootFlat(this.shinR!, this.footR!, this._q6, pitchR, legIkWeight);
+    // Fire footstep audio/dust callback on exact swing -> planted stance touchdown using freshly solved boot world position!
+    if (input.onFootstep && this.strideAmp > 0.26 && !isRolling && this.stridePhase > prevStride) {
+      if (this.prevInSwingL && !inSwingL && this.footL) {
+        this.footL.updateWorldMatrix(true, false);
+        this._v15.setFromMatrixPosition(this.footL.matrixWorld);
+        input.onFootstep(this._v15, true);
+      }
+      if (this.prevInSwingR && !inSwingR && this.footR) {
+        this.footR.updateWorldMatrix(true, false);
+        this._v15.setFromMatrixPosition(this.footR.matrixWorld);
+        input.onFootstep(this._v15, false);
+      }
+    }
+    this.prevInSwingL = inSwingL;
+    this.prevInSwingR = inSwingR;
   }
 
   private orientFootFlat(
@@ -1236,13 +1499,14 @@ export class HumanoidAnimRig {
     foot: THREE.Object3D,
     rootWorldQuat: THREE.Quaternion,
     anklePitch: number,
+    footYaw: number,
     weight: number
   ): void {
     shin.updateWorldMatrix(true, false);
     shin.getWorldQuaternion(this._q7);
-    this._e1.set(anklePitch, 0, 0, 'YXZ');
+    this._e1.set(anklePitch, footYaw, 0, 'YXZ');
     this._q8.setFromEuler(this._e1);
-    // desiredFootWorld = rootWorldQuat * Rx(anklePitch)
+    // desiredFootWorld = rootWorldQuat * Ry(footYaw) * Rx(anklePitch)
     this._q8.premultiply(rootWorldQuat);
     // localFoot = inv(shinWorld) * desiredFootWorld
     this._q7.invert().multiply(this._q8);
@@ -1257,7 +1521,8 @@ export class HumanoidAnimRig {
     input: HumanoidAnimInput,
     stance: WeaponStanceConfig,
     t: number,
-    sinP: number,
+    phaseWarped: number,
+    effectiveBladeYaw: number,
     effPitch: number,
     recoilZVal: number,
     recoilPitchVal: number,
@@ -1281,51 +1546,104 @@ export class HumanoidAnimRig {
     const chestMat = this.chest.matrixWorld;
     this.chest.getWorldQuaternion(this._q5);
 
-    // 1. Compute desired weapon grip target (pos + rot) in Chest-Aim frame
-    // Hip <-> ADS blend
-    let wx = lerp(stance.hipPos[0], stance.adsPos[0], this.adsBlend);
-    let wy = lerp(stance.hipPos[1], stance.adsPos[1], this.adsBlend);
-    let wz = lerp(stance.hipPos[2], stance.adsPos[2], this.adsBlend);
-    let wrx = lerp(stance.hipRot[0], stance.adsRot[0], this.adsBlend);
-    let wry = lerp(stance.hipRot[1], stance.adsRot[1], this.adsBlend);
-    let wrz = lerp(stance.hipRot[2], stance.adsRot[2], this.adsBlend);
+    const r = clamp(this.sprintBlend, 0, 1);
 
-    // Compensate for chest yaw blade so weapon barrel aims straight along character forward +Z!
-    const combatBladeYaw = lerp(stance.bladeYaw, stance.adsBladeYaw, this.adsBlend) *
-      (1 - this.sprintBlend) * (1 - this.reloadBlend * 0.55) * (1 - this.actionBlend * 0.7);
-    wry += -combatBladeYaw;
+    // -------------------------------------------------------------------------
+    // 1. 3-Stance Upper-Body Weapon Target in Chest Space:
+    //    - Stance 3 (combatReadyBlend -> 1): Shouldered ADS / Combat-Ready / Crouch-Sneak pocket
+    //    - Stance 2 (combatReadyBlend -> 0): Relaxed organic Patrol Low-Ready Carry with figure-8 stride sway
+    //    - Stance 1 (sprintBlend -> 1): Lissajous Figure-8 Across-Chest Sprint Pump (1-hand pump for m9s!)
+    // -------------------------------------------------------------------------
+    const cbx = lerp(stance.hipPos[0], stance.adsPos[0], this.adsBlend);
+    const cby = lerp(stance.hipPos[1], stance.adsPos[1], this.adsBlend);
+    const cbz = lerp(stance.hipPos[2], stance.adsPos[2], this.adsBlend);
+    const cbrx = lerp(stance.hipRot[0], stance.adsRot[0], this.adsBlend);
+    const cbry = lerp(stance.hipRot[1], stance.adsRot[1], this.adsBlend) - effectiveBladeYaw;
+    const cbrz = lerp(stance.hipRot[2], stance.adsRot[2], this.adsBlend);
 
-    // Subtle figure-8 idle weapon sway (reduced 70% in ADS)
-    const swayMult = (1 - this.adsBlend * 0.7) * (1 - this.sprintBlend);
+    // Stance 2: Relaxed Patrol Low-Ready Carry across chest/hip (zero turret-lock!)
+    const patWave1 = Math.sin(phaseWarped - 0.30) * this.strideAmp;
+    const patWave2 = Math.cos(2 * phaseWarped - 0.40) * this.strideAmp;
+    const patSin = Math.sin(phaseWarped) * this.strideAmp;
+
+    let patX: number;
+    let patY: number;
+    let patZ: number;
+    let patRx: number;
+    let patRy: number;
+    let patRz: number;
+    if (stance.isPistol) {
+      patX = -0.055 + 0.030 * patWave1;
+      patY = 0.010 + 0.022 * patWave2;
+      patZ = 0.300 - 0.018 * patSin;
+      patRx = 0.22 + 0.05 * patWave2;
+      patRy = -effectiveBladeYaw + 0.22 + 0.06 * patWave1;
+      patRz = -0.10 - 0.03 * patSin;
+    } else {
+      patX = stance.hipPos[0] + 0.045 + 0.036 * patWave1;
+      patY = 0.008 + 0.024 * patWave2;
+      patZ = stance.hipPos[2] - 0.022 - 0.018 * patSin;
+      patRx = 0.20 + 0.05 * patWave2;
+      patRy = -effectiveBladeYaw + 0.38 + 0.08 * patWave1;
+      patRz = -0.16 - 0.04 * patSin;
+    }
+
+    let wx = lerp(patX, cbx, this.combatReadyBlend);
+    let wy = lerp(patY, cby, this.combatReadyBlend);
+    let wz = lerp(patZ, cbz, this.combatReadyBlend);
+    let wrx = lerp(patRx, cbrx, this.combatReadyBlend);
+    let wry = lerp(patRy, cbry, this.combatReadyBlend);
+    let wrz = lerp(patRz, cbrz, this.combatReadyBlend);
+
+    // Subtle figure-8 idle breathing sway (damped 75% in ADS)
+    const swayMult = (1 - this.adsBlend * 0.75) * (1 - r);
     wx += Math.sin(t * 1.35) * 0.006 * swayMult;
-    wy += Math.sin(t * 2.7) * 0.004 * swayMult;
+    wy += Math.sin(t * 2.70) * 0.004 * swayMult;
 
-    // Subtle walk bob on weapon
-    const walkBobScale = (1 - this.adsBlend * 0.65) * this.strideAmp * (1 - this.sprintBlend);
-    wx += Math.sin(this.stridePhase) * 0.014 * walkBobScale;
-    wy += Math.abs(Math.cos(this.stridePhase)) * 0.012 * walkBobScale;
+    // Stabilized combat-glide weapon micro-sway when moving in combat-ready stance
+    const combatWalkScale = this.combatReadyBlend * (1 - this.adsBlend * 0.72) * this.strideAmp * (1 - r);
+    wx += Math.sin(phaseWarped - 0.25) * 0.011 * combatWalkScale;
+    wy += Math.cos(2 * phaseWarped - 0.40) * 0.007 * combatWalkScale;
 
-    // Sprint low-ready across chest with rhythmic arm pump
-    if (this.sprintBlend > 0.001) {
-      const spX = -0.02 + sinP * 0.045;
-      const spY = -0.025 + Math.abs(sinP) * 0.022;
-      const spZ = 0.25;
-      wx = lerp(wx, spX, this.sprintBlend);
-      wy = lerp(wy, spY, this.sprintBlend);
-      wz = lerp(wz, spZ, this.sprintBlend);
-      wrx = lerp(wrx, 0.42 + sinP * 0.08, this.sprintBlend);
-      wry = lerp(wry, 0.72 + sinP * 0.09, this.sprintBlend);
-      wrz = lerp(wrz, -0.22, this.sprintBlend);
+    // Stance 1: Sprint Lissajous Figure-8 Tactical Across-Chest Pump
+    if (r > 0.001) {
+      const fig1 = Math.sin(phaseWarped - 0.35);
+      const fig2 = Math.cos(2 * phaseWarped - 0.50);
+      const figSin = Math.sin(phaseWarped);
+      const figCos2 = Math.cos(2 * phaseWarped);
+      if (stance.isPistol) {
+        // Sidearm m9s: crisp 1-handed contralateral runner pump on right side
+        const spX = -0.14 + 0.045 * fig1 * this.strideAmp;
+        const spY = -0.04 + 0.055 * Math.cos(2 * phaseWarped - 0.45) * this.strideAmp;
+        const spZ = 0.24 + 0.090 * fig1 * this.strideAmp;
+        wx = lerp(wx, spX, r);
+        wy = lerp(wy, spY, r);
+        wz = lerp(wz, spZ, r);
+        wrx = lerp(wrx, 0.38 - 0.20 * fig1 * this.strideAmp, r);
+        wry = lerp(wry, 0.24 + 0.08 * fig1 * this.strideAmp, r);
+        wrz = lerp(wrz, -0.14, r);
+      } else {
+        // Two-handed rifles/shotgun/DMR/railgun: dynamic Lissajous figure-8 across chest + fore-aft elbow drive
+        const spX = -0.065 + 0.078 * fig1 * this.strideAmp;
+        const spY = -0.018 + 0.046 * fig2 * this.strideAmp;
+        const spZ = stance.hipPos[2] - 0.028 * figSin * this.strideAmp;
+        wx = lerp(wx, spX, r);
+        wy = lerp(wy, spY, r);
+        wz = lerp(wz, spZ, r);
+        wrx = lerp(wrx, 0.14 + 0.11 * figCos2 * this.strideAmp, r);
+        wry = lerp(wry, 0.82 + 0.16 * fig1 * this.strideAmp, r);
+        wrz = lerp(wrz, -0.26 - 0.08 * figSin * this.strideAmp, r);
+      }
     }
 
     // Dive-roll protective weapon tuck across chest
     if (rollTuck > 0.001) {
       wx = lerp(wx, -0.05, rollTuck);
-      wy = lerp(wy, -0.04, rollTuck);
-      wz = lerp(wz, 0.20, rollTuck);
-      wrx = lerp(wrx, 0.35, rollTuck);
-      wry = lerp(wry, 0.68, rollTuck);
-      wrz = lerp(wrz, -0.35, rollTuck);
+      wy = lerp(wy, -0.02, rollTuck);
+      wz = lerp(wz, Math.min(0.20, stance.hipPos[2]), rollTuck);
+      wrx = lerp(wrx, 0.20, rollTuck);
+      wry = lerp(wry, 0.72, rollTuck);
+      wrz = lerp(wrz, -0.32, rollTuck);
     }
 
     // Reload weapon cant (exposes mag well & bolt cleanly to over-right-shoulder TPS camera!)
@@ -1353,7 +1671,7 @@ export class HumanoidAnimRig {
         wrx = lerp(wrx, 1.05, this.actionBlend);
         wry = lerp(wry, 0.18, this.actionBlend);
         wrz = lerp(wrz, -0.18, this.actionBlend);
-      } else if (actionKind === 'heal_inject') {
+      } else if (actionKind === 'heal_inject' || actionKind === 'eat_ration') {
         wx = lerp(wx, -0.18, this.actionBlend);
         wy = lerp(wy, -0.08, this.actionBlend);
         wz = lerp(wz, 0.18, this.actionBlend);
@@ -1398,7 +1716,9 @@ export class HumanoidAnimRig {
     wrx += recoilPitchVal;
     wrz += recoilRollVal;
 
-    const aimControlWeight = (1 - this.sprintBlend) * (1 - reloadEnv) * (1 - this.actionBlend) * (1 - rollTuck);
+    // Scale aimControlWeight down to 0.15 in un-ADS Patrol Carry (releasing turret-lock!) and 1.0 in ADS/Combat-Ready!
+    const stanceAimWeight = lerp(0.15, 1.0, this.combatReadyBlend);
+    const aimControlWeight = stanceAimWeight * (1 - r) * (1 - reloadEnv) * (1 - this.actionBlend) * (1 - rollTuck);
     if (effPitch > 0.2) {
       const upRatio = clamp((effPitch - 0.2) / 1.05, 0, 1);
       wx += upRatio * 0.025 * aimControlWeight;
@@ -1409,18 +1729,19 @@ export class HumanoidAnimRig {
     // Convert weapon target pos from Chest space -> World space
     this._v8.set(wx, wy, wz).applyMatrix4(chestMat);
 
-    // Build Chest-space weapon orientation (used during sprint low-ready, reload cant, dive-roll, survival actions)
+    // Build Chest-space weapon orientation (drives patrol low-ready sway, sprint figure-8, reload cant, dive-roll, actions)
     this._e1.set(wrx, wry, wrz, 'YXZ');
     this._q6.setFromEuler(this._e1);
     this._q6.premultiply(this._q5); // chest-attached world quat
 
-    // Build exact Character-Root aim-aligned world orientation so crouch-lean, hunch, and sky-aim (+71 deg)
-    // keep the weapon barrel pointed dead-straight along the true aim pitch/yaw ray!
+    // Build exact Character-Root aim-aligned world orientation so ADS, combat-ready, crouch-sneak & sky-aim (+71 deg)
+    // converge the weapon barrel dead-straight along the true aim pitch/yaw ray!
     if (aimControlWeight > 0.001) {
       this.characterRoot.getWorldQuaternion(this._q7);
-      const aimRx = lerp(stance.hipRot[0], stance.adsRot[0], this.adsBlend) - effPitch + recoilPitchVal;
-      const aimRy = lerp(stance.hipRot[1], stance.adsRot[1], this.adsBlend);
-      const aimRz = lerp(stance.hipRot[2], stance.adsRot[2], this.adsBlend) + recoilRollVal;
+      const aimScale = smoothstep(0.35, 0.95, aimControlWeight);
+      const aimRx = lerp(stance.hipRot[0], stance.adsRot[0], Math.max(this.adsBlend, aimScale)) - effPitch + recoilPitchVal;
+      const aimRy = lerp(stance.hipRot[1], stance.adsRot[1], Math.max(this.adsBlend, aimScale));
+      const aimRz = lerp(stance.hipRot[2], stance.adsRot[2], Math.max(this.adsBlend, aimScale)) + recoilRollVal;
       this._e1.set(aimRx, aimRy, aimRz, 'YXZ');
       this._q8.setFromEuler(this._e1);
       this._q8.premultiply(this._q7); // exact world aim-aligned weapon quat
@@ -1472,7 +1793,7 @@ export class HumanoidAnimRig {
     // Refresh Hand_R + weapon + Grip_L / Weapon_Pump / Mag_Pivot world matrices
     this.handR.updateMatrixWorld(true);
 
-    // 4. Compute Left Hand world target (Grip_L default, or Reload / Throw / Survival Action override)
+    // 4. Compute Left Hand world target (Grip_L default, free contralateral pistol sprint swing, or Reload/Throw/Action)
     let hasLeftTarget = false;
 
     if (throwActive) {
@@ -1505,8 +1826,20 @@ export class HumanoidAnimRig {
         this._v9.lerpVectors(this._v11, this._v9, this.actionBlend);
       }
       hasLeftTarget = true;
+    } else if (stance.isPistol && r > 0.01 && rollTuck < 0.05) {
+      // Sidearm m9s sprint: Left arm swings freely along contralateral runner pump arc!
+      const leftPump = -this.smoothGaitDir * Math.sin(phaseWarped - 0.35) * this.strideAmp;
+      const lx = 0.19 - 0.045 * leftPump;
+      const ly = -0.11 + 0.085 * leftPump + 0.025 * Math.cos(2 * phaseWarped - 0.50) * this.strideAmp;
+      const lz = 0.06 + 0.19 * leftPump;
+      this._v9.set(lx, ly, lz).applyMatrix4(chestMat);
+      if (r < 0.999 && this.sockGripL) {
+        this._v11.setFromMatrixPosition(this.sockGripL.matrixWorld);
+        this._v9.lerpVectors(this._v11, this._v9, r);
+      }
+      hasLeftTarget = true;
     } else if (this.sockGripL) {
-      // Normal combat/sprint/ADS/shotgun-pump: lock Hand_L directly onto weapon Grip_L socket!
+      // Two-handed grip across Patrol, ADS, Combat-Ready, Crouch-Sneak, Rifle Sprint & Shotgun-Pump: exact Grip_L lock!
       this._v9.setFromMatrixPosition(this.sockGripL.matrixWorld);
       hasLeftTarget = true;
     } else if (this.weaponModel) {
@@ -1706,6 +2039,18 @@ export class HumanoidAnimRig {
       const cyc = (actionP * 2) % 1;
       const lift = Math.sin(cyc * Math.PI);
       out.set(0.05, lerp(-0.18, 0.03, lift), lerp(0.18, 0.23, lift)).applyMatrix4(chestMat);
+    } else if (kind === 'eat_ration') {
+      // Pull sealed ration up from pouch (0..0.26), hold near chin/mouth (0.26..0.80), stow (0.80..1.0)
+      if (actionP < 0.26) {
+        const u = smoothstep(0, 0.26, actionP);
+        out.set(lerp(0.10, 0.03, u), lerp(-0.16, 0.22, u), lerp(0.18, 0.19, u)).applyMatrix4(chestMat);
+      } else if (actionP < 0.80) {
+        const bite = Math.sin(((actionP - 0.26) / 0.54) * Math.PI * 3) * 0.018;
+        out.set(0.03, 0.22 + bite, 0.19 - Math.abs(bite) * 0.6).applyMatrix4(chestMat);
+      } else {
+        const u = smoothstep(0.80, 1.0, actionP);
+        out.set(lerp(0.03, 0.12, u), lerp(0.22, -0.10, u), lerp(0.19, 0.22, u)).applyMatrix4(chestMat);
+      }
     } else {
       // search / breach / hack / extract: tactile working motion forward at latch/terminal/valve
       const oscX = Math.sin(t * 9.5) * 0.045;
@@ -1822,13 +2167,13 @@ export class HumanoidAnimRig {
     speed: number,
     localZ: number,
     localX: number,
-    sinP: number,
-    cosP: number,
+    phaseWarped: number,
     rollTuck: number
   ): void {
-    // Backpack vertical jounce & pitch lag opposite stride bob
-    const packTargetY = (Math.abs(cosP) - 0.5) * (0.014 + 0.012 * this.sprintBlend) * this.strideAmp;
-    const packTargetRx = clamp(localZ * 0.018, -0.08, 0.14) + this.sprintBlend * 0.06;
+    // Backpack smooth 2*omega vertical jounce & inertial acceleration pitch lag (0 |cos| cusps!)
+    const packWave = Math.cos(2 * phaseWarped + 2.10);
+    const packTargetY = packWave * (0.008 + 0.009 * this.sprintBlend) * this.strideAmp;
+    const packTargetRx = clamp(localZ * 0.018 + this.smoothAccelZ * 0.012, -0.10, 0.18) + this.sprintBlend * 0.06;
     const packY = stepSpring(this.packBounceY, packTargetY, 150, 15, dt);
     const packRx = stepSpring(this.packPitch, packTargetRx, 130, 14, dt);
 
@@ -1837,20 +2182,20 @@ export class HumanoidAnimRig {
       if (restP) {
         this.backpack.position.set(restP.x, restP.y + packY, restP.z);
       }
-      this.setEuler(this.backpack, packRx, 0, -sinP * 0.03 * this.strideAmp);
+      this.setEuler(this.backpack, packRx, 0, -this.smoothGaitDir * Math.sin(phaseWarped - 0.55) * 0.032 * this.strideAmp);
     }
 
-    // Storm wind gust + velocity + turn rate driving 3-panel waterproof trench/poncho tail
+    // Storm wind gust + velocity + dv/dt acceleration + turn rate driving 3-panel waterproof trench/poncho tail
     const windGust = Math.sin(t * 2.5 + this.seed * 0.01) * 0.085 + Math.sin(t * 5.9 + this.seed) * 0.032;
-    const forwardBillow = clamp(localZ * 0.072, -0.10, 0.52) + rollTuck * 0.42;
-    const strideKick = Math.abs(sinP) * 0.11 * this.strideAmp;
+    const forwardBillow = clamp(localZ * 0.072 + this.smoothAccelZ * 0.016, -0.12, 0.54) + rollTuck * 0.42;
+    const strideKick = (0.5 - 0.5 * Math.cos(2 * phaseWarped)) * 0.12 * this.strideAmp;
     const targetCoatBRx = clamp(0.05 + forwardBillow + strideKick + windGust, -0.14, 0.68);
 
-    // Side panels flare outward on speed, strafe, and yaw turns:
+    // Side panels flare outward on speed, strafe acceleration, and yaw turns:
     // CoatTail_R (-X side) flares outward (-X) via Rz < 0; CoatTail_L (+X side) flares outward (+X) via Rz > 0
     const flareBase = 0.04 + clamp(speed * 0.032, 0, 0.22) + this.crouchBlend * 0.10;
     const turnFlare = clamp(this.smoothYawRate * 0.06, -0.20, 0.20);
-    const strafeFlare = clamp(localX * 0.045, -0.18, 0.18);
+    const strafeFlare = clamp(localX * 0.045 + this.smoothAccelX * 0.012, -0.20, 0.20);
 
     const targetCoatRRz = clamp(-(flareBase + Math.max(0, -turnFlare) + Math.max(0, strafeFlare) + Math.abs(windGust) * 0.6), -0.52, 0.12);
     const targetCoatLRz = clamp(flareBase + Math.max(0, turnFlare) + Math.max(0, -strafeFlare) + Math.abs(windGust) * 0.6, -0.12, 0.52);

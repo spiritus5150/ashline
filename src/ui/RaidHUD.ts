@@ -1,9 +1,18 @@
 import { audioManager } from '../audio/AudioManager';
 import { inputManager } from '../core/InputManager';
 import { CHAPTERS } from '../data/chapters';
-import { LOOT_ITEMS } from '../data/items';
-import { RaidHudSnapshot, RaidManager } from '../gameplay/RaidManager';
-import { PoiCategory, PoiDiscoveryToast, WorldMarkerKind } from '../types/game';
+import { CONTAINER_ARCHETYPE_META, FIELD_CRAFT_RECIPES, LOOT_ITEMS } from '../data/items';
+import { ActiveLootDrawerState, RaidHudSnapshot, RaidManager } from '../gameplay/RaidManager';
+import {
+  ConcealmentState,
+  ContainerArchetype,
+  FieldCraftRecipeDef,
+  FieldCraftRecipeId,
+  OptionalObjectiveProgress,
+  PoiCategory,
+  PoiDiscoveryToast,
+  WorldMarkerKind,
+} from '../types/game';
 import { ConfirmRequest } from './TitleScreen';
 
 export interface RaidHudCallbacks {
@@ -19,6 +28,23 @@ type OpenWorldHudSnapshot = RaidHudSnapshot & {
   buildingsLootedCount?: number;
   totalCratesCount?: number;
   openedCratesCount?: number;
+  stealthNoisePct?: number;
+  stealthHearingRadiusM?: number;
+  concealmentState?: ConcealmentState;
+  nearestHarvesterDistM?: number;
+  wellFedRemainingSec?: number;
+  optionalObjectives?: OptionalObjectiveProgress[];
+  craftableRecipeIds?: FieldCraftRecipeId[];
+};
+
+type V4LootDrawerState = ActiveLootDrawerState & {
+  containerKind?: ContainerArchetype;
+  searchNoiseDb?: number;
+};
+
+type V4RaidManager = RaidManager & {
+  craftFieldItem?: (recipeId: FieldCraftRecipeId) => boolean;
+  getTotalItemCount?: (itemId: string) => number;
 };
 
 interface MapViewport {
@@ -40,9 +66,66 @@ interface PooledMarkerNode {
   metaText: string;
 }
 
+interface PooledContractRowNode {
+  root: HTMLDivElement;
+  lbl: HTMLSpanElement;
+  meta: HTMLSpanElement;
+}
+
+interface PooledLootRowNode {
+  root: HTMLDivElement;
+  nameSpan: HTMLSpanElement;
+  qtySpan: HTMLSpanElement;
+  craftTag: HTMLSpanElement;
+  rationTag: HTMLSpanElement;
+  metaDiv: HTMLDivElement;
+  btnUse: HTMLButtonElement;
+}
+
+interface PooledBagRowNode {
+  root: HTMLDivElement;
+  nameSpan: HTMLSpanElement;
+  qtySpan: HTMLSpanElement;
+  craftTag: HTMLSpanElement;
+  rationTag: HTMLSpanElement;
+  metaDiv: HTMLDivElement;
+  btnUse: HTMLButtonElement;
+}
+
+interface PooledLockboxRowNode {
+  root: HTMLDivElement;
+  emptySpan: HTMLSpanElement;
+  filledWrap: HTMLDivElement;
+  nameSpan: HTMLSpanElement;
+  qtySpan: HTMLSpanElement;
+  craftTag: HTMLSpanElement;
+  metaDiv: HTMLDivElement;
+}
+
+interface PooledCraftRowNode {
+  recipe: FieldCraftRecipeDef;
+  root: HTMLDivElement;
+  haveSpan: HTMLSpanElement;
+  ingChips: HTMLSpanElement[];
+  btnCraft: HTMLButtonElement;
+}
+
 const MARKER_POOL_SIZE = 12;
+const CONTRACT_POOL_SIZE = 3;
+const LOOT_ROW_POOL_SIZE = 10;
+const BAG_ROW_POOL_SIZE = 20;
+const LOCKBOX_ROW_POOL_SIZE = 4;
 const XR9_CIRCUMFERENCE = 2 * Math.PI * 20; // r=20
 const ACTION_CIRCUMFERENCE = 2 * Math.PI * 13; // r=13
+
+const CRAFT_INGREDIENT_SHORT: Record<string, string> = {
+  antiseptic_cloth: 'Gauze',
+  gunpowder_tin: 'Powder',
+  scrap_alloy: 'Alloy',
+  copper_coil: 'Coil',
+  chem_cell: 'Li-Cell',
+  harmonic_core: 'Core',
+};
 
 const MARKER_ICONS: Record<WorldMarkerKind, string> = {
   objective: '◆',
@@ -123,13 +206,27 @@ const BLDG_LABEL_ABBREVS: Array<[RegExp, string]> = [
   [/\bROUTE\s+(\d+)/g, 'RT$1'],
   [/\bMAINTENANCE\b/g, 'MAINT'],
   [/\bSUBSTATION\b/g, 'SUBSTN'],
+  [/\bCHECKPOINT\b/g, 'CHKPT'],
   [/\bAPOTHECARY\b/g, 'APOTH'],
   [/\bDISPENSARY\b/g, 'DISP'],
   [/\bEVACUATION\b/g, 'EVAC'],
+  [/\bFOUNDRIES\b/g, 'FNDRY'],
+  [/\bFOUNDRY\b/g, 'FNDRY'],
+  [/\bROWHOUSES\b/g, 'ROWHSE'],
+  [/\bROWHOUSE\b/g, 'ROWHSE'],
+  [/\bTENEMENTS\b/g, 'TENEMT'],
+  [/\bTENEMENT\b/g, 'TENEMT'],
+  [/\bPUMPHOUSE\b/g, 'PMPHSE'],
   [/\bWAREHOUSE\b/g, 'WHSE'],
   [/\bTOWNHOUSE\b/g, 'HOUSE'],
+  [/\bRELIQUARY\b/g, 'RELIQ'],
   [/\bSCREENING\b/g, 'SCRN'],
+  [/\bHOSPITAL\b/g, 'HOSP'],
   [/\bPHARMACY\b/g, 'PHARM'],
+  [/\bSUBURBAN\b/g, 'SUBURB'],
+  [/\bGROCERY\b/g, 'GROC'],
+  [/\bBASTION\b/g, 'BASTN'],
+  [/\bTRIAGE\s+TENT\b/g, 'TRIAGE'],
   [/\bRESIDENCE\b/g, 'RES'],
   [/\bREFINERY\b/g, 'REF'],
   [/\bPRECINCT\b/g, 'PCT'],
@@ -171,25 +268,53 @@ const BLDG_LABEL_ABBREVS: Array<[RegExp, string]> = [
   [/\bMARKET\b/g, 'MKT'],
   [/\bGARAGE\b/g, 'GAR'],
   [/\bANNEX\b/g, 'ANX'],
+  [/\bSUITE\b/g, 'STE'],
   [/\bHOUSE\b/g, 'HSE'],
   [/\bTOWER\b/g, 'TWR'],
   [/\bCORNER\b/g, 'CNR'],
   [/\bSWITCHYARD\b/g, 'SWYD'],
 ];
 
+function abbreviateBuildingWords(text: string): string {
+  let out = text;
+  for (let i = 0; i < BLDG_LABEL_ABBREVS.length; i++) {
+    out = out.replace(BLDG_LABEL_ABBREVS[i][0], BLDG_LABEL_ABBREVS[i][1]);
+  }
+  return out
+    .replace(/\bAPOTHECARY\b/g, 'APOTH')
+    .replace(/\bPHARMACY\b/g, 'PHARM')
+    .replace(/\bGROCERY\b/g, 'GROC')
+    .replace(/\bGROCER\b/g, 'GROC')
+    .replace(/\bTRANSMISSION\b/g, 'TRANS')
+    .replace(/\bSUNDRIES\b/g, 'SNDRS')
+    .replace(/\bWEST$/g, 'W')
+    .replace(/\bEAST$/g, 'E')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function stripEdgeConjunctions(s: string): string {
+  return s
+    .replace(/^(?:&|AND)\s+/g, '')
+    .replace(/\s+(?:&|AND)$/g, '')
+    .trim();
+}
+
 function formatMapBuildingLabel(raw: string): string {
   const MAX = 12;
-  const up = raw.trim().toUpperCase().replace(/\s+/g, ' ');
+  const up = stripEdgeConjunctions(raw.trim().toUpperCase().replace(/\s+/g, ' '));
   if (up.length <= MAX) return up;
 
   // Preserve unit/house numbers (e.g. "Cedar Row #102" -> "CEDAR #102")
   const numMatch = up.match(/^(.*?)\s*(#\d+)$/);
   if (numMatch) {
     const num = numMatch[2];
-    let prefix = numMatch[1]
-      .replace(/\b(ROW|LANE|HOUSE|TOWNHOUSE)\b/g, '')
-      .replace(/\s+/g, ' ')
-      .trim();
+    let prefix = stripEdgeConjunctions(
+      numMatch[1]
+        .replace(/\b(ROW|LANE|HOUSE|TOWNHOUSE|SUITE)\b/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+    );
     if (`${prefix} ${num}`.length <= MAX) return `${prefix} ${num}`;
     prefix = prefix
       .replace(/\bTOWER\b/g, 'TWR')
@@ -202,18 +327,63 @@ function formatMapBuildingLabel(raw: string): string {
         ? words[1]
         : words[0] ?? prefix;
     const budget = Math.max(2, MAX - num.length - 1);
-    return `${keyWord.slice(0, budget)} ${num}`;
+    return stripEdgeConjunctions(`${keyWord.slice(0, budget)} ${num}`);
+  }
+
+  const rawWords = up.split(' ');
+
+  // Compound "X & Y" / "X AND Y" business names (never emit leading "& " / "AND "!)
+  const ampIdx = rawWords.findIndex((w) => w === '&' || w === 'AND');
+  if (ampIdx > 0 && ampIdx < rawWords.length - 1) {
+    const leftNoun = rawWords[ampIdx - 1];
+    const rightRaw = rawWords.slice(ampIdx + 1);
+    const rightJoined = rightRaw.join(' ');
+    const rightAbbr = abbreviateBuildingWords(rightJoined);
+
+    if (`${leftNoun} & ${rightJoined}`.length <= MAX) {
+      return `${leftNoun} & ${rightJoined}`;
+    }
+    if (rightRaw.length === 1 && `${leftNoun} ${rightRaw[0]}`.length <= MAX) {
+      return `${leftNoun} ${rightRaw[0]}`;
+    }
+    if (rightRaw.length >= 2 && rightAbbr.length <= MAX && rightAbbr.length >= 6) {
+      return stripEdgeConjunctions(rightAbbr);
+    }
+    // Prefer strong 2-word left brand (e.g. "Midtown Metro News & Sundries" -> "METRO NEWS")
+    if (
+      ampIdx >= 2 &&
+      leftNoun.length <= 5 &&
+      !/^(ST\.|AVE\.|RD\.|OLD|NEW|ROW|LANE|RIM|CORNER)$/.test(rawWords[ampIdx - 2])
+    ) {
+      const leftPair = `${rawWords[ampIdx - 2]} ${leftNoun}`;
+      if (leftPair.length <= MAX && leftPair.length >= 7) {
+        return stripEdgeConjunctions(leftPair);
+      }
+    }
+    const leftAbbr = abbreviateBuildingWords(leftNoun);
+    let rightShort = rightAbbr;
+    if (`${leftAbbr} ${rightShort}`.length > MAX && rightShort === 'DELI') {
+      rightShort = 'DLI';
+    }
+    if (`${leftAbbr} ${rightShort}`.length <= MAX) {
+      return stripEdgeConjunctions(`${leftAbbr} ${rightShort}`);
+    }
+    if (rightShort.length >= 5 && rightShort.length <= MAX) {
+      return stripEdgeConjunctions(rightShort);
+    }
   }
 
   // Prefer natural full-English trailing words when short and meaningful
-  const rawWords = up.split(' ');
   const hasShortTail = rawWords.length >= 3 && rawWords[rawWords.length - 1].length <= 2;
-  if (hasShortTail) {
+  if (hasShortTail && !/^(?:&|AND)$/.test(rawWords[rawWords.length - 3])) {
     const tail3 = rawWords.slice(-3).join(' ');
-    if (tail3.length <= MAX) return tail3;
-  } else if (rawWords.length >= 2 && !/^(ROW|LANE|RIM)$/.test(rawWords[rawWords.length - 2])) {
+    if (tail3.length <= MAX) return stripEdgeConjunctions(tail3);
+  } else if (
+    rawWords.length >= 2 &&
+    !/^(?:&|AND|ROW|LANE|RIM)$/.test(rawWords[rawWords.length - 2])
+  ) {
     const tail2 = rawWords.slice(-2).join(' ');
-    if (tail2.length <= MAX && tail2.length >= 6) return tail2;
+    if (tail2.length <= MAX && tail2.length >= 6) return stripEdgeConjunctions(tail2);
   }
 
   // Apply compact tactical abbreviations
@@ -221,36 +391,43 @@ function formatMapBuildingLabel(raw: string): string {
   for (let i = 0; i < BLDG_LABEL_ABBREVS.length; i++) {
     abbr = abbr.replace(BLDG_LABEL_ABBREVS[i][0], BLDG_LABEL_ABBREVS[i][1]);
   }
-  abbr = abbr
-    .replace(/\bWEST$/g, 'W')
-    .replace(/\bEAST$/g, 'E')
-    .replace(/\s+/g, ' ')
-    .trim();
+  abbr = stripEdgeConjunctions(
+    abbr
+      .replace(/\bWEST$/g, 'W')
+      .replace(/\bEAST$/g, 'E')
+      .replace(/\s+/g, ' ')
+      .trim()
+  );
   if (abbr.length <= MAX) return abbr;
 
   const abbrWords = abbr.split(' ');
   if (abbrWords.length >= 3 && abbrWords[abbrWords.length - 1].length <= 2) {
-    const tail3 = abbrWords.slice(-3).join(' ');
-    if (tail3.length <= MAX) return tail3;
-    const nounAndId = `${abbrWords[abbrWords.length - 3]} ${abbrWords[abbrWords.length - 1]}`;
-    if (nounAndId.length <= MAX) return nounAndId;
+    if (!/^(?:&|AND)$/.test(abbrWords[abbrWords.length - 3])) {
+      const tail3 = abbrWords.slice(-3).join(' ');
+      if (tail3.length <= MAX) return stripEdgeConjunctions(tail3);
+      const nounAndId = `${abbrWords[abbrWords.length - 3]} ${abbrWords[abbrWords.length - 1]}`;
+      if (nounAndId.length <= MAX) return stripEdgeConjunctions(nounAndId);
+    }
   }
-  if (abbrWords.length >= 2 && !/^(ROW|LANE|RIM)$/.test(abbrWords[abbrWords.length - 2])) {
+  if (
+    abbrWords.length >= 2 &&
+    !/^(?:&|AND|ROW|LANE|RIM)$/.test(abbrWords[abbrWords.length - 2])
+  ) {
     const tail2 = abbrWords.slice(-2).join(' ');
-    if (tail2.length <= MAX && tail2.length >= 5) return tail2;
+    if (tail2.length <= MAX && tail2.length >= 5) return stripEdgeConjunctions(tail2);
   }
 
-  // Single strong English noun if distinctive (e.g. "PHARMACY", "APOTHECARY", "WESTWORK", "WORKSHOP")
+  // Single strong English noun if distinctive (e.g. "BODEGA", "MOTEL", "DINER", "PHARMACY")
   const lastRaw = rawWords[rawWords.length - 1];
   if (
-    lastRaw.length >= 6 &&
+    lastRaw.length >= 5 &&
     lastRaw.length <= MAX &&
-    !/^(OFFICE|STATION|GARAGE|CLINIC|DEPOT|HOUSE|ANNEX|HALL|SHOP|POST|SHED)$/.test(lastRaw)
+    !/^(OFFICE|STATION|GARAGE|CLINIC|DEPOT|HOUSE|ANNEX|HALL|SHOP|POST|SHED|TENT)$/.test(lastRaw)
   ) {
-    return lastRaw;
+    return stripEdgeConjunctions(lastRaw);
   }
 
-  return abbr.slice(0, MAX).trimEnd();
+  return stripEdgeConjunctions(abbr.slice(0, MAX).trimEnd());
 }
 
 export class RaidHUD {
@@ -278,7 +455,7 @@ export class RaidHUD {
   private radialCtx: CanvasRenderingContext2D;
   private radialHadContent = false;
 
-  // Cached DOM references (P2-1: ZERO per-frame querySelector or innerHTML thrashing)
+  // Cached DOM references (ZERO per-frame querySelector or innerHTML thrashing)
   private elHpTxt: HTMLSpanElement;
   private elHpBar: HTMLDivElement;
   private elArmTxt: HTMLSpanElement;
@@ -286,16 +463,30 @@ export class RaidHUD {
   private elRaidTimer: HTMLSpanElement;
   private elStamBar: HTMLDivElement;
   private elWeightTxt: HTMLSpanElement;
+  private elStealthBadge: HTMLSpanElement;
+  private elNoiseFill: HTMLDivElement;
+  private elNoiseTxt: HTMLSpanElement;
   private elBleedTag: HTMLSpanElement;
   private elTraumaTag: HTMLSpanElement;
   private elAdrenTag: HTMLSpanElement;
+  private elWellFedTag: HTMLSpanElement;
   private elCoverTag: HTMLSpanElement;
   private elRoofTag: HTMLSpanElement;
   private elOverweightTag: HTMLSpanElement;
+  private elSeismicStrip: HTMLDivElement;
+  private elSeismicTxt: HTMLSpanElement;
+
+  private btnHudBag: HTMLButtonElement;
+  private elBagCraftBadge: HTMLSpanElement;
 
   private elObjStrip: HTMLDivElement;
   private elObjText: HTMLSpanElement;
   private elObjProg: HTMLSpanElement;
+  private elOptWrap: HTMLDivElement;
+  private elOptPill: HTMLDivElement;
+  private elOptDesktopList: HTMLDivElement;
+  private optHudRows: PooledContractRowNode[] = [];
+
   private elPoiBanner: HTMLDivElement;
   private elDiscoveryToast: HTMLDivElement;
   private elDiscoveryTitle: HTMLDivElement;
@@ -362,22 +553,38 @@ export class RaidHUD {
   // Modals & Quick-Loot Strip refs
   private elLootStrip: HTMLDivElement;
   private elLootTitle: HTMLSpanElement;
+  private elLootSub: HTMLSpanElement;
   private elLootSearchWrap: HTMLDivElement;
   private elLootSearchFill: HTMLDivElement;
   private elLootSearchPct: HTMLSpanElement;
   private elLootItems: HTMLDivElement;
+  private elLootEmpty: HTMLDivElement;
+  private elLootScanning: HTMLDivElement;
+  private lootRowPool: PooledLootRowNode[] = [];
 
   private elBagModal: HTMLDivElement;
+  private elBagConsSummary: HTMLSpanElement;
   private elBagWeight: HTMLSpanElement;
   private elBagList: HTMLDivElement;
+  private elBagEmpty: HTMLDivElement;
+  private bagRowPool: PooledBagRowNode[] = [];
   private elLockboxTitle: HTMLSpanElement;
   private elLockboxList: HTMLDivElement;
+  private lockboxRowPool: PooledLockboxRowNode[] = [];
+  private elBagCraftCol: HTMLDivElement;
+  private elBagCraftStatus: HTMLSpanElement;
+  private elBagCraftList: HTMLDivElement;
+  private craftRowNodes: PooledCraftRowNode[] = [];
 
   private elMapModal: HTMLDivElement;
   private elMapTitle: HTMLSpanElement;
   private btnMapZoom: HTMLButtonElement;
   private elMapZoomLabel: HTMLSpanElement;
   private elMapExploreTxt: HTMLDivElement;
+  private elMapContractsBox: HTMLDivElement;
+  private elMapContractsCnt: HTMLSpanElement;
+  private elMapContractsList: HTMLDivElement;
+  private optMapRows: PooledContractRowNode[] = [];
   private elMapWaypointTxt: HTMLDivElement;
   private btnClearWaypoint: HTMLButtonElement;
 
@@ -402,6 +609,10 @@ export class RaidHUD {
     stamPct: -1,
     stamExhausted: false,
     weightKey: '',
+    stealthKey: '',
+    wellFedSec: 0,
+    seismicDistR: 999,
+    craftBadgeCnt: -1,
     bleeding: -1,
     legTrauma: false,
     adren: false,
@@ -410,6 +621,8 @@ export class RaidHUD {
     overweight: false,
     objKey: '',
     objComplete: false,
+    optContractsKey: '',
+    mapContractsKey: '',
     discoveryKey: '',
     sweepKey: '',
     extractKey: '',
@@ -456,18 +669,28 @@ export class RaidHUD {
           </div>
           <div class="bar-track"><div class="bar-fill" id="hud-hp-bar" style="background:#d9483b; width:100%;"></div></div>
           <div class="vitals-line" style="font-size:9.5px; color:#9eb8d0;">
-            <span id="hud-arm-txt">ARM 0/0</span>
+            <span id="hud-arm-txt">PARKA · 0 ARM</span>
             <span class="mono" style="font-size:9px; color:var(--text-muted);" id="hud-raid-timer">00:00</span>
           </div>
           <div class="bar-track"><div class="bar-fill" id="hud-arm-bar" style="background:#4fa8de; width:0%;"></div></div>
           <div class="bar-track thin"><div class="bar-fill" id="hud-stam-bar" style="background:#e4a846; width:100%;"></div></div>
+          <div class="hud-stealth-row">
+            <span class="stealth-badge state-hidden" id="hud-stealth-badge">HIDDEN</span>
+            <div class="noise-bar-track"><div class="noise-bar-fill" id="hud-noise-fill"></div></div>
+            <span class="noise-db-txt" id="hud-noise-txt">14dB</span>
+          </div>
           <div class="vitals-badges">
             <span class="status-tag bleed-light hidden" id="tag-bleed">BLEED</span>
             <span class="status-tag trauma hidden" id="tag-trauma">LIMP</span>
             <span class="status-tag adren hidden" id="tag-adren">ADREN</span>
-            <span class="status-tag cover hidden" id="tag-cover">CONCEALED</span>
+            <span class="status-tag well-fed hidden" id="tag-wellfed">WELL-FED</span>
+            <span class="status-tag cover hidden" id="tag-cover">COVER</span>
             <span class="status-tag roof hidden" id="tag-roof">ROOF</span>
             <span class="status-tag overweight hidden" id="tag-overweight">HEAVY</span>
+          </div>
+          <div class="hud-seismic-strip hidden" id="hud-seismic-strip">
+            <span id="hud-seismic-txt">SEISMIC: 120m</span>
+            <span class="seismic-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
           </div>
         </div>
 
@@ -478,6 +701,10 @@ export class RaidHUD {
           <div class="hud-obj-strip" id="hud-obj-strip">
             <span id="hud-obj-text">▸ Initializing...</span>
             <span class="mono" id="hud-obj-prog" style="color:var(--cyan);"></span>
+          </div>
+          <div class="hud-opt-wrap hidden" id="hud-opt-wrap">
+            <div class="hud-opt-pill" id="hud-opt-pill">CONTRACTS: 0/3</div>
+            <div class="hud-opt-desktop-list" id="hud-opt-desktop-list"></div>
           </div>
           <div class="hud-poi-banner hidden" id="hud-poi-banner"></div>
           <div class="hud-discovery-toast hidden" id="hud-discovery-toast">
@@ -503,7 +730,7 @@ export class RaidHUD {
         <div class="hud-radar-wrap">
           <canvas id="radar-canvas" width="184" height="184"></canvas>
           <div class="hud-mini-actions">
-            <button class="hud-pill-btn" id="btn-hud-bag" type="button">BAG<span class="kb-hint"> [B]</span></button>
+            <button class="hud-pill-btn" id="btn-hud-bag" type="button">BAG<span class="kb-hint"> [B]</span><span class="bag-craft-badge hidden" id="hud-bag-craft-badge">+1</span></button>
             <button class="hud-pill-btn" id="btn-hud-map" type="button">MAP<span class="kb-hint"> [M]</span></button>
             <button class="hud-pill-btn" id="btn-hud-pause" type="button">MENU</button>
           </div>
@@ -546,8 +773,11 @@ export class RaidHUD {
 
       <div id="loot-strip" class="hidden">
         <div class="loot-strip-head">
-          <span class="panel-title" id="loot-strip-title" style="font-size:12px;">CONTAINER</span>
-          <div style="display:flex; gap:5px;">
+          <div class="loot-strip-title-wrap">
+            <span class="panel-title" id="loot-strip-title" style="font-size:12px;">CONTAINER</span>
+            <span class="loot-strip-sub" id="loot-strip-sub">SURFACE CACHE · 18 dB</span>
+          </div>
+          <div style="display:flex; gap:5px; flex-shrink:0;">
             <button class="hud-pill-btn accent-emerald" id="btn-loot-all" type="button">TAKE ALL</button>
             <button class="hud-pill-btn" id="btn-loot-close" type="button">CLOSE</button>
           </div>
@@ -579,7 +809,7 @@ export class RaidHUD {
         </div>
         <div class="weapon-strip">
           <strong id="hud-wep-name" style="font-family:var(--font-display); letter-spacing:0.06em; font-size:12px;">K-47</strong>
-          <span class="mono" id="hud-ammo-txt" style="color:var(--amber-bright); font-weight:700;">30 / 120</span>
+          <span class="mono" id="hud-ammo-txt" style="color:var(--amber-bright); font-weight:700;">30 / 36</span>
           <span class="mono" id="hud-wep-sec" style="color:var(--text-muted); font-size:9.5px;"></span>
           <span class="mono" id="hud-stance-txt" style="color:var(--text-soft); font-size:9.5px;">STAND</span>
           <div class="weapon-reload-bar" id="hud-reload-bar"></div>
@@ -605,20 +835,28 @@ export class RaidHUD {
       <div class="modal-backdrop hidden" id="bag-modal">
         <div class="bag-card">
           <div class="panel-head">
-            <span class="panel-title">FIELD BACKPACK & TITANIUM LOCKBOX</span>
-            <div style="display:flex; align-items:center; gap:8px;">
-              <span class="mono" id="bag-weight-hdr" style="font-size:10.5px; color:var(--amber-bright);">0.0 / 14 kg</span>
-              <button class="hud-pill-btn" id="btn-close-bag" type="button">CLOSE<span class="kb-hint"> [ESC]</span></button>
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; min-width:0;">
+              <span class="panel-title">FIELD PACK &amp; FABRICATION</span>
+              <span class="mono" id="bag-cons-summary" style="font-size:9.5px; color:var(--text-soft);">WRAPS 1 · FLARE 1 · EMP 0</span>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px; flex-shrink:0;">
+              <span class="mono" id="bag-weight-hdr" style="font-size:10px; color:var(--amber-bright);">0.0 / 14 KG</span>
+              <button class="hud-pill-btn" id="btn-close-bag" type="button">CLOSE<span class="kb-hint"> [B / ESC]</span></button>
             </div>
           </div>
-          <div class="bag-scroll">
-            <div class="panel-box" style="padding:8px 10px;">
+          <div class="bag-columns">
+            <div class="bag-col-scroll" id="bag-pack-col">
               <div class="panel-title">BACKPACK HAUL</div>
               <div id="bag-items-list" style="display:flex; flex-direction:column; gap:5px;"></div>
-            </div>
-            <div class="panel-box" style="padding:8px 10px;">
-              <div class="panel-title" id="bag-lockbox-title" style="color:var(--cyan);">TITANIUM SAFE LOCKBOX</div>
+              <div class="panel-title" id="bag-lockbox-title" style="color:var(--cyan); margin-top:4px;">TITANIUM SAFE LOCKBOX</div>
               <div id="bag-lockbox-list" style="display:flex; flex-direction:column; gap:5px;"></div>
+            </div>
+            <div class="bag-col-scroll" id="bag-craft-col">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                <span class="panel-title" style="color:var(--emerald);">FIELD FABRICATION</span>
+                <span class="mono" id="bag-craft-status" style="font-size:9px; color:var(--text-muted);">SCAVENGE PARTS</span>
+              </div>
+              <div class="craft-recipe-list" id="bag-craft-list"></div>
             </div>
           </div>
         </div>
@@ -641,7 +879,14 @@ export class RaidHUD {
                   <span class="kb-hint">[Z]</span>
                 </button>
                 <div class="map-explore-telemetry" id="map-explore-telemetry">DISTRICTS 0/0 · LOOT 0/0</div>
-                <div class="mono" style="font-size:9px; color:var(--cyan);">
+                <div class="map-contracts-box" id="map-contracts-box">
+                  <div class="map-contracts-hdr">
+                    <span>OPTIONAL CONTRACTS</span>
+                    <span id="map-contracts-cnt">0/3</span>
+                  </div>
+                  <div id="map-contracts-list" style="display:flex; flex-direction:column; gap:2.5px;"></div>
+                </div>
+                <div class="mono" style="font-size:8.8px; color:var(--cyan);">
                   TAP OR CLICK MAP TO PIN WAYPOINT
                 </div>
                 <div class="map-legend-grid">
@@ -667,8 +912,8 @@ export class RaidHUD {
                   <span style="color:#8596a8;"><span class="legend-swatch" style="background:rgba(30,37,47,0.88);"></span>SHELL</span>
                 </div>
               </div>
-              <div style="display:flex; flex-direction:column; gap:5px; border-top:1px solid rgba(255,255,255,0.08); padding-top:6px;">
-                <div class="mono" id="map-waypoint-txt" style="font-size:9.5px; color:var(--text-soft);">WAYPOINT: NONE SET</div>
+              <div style="display:flex; flex-direction:column; gap:4px; border-top:1px solid rgba(255,255,255,0.08); padding-top:5px;">
+                <div class="mono" id="map-waypoint-txt" style="font-size:9px; color:var(--text-soft);">WAYPOINT: NONE SET</div>
                 <button class="hud-pill-btn accent-cyan" id="btn-clear-waypoint" type="button" disabled>CLEAR WAYPOINT</button>
               </div>
             </div>
@@ -708,7 +953,7 @@ export class RaidHUD {
     this.radialCanvas = this.el.querySelector('#radial-fx-canvas')!;
     this.radialCtx = this.radialCanvas.getContext('2d')!;
 
-    // Cache vitals
+    // Cache vitals, stealth & seismic
     this.elHpTxt = this.el.querySelector('#hud-hp-txt')!;
     this.elHpBar = this.el.querySelector('#hud-hp-bar')!;
     this.elArmTxt = this.el.querySelector('#hud-arm-txt')!;
@@ -716,17 +961,29 @@ export class RaidHUD {
     this.elRaidTimer = this.el.querySelector('#hud-raid-timer')!;
     this.elStamBar = this.el.querySelector('#hud-stam-bar')!;
     this.elWeightTxt = this.el.querySelector('#hud-weight-txt')!;
+    this.elStealthBadge = this.el.querySelector('#hud-stealth-badge')!;
+    this.elNoiseFill = this.el.querySelector('#hud-noise-fill')!;
+    this.elNoiseTxt = this.el.querySelector('#hud-noise-txt')!;
     this.elBleedTag = this.el.querySelector('#tag-bleed')!;
     this.elTraumaTag = this.el.querySelector('#tag-trauma')!;
     this.elAdrenTag = this.el.querySelector('#tag-adren')!;
+    this.elWellFedTag = this.el.querySelector('#tag-wellfed')!;
     this.elCoverTag = this.el.querySelector('#tag-cover')!;
     this.elRoofTag = this.el.querySelector('#tag-roof')!;
     this.elOverweightTag = this.el.querySelector('#tag-overweight')!;
+    this.elSeismicStrip = this.el.querySelector('#hud-seismic-strip')!;
+    this.elSeismicTxt = this.el.querySelector('#hud-seismic-txt')!;
 
-    // Cache top-center
+    this.btnHudBag = this.el.querySelector('#btn-hud-bag')!;
+    this.elBagCraftBadge = this.el.querySelector('#hud-bag-craft-badge')!;
+
+    // Cache top-center & optional contracts
     this.elObjStrip = this.el.querySelector('#hud-obj-strip')!;
     this.elObjText = this.el.querySelector('#hud-obj-text')!;
     this.elObjProg = this.el.querySelector('#hud-obj-prog')!;
+    this.elOptWrap = this.el.querySelector('#hud-opt-wrap')!;
+    this.elOptPill = this.el.querySelector('#hud-opt-pill')!;
+    this.elOptDesktopList = this.el.querySelector('#hud-opt-desktop-list')!;
     this.elPoiBanner = this.el.querySelector('#hud-poi-banner')!;
     this.elDiscoveryToast = this.el.querySelector('#hud-discovery-toast')!;
     this.elDiscoveryTitle = this.el.querySelector('#hud-discovery-title')!;
@@ -793,23 +1050,44 @@ export class RaidHUD {
     // Quick-Loot strip
     this.elLootStrip = this.el.querySelector('#loot-strip')!;
     this.elLootTitle = this.el.querySelector('#loot-strip-title')!;
+    this.elLootSub = this.el.querySelector('#loot-strip-sub')!;
     this.elLootSearchWrap = this.el.querySelector('#loot-search-wrap')!;
     this.elLootSearchFill = this.el.querySelector('#loot-search-fill')!;
     this.elLootSearchPct = this.el.querySelector('#loot-search-pct')!;
     this.elLootItems = this.el.querySelector('#loot-strip-items')!;
+    this.elLootEmpty = document.createElement('div');
+    this.elLootEmpty.className = 'mono hidden';
+    this.elLootEmpty.style.cssText = 'font-size:10.5px; color:var(--text-muted); padding:6px 4px;';
+    this.elLootEmpty.textContent = 'Container empty.';
+    this.elLootScanning = document.createElement('div');
+    this.elLootScanning.className = 'mono hidden';
+    this.elLootScanning.style.cssText =
+      'font-size:10px; color:var(--amber-bright); padding:4px 6px; border:1px dashed rgba(244,173,84,0.35);';
 
     // Modals
     this.elBagModal = this.el.querySelector('#bag-modal')!;
+    this.elBagConsSummary = this.el.querySelector('#bag-cons-summary')!;
     this.elBagWeight = this.el.querySelector('#bag-weight-hdr')!;
     this.elBagList = this.el.querySelector('#bag-items-list')!;
+    this.elBagEmpty = document.createElement('div');
+    this.elBagEmpty.className = 'mono hidden';
+    this.elBagEmpty.style.cssText = 'font-size:10.5px; color:var(--text-muted);';
+    this.elBagEmpty.textContent =
+      'Backpack empty. Scavenge homes, cabinets & trunks to haul salvage and craft parts.';
     this.elLockboxTitle = this.el.querySelector('#bag-lockbox-title')!;
     this.elLockboxList = this.el.querySelector('#bag-lockbox-list')!;
+    this.elBagCraftCol = this.el.querySelector('#bag-craft-col')!;
+    this.elBagCraftStatus = this.el.querySelector('#bag-craft-status')!;
+    this.elBagCraftList = this.el.querySelector('#bag-craft-list')!;
 
     this.elMapModal = this.el.querySelector('#tactical-map-modal')!;
     this.elMapTitle = this.el.querySelector('#map-sector-title')!;
     this.btnMapZoom = this.el.querySelector('#btn-map-zoom')!;
     this.elMapZoomLabel = this.el.querySelector('#map-zoom-label')!;
     this.elMapExploreTxt = this.el.querySelector('#map-explore-telemetry')!;
+    this.elMapContractsBox = this.el.querySelector('#map-contracts-box')!;
+    this.elMapContractsCnt = this.el.querySelector('#map-contracts-cnt')!;
+    this.elMapContractsList = this.el.querySelector('#map-contracts-list')!;
     this.elMapWaypointTxt = this.el.querySelector('#map-waypoint-txt')!;
     this.btnClearWaypoint = this.el.querySelector('#btn-clear-waypoint')!;
 
@@ -819,6 +1097,8 @@ export class RaidHUD {
     this.elPauseObj = this.el.querySelector('#pause-obj-text')!;
 
     this.initMarkerPool();
+    this.initContractPools();
+    this.initLootAndBagPools();
     this.bindEvents();
   }
 
@@ -842,6 +1122,209 @@ export class RaidHUD {
         kind: '',
         metaText: '',
       });
+    }
+  }
+
+  private initContractPools(): void {
+    for (let i = 0; i < CONTRACT_POOL_SIZE; i++) {
+      const hRow = document.createElement('div');
+      hRow.className = 'hud-opt-row hidden';
+      const hLbl = document.createElement('span');
+      hLbl.className = 'hud-opt-row-lbl';
+      const hMeta = document.createElement('span');
+      hMeta.className = 'hud-opt-row-meta';
+      hRow.appendChild(hLbl);
+      hRow.appendChild(hMeta);
+      this.elOptDesktopList.appendChild(hRow);
+      this.optHudRows.push({ root: hRow, lbl: hLbl, meta: hMeta });
+
+      const mRow = document.createElement('div');
+      mRow.className = 'map-contract-row hidden';
+      const mLbl = document.createElement('span');
+      mLbl.className = 'map-contract-lbl';
+      const mMeta = document.createElement('span');
+      mMeta.className = 'map-contract-meta';
+      mRow.appendChild(mLbl);
+      mRow.appendChild(mMeta);
+      this.elMapContractsList.appendChild(mRow);
+      this.optMapRows.push({ root: mRow, lbl: mLbl, meta: mMeta });
+    }
+  }
+
+  private initLootAndBagPools(): void {
+    // 1. Pooled Quick-Loot Strip rows (zero innerHTML during raid!)
+    this.elLootItems.appendChild(this.elLootEmpty);
+    for (let i = 0; i < LOOT_ROW_POOL_SIZE; i++) {
+      const root = document.createElement('div');
+      root.className = 'loot-strip-row hidden';
+
+      const info = document.createElement('div');
+      info.style.cssText = 'min-width:0; overflow:hidden;';
+      const nameSpan = document.createElement('span');
+      nameSpan.style.fontWeight = '600';
+      const qtySpan = document.createElement('span');
+      qtySpan.className = 'mono';
+      qtySpan.style.color = 'var(--text-soft)';
+      const craftTag = document.createElement('span');
+      craftTag.className = 'craft-mat-tag hidden';
+      craftTag.textContent = 'CRAFT MAT';
+      const rationTag = document.createElement('span');
+      rationTag.className = 'ration-tag hidden';
+      rationTag.textContent = 'RATION';
+      const metaDiv = document.createElement('div');
+      metaDiv.className = 'mono';
+      metaDiv.style.cssText = 'font-size:9px; color:var(--text-muted);';
+      info.append(nameSpan, qtySpan, craftTag, rationTag, metaDiv);
+
+      const actions = document.createElement('div');
+      actions.style.cssText = 'display:flex; gap:4px; flex:0 0 auto;';
+      const btnUse = document.createElement('button');
+      btnUse.type = 'button';
+      btnUse.className = 'hud-pill-btn accent-emerald hidden';
+      btnUse.setAttribute('data-loot-act', 'use');
+      btnUse.setAttribute('data-idx', String(i));
+      btnUse.textContent = 'USE';
+
+      const btnTake = document.createElement('button');
+      btnTake.type = 'button';
+      btnTake.className = 'hud-pill-btn accent-amber';
+      btnTake.setAttribute('data-loot-act', 'take');
+      btnTake.setAttribute('data-idx', String(i));
+      btnTake.textContent = 'TAKE';
+
+      const btnSafe = document.createElement('button');
+      btnSafe.type = 'button';
+      btnSafe.className = 'hud-pill-btn accent-cyan';
+      btnSafe.setAttribute('data-loot-act', 'safe');
+      btnSafe.setAttribute('data-idx', String(i));
+      btnSafe.textContent = '🔒 SAFE';
+
+      actions.append(btnUse, btnTake, btnSafe);
+      root.append(info, actions);
+      this.elLootItems.appendChild(root);
+      this.lootRowPool.push({ root, nameSpan, qtySpan, craftTag, rationTag, metaDiv, btnUse });
+    }
+    this.elLootItems.appendChild(this.elLootScanning);
+
+    // 2. Pooled Backpack Haul rows
+    this.elBagList.appendChild(this.elBagEmpty);
+    for (let i = 0; i < BAG_ROW_POOL_SIZE; i++) {
+      const root = document.createElement('div');
+      root.className = 'item-row hidden';
+
+      const info = document.createElement('div');
+      info.style.minWidth = '0';
+      const nameSpan = document.createElement('span');
+      const qtySpan = document.createElement('span');
+      qtySpan.className = 'mono';
+      const craftTag = document.createElement('span');
+      craftTag.className = 'craft-mat-tag hidden';
+      craftTag.textContent = 'CRAFT MAT';
+      const rationTag = document.createElement('span');
+      rationTag.className = 'ration-tag hidden';
+      rationTag.textContent = 'RATION';
+      const metaDiv = document.createElement('div');
+      metaDiv.className = 'meta';
+      info.append(nameSpan, qtySpan, craftTag, rationTag, metaDiv);
+
+      const actions = document.createElement('div');
+      actions.style.cssText = 'display:flex; gap:4px; flex-wrap:wrap; justify-content:flex-end; flex-shrink:0;';
+      const btnUse = document.createElement('button');
+      btnUse.type = 'button';
+      btnUse.className = 'hud-pill-btn accent-emerald hidden';
+      btnUse.setAttribute('data-bag-act', 'use');
+      btnUse.setAttribute('data-idx', String(i));
+      btnUse.textContent = 'USE';
+
+      const btnSafe = document.createElement('button');
+      btnSafe.type = 'button';
+      btnSafe.className = 'hud-pill-btn accent-cyan';
+      btnSafe.setAttribute('data-bag-act', 'safe');
+      btnSafe.setAttribute('data-idx', String(i));
+      btnSafe.textContent = '🔒 LOCKBOX';
+
+      const btnDrop = document.createElement('button');
+      btnDrop.type = 'button';
+      btnDrop.className = 'hud-pill-btn accent-danger';
+      btnDrop.setAttribute('data-bag-act', 'drop');
+      btnDrop.setAttribute('data-idx', String(i));
+      btnDrop.textContent = 'DROP';
+
+      actions.append(btnUse, btnSafe, btnDrop);
+      root.append(info, actions);
+      this.elBagList.appendChild(root);
+      this.bagRowPool.push({ root, nameSpan, qtySpan, craftTag, rationTag, metaDiv, btnUse });
+    }
+
+    // 3. Pooled Titanium Safe Lockbox rows
+    for (let i = 0; i < LOCKBOX_ROW_POOL_SIZE; i++) {
+      const root = document.createElement('div');
+      root.className = 'item-row hidden';
+      const emptySpan = document.createElement('span');
+      emptySpan.className = 'meta';
+      emptySpan.textContent = `SLOT ${i + 1}: EMPTY SAFE SLOT`;
+
+      const filledWrap = document.createElement('div');
+      filledWrap.className = 'hidden';
+      const nameSpan = document.createElement('span');
+      const qtySpan = document.createElement('span');
+      qtySpan.className = 'mono';
+      const craftTag = document.createElement('span');
+      craftTag.className = 'craft-mat-tag hidden';
+      craftTag.textContent = 'CRAFT MAT';
+      const metaDiv = document.createElement('div');
+      metaDiv.className = 'meta';
+      filledWrap.append(nameSpan, qtySpan, craftTag, metaDiv);
+
+      root.append(emptySpan, filledWrap);
+      this.elLockboxList.appendChild(root);
+      this.lockboxRowPool.push({ root, emptySpan, filledWrap, nameSpan, qtySpan, craftTag, metaDiv });
+    }
+
+    // 4. Pre-built 5 Field Fabrication recipe cards
+    for (const recipe of FIELD_CRAFT_RECIPES) {
+      const root = document.createElement('div');
+      root.className = 'craft-recipe-row';
+
+      const info = document.createElement('div');
+      info.className = 'craft-recipe-info';
+
+      const nameRow = document.createElement('div');
+      nameRow.className = 'craft-recipe-name';
+      const titleSpan = document.createElement('span');
+      titleSpan.textContent = recipe.name;
+      const haveSpan = document.createElement('span');
+      haveSpan.className = 'mono';
+      haveSpan.style.cssText = 'font-size:9px; font-weight:600; color:var(--amber-bright);';
+      nameRow.append(titleSpan, haveSpan);
+
+      const subDiv = document.createElement('div');
+      subDiv.className = 'craft-recipe-sub';
+      subDiv.textContent = recipe.subtitle;
+
+      const ingWrap = document.createElement('div');
+      ingWrap.className = 'craft-ing-wrap';
+      const ingChips: HTMLSpanElement[] = [];
+      for (const ing of recipe.ingredients) {
+        const chip = document.createElement('span');
+        chip.className = 'craft-ing-chip';
+        chip.title = LOOT_ITEMS[ing.itemId]?.name ?? ing.itemId;
+        ingWrap.appendChild(chip);
+        ingChips.push(chip);
+      }
+
+      info.append(nameRow, subDiv, ingWrap);
+
+      const btnCraft = document.createElement('button');
+      btnCraft.type = 'button';
+      btnCraft.className = 'hud-pill-btn accent-emerald';
+      btnCraft.setAttribute('data-craft-id', recipe.id);
+      btnCraft.textContent = 'CRAFT';
+      btnCraft.disabled = true;
+
+      root.append(info, btnCraft);
+      this.elBagCraftList.appendChild(root);
+      this.craftRowNodes.push({ recipe, root, haveSpan, ingChips, btnCraft });
     }
   }
 
@@ -910,7 +1393,7 @@ export class RaidHUD {
     this.radarCanvas.addEventListener('click', () => this.toggleMap());
     this.el.querySelector('#btn-hud-map')?.addEventListener('click', () => this.toggleMap());
     this.el.querySelector('#btn-close-map')?.addEventListener('click', () => this.closeMap());
-    this.el.querySelector('#btn-hud-bag')?.addEventListener('click', () => this.toggleBag());
+    this.btnHudBag.addEventListener('click', () => this.toggleBag(false));
     this.el.querySelector('#btn-close-bag')?.addEventListener('click', () => this.closeBag());
     this.el.querySelector('#btn-hud-pause')?.addEventListener('click', () => this.togglePause());
 
@@ -955,6 +1438,22 @@ export class RaidHUD {
       if (act === 'use') this.activeRaid.useBagItem(idx);
       else if (act === 'safe') this.activeRaid.moveBagItemToLockbox(idx);
       else if (act === 'drop') this.activeRaid.dropBagItem(idx);
+    });
+
+    // Field Fabrication 1-tap CRAFT delegated handler
+    this.elBagCraftList.addEventListener('click', (e) => {
+      const target = (e.target as HTMLElement).closest('button[data-craft-id]') as HTMLButtonElement | null;
+      if (!target || target.disabled || !this.activeRaid) return;
+      e.stopPropagation();
+      const recipeId = target.getAttribute('data-craft-id') as FieldCraftRecipeId | null;
+      if (!recipeId) return;
+      inputManager.haptic('medium');
+      const v4Raid = this.activeRaid as V4RaidManager;
+      const ok = v4Raid.craftFieldItem ? v4Raid.craftFieldItem(recipeId) : false;
+      if (ok && this.activeRaid) {
+        this.prev.bagSig = '';
+        this.update(this.activeRaid.getSnapshot());
+      }
     });
 
     // Tactical Map 1x/2x Zoom Toggle
@@ -1036,6 +1535,14 @@ export class RaidHUD {
     return this.showMapModal;
   }
 
+  isBagOpen(): boolean {
+    return this.showBagModal;
+  }
+
+  isLootStripOpen(): boolean {
+    return Boolean(this.lastSnap?.lootDrawer);
+  }
+
   toggleMapZoom(): void {
     if (!this.activeRaid) return;
     this.mapZoom = this.mapZoom === 1 ? 2 : 1;
@@ -1051,6 +1558,60 @@ export class RaidHUD {
     this.syncModalBlocking();
   }
 
+  private getTotalItemCountForHud(snap: RaidHudSnapshot, itemId: string): number {
+    const v4Raid = this.activeRaid as V4RaidManager | null;
+    if (v4Raid && typeof v4Raid.getTotalItemCount === 'function') {
+      return v4Raid.getTotalItemCount(itemId);
+    }
+    let sum = 0;
+    for (let i = 0; i < snap.bagItems.length; i++) {
+      if (snap.bagItems[i].itemId === itemId) sum += snap.bagItems[i].qty;
+    }
+    for (let i = 0; i < snap.lockboxItems.length; i++) {
+      const st = snap.lockboxItems[i];
+      if (st && st.itemId === itemId) sum += st.qty;
+    }
+    return sum;
+  }
+
+  private getCraftableIdsForHud(snap: RaidHudSnapshot): FieldCraftRecipeId[] {
+    const ow = snap as OpenWorldHudSnapshot;
+    if (Array.isArray(ow.craftableRecipeIds)) {
+      return ow.craftableRecipeIds;
+    }
+    const ready: FieldCraftRecipeId[] = [];
+    for (let i = 0; i < FIELD_CRAFT_RECIPES.length; i++) {
+      const rec = FIELD_CRAFT_RECIPES[i];
+      let ok = true;
+      for (let j = 0; j < rec.ingredients.length; j++) {
+        const ing = rec.ingredients[j];
+        if (this.getTotalItemCountForHud(snap, ing.itemId) < ing.qty) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) ready.push(rec.id);
+    }
+    return ready;
+  }
+
+  private getResolvedOptionalContracts(snap: RaidHudSnapshot): OptionalObjectiveProgress[] {
+    const ow = snap as OpenWorldHudSnapshot;
+    if (Array.isArray(ow.optionalObjectives) && ow.optionalObjectives.length > 0) {
+      return ow.optionalObjectives;
+    }
+    const chDefs = CHAPTERS[snap.chapterId]?.optionalObjectives;
+    if (!chDefs || chDefs.length === 0) return [];
+    return chDefs.map((d) => ({
+      id: d.id,
+      label: d.label,
+      current: 0,
+      target: d.targetCount,
+      completed: false,
+      bonusScrip: d.bonusScrip,
+    }));
+  }
+
   resetForRaid(): void {
     this.showBagModal = false;
     this.showMapModal = false;
@@ -1064,9 +1625,11 @@ export class RaidHUD {
     this.poiVisible = false;
 
     this.elBagModal.classList.add('hidden');
+    this.elBagCraftCol.classList.remove('craft-focus');
     this.elMapModal.classList.add('hidden');
     this.elPauseModal.classList.add('hidden');
     this.elLootStrip.classList.add('hidden');
+    this.elOptWrap.classList.add('hidden');
     this.elPoiBanner.classList.add('hidden');
     this.elDiscoveryToast.classList.add('hidden');
     this.elDiscoveryTitle.textContent = '';
@@ -1086,9 +1649,22 @@ export class RaidHUD {
     this.elBleedTag.classList.add('hidden');
     this.elTraumaTag.classList.add('hidden');
     this.elAdrenTag.classList.add('hidden');
+    this.elWellFedTag.classList.add('hidden');
     this.elCoverTag.classList.add('hidden');
     this.elRoofTag.classList.add('hidden');
     this.elOverweightTag.classList.add('hidden');
+    this.elSeismicStrip.classList.add('hidden');
+    this.elBagCraftBadge.classList.add('hidden');
+    this.btnHudBag.classList.remove('has-craft');
+
+    for (const r of this.optHudRows) r.root.classList.add('hidden');
+    for (const r of this.optMapRows) r.root.classList.add('hidden');
+    for (const r of this.lootRowPool) r.root.classList.add('hidden');
+    this.elLootEmpty.classList.add('hidden');
+    this.elLootScanning.classList.add('hidden');
+    for (const r of this.bagRowPool) r.root.classList.add('hidden');
+    this.elBagEmpty.classList.add('hidden');
+    for (const r of this.lockboxRowPool) r.root.classList.add('hidden');
 
     for (const m of this.markerPool) {
       m.visible = false;
@@ -1110,6 +1686,10 @@ export class RaidHUD {
       stamPct: -1,
       stamExhausted: false,
       weightKey: '',
+      stealthKey: '',
+      wellFedSec: 0,
+      seismicDistR: 999,
+      craftBadgeCnt: -1,
       bleeding: -1,
       legTrauma: false,
       adren: false,
@@ -1118,6 +1698,8 @@ export class RaidHUD {
       overweight: false,
       objKey: '',
       objComplete: false,
+      optContractsKey: '',
+      mapContractsKey: '',
       discoveryKey: '',
       sweepKey: '',
       extractKey: '',
@@ -1168,6 +1750,7 @@ export class RaidHUD {
     if (!this.showBagModal) return;
     this.showBagModal = false;
     this.elBagModal.classList.add('hidden');
+    this.elBagCraftCol.classList.remove('craft-focus');
     this.syncModalBlocking();
   }
 
@@ -1178,8 +1761,8 @@ export class RaidHUD {
     this.syncModalBlocking();
   }
 
-  toggleBag(): void {
-    if (!this.activeRaid) return;
+  toggleBag(focusCraft = false): void {
+    if (!this.activeRaid || this.lastSnap?.isDead) return;
     audioManager.playSfx('ui_click', 0.65);
     if (this.showBagModal) {
       this.closeBag();
@@ -1189,13 +1772,17 @@ export class RaidHUD {
     if (this.showPauseModal) this.setPauseVisible(false, false);
     this.showBagModal = true;
     this.elBagModal.classList.remove('hidden');
+    this.elBagCraftCol.classList.toggle('craft-focus', focusCraft);
+    if (focusCraft) {
+      this.elBagCraftCol.scrollTop = 0;
+    }
     this.prev.bagSig = '';
     this.syncModalBlocking();
     if (this.lastSnap) this.renderBagModal(this.lastSnap);
   }
 
   toggleMap(): void {
-    if (!this.activeRaid) return;
+    if (!this.activeRaid || this.lastSnap?.isDead) return;
     audioManager.playSfx('ui_click', 0.65);
     if (this.showMapModal) {
       this.closeMap();
@@ -1267,28 +1854,29 @@ export class RaidHUD {
       return;
     }
 
-    if (inEditable || this.externalModalOpen || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (inEditable || this.externalModalOpen || e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
 
     if (e.code === 'KeyM' || e.code === 'Tab') {
       e.preventDefault();
       this.toggleMap();
     } else if (e.code === 'KeyI' || e.code === 'KeyB') {
       e.preventDefault();
-      this.toggleBag();
-    } else if (e.code === 'KeyZ' && this.showMapModal && !e.repeat) {
+      this.toggleBag(false);
+    } else if (e.code === 'KeyZ' && this.showMapModal) {
       e.preventDefault();
       this.toggleMapZoom();
     }
   }
 
   // ==========================================================================
-  // PER-FRAME DIRTY-CHECKED UPDATE (ZERO DOM THRASHING — P2-1)
+  // PER-FRAME DIRTY-CHECKED UPDATE (ZERO DOM QUERIES / ZERO innerHTML THRASH)
   // ==========================================================================
   update(snap: RaidHudSnapshot): void {
     this.lastSnap = snap;
+    const owSnap = snap as OpenWorldHudSnapshot;
     const now = performance.now();
 
-    // 1. Vitals & Status Badges
+    // 1. Vitals, Parka 0-Armor Readout, Stealth/dB, Well-Fed & Seismic Proximity
     const hpR = Math.ceil(snap.hp);
     const maxHpR = Math.max(1, Math.round(snap.maxHp));
     const hpKey = `${hpR}/${maxHpR}`;
@@ -1303,7 +1891,8 @@ export class RaidHUD {
     const armKey = `${armR}/${maxArmR}`;
     if (armKey !== this.prev.armKey) {
       this.prev.armKey = armKey;
-      this.elArmTxt.textContent = maxArmR > 0 ? `ARM ${armKey}` : 'NO ARMOR';
+      this.elArmTxt.textContent = maxArmR > 0 ? `ARM ${armKey}` : 'PARKA · 0 ARM';
+      this.elArmTxt.style.color = maxArmR > 0 ? '#9eb8d0' : '#e4b87a';
       this.elArmBar.style.width =
         maxArmR > 0 ? `${Math.max(0, Math.min(100, (snap.armor / maxArmR) * 100)).toFixed(1)}%` : '0%';
     }
@@ -1336,6 +1925,111 @@ export class RaidHUD {
           : snap.encumbranceTier === 'loaded'
           ? '#f4ad54'
           : 'var(--text-soft)';
+    }
+
+    // Live Diegetic Stealth State + Acoustic dB Bar
+    const concealment: ConcealmentState =
+      owSnap.concealmentState ??
+      (snap.harvesterBeamLock || snap.harvesterAlertLevel >= 0.55
+        ? 'SPOTTED'
+        : snap.isSprinting && !snap.underRoof
+        ? 'EXPOSED'
+        : snap.underRoof || snap.inCover
+        ? 'HIDDEN'
+        : 'CONCEALED');
+    const noisePct = Math.round(
+      Math.max(
+        0,
+        Math.min(
+          100,
+          owSnap.stealthNoisePct ??
+            (snap.isSprinting ? 78 : snap.isCrouching ? 10 : 28)
+        )
+      )
+    );
+    const stealthKey = `${concealment}|${noisePct}`;
+    if (stealthKey !== this.prev.stealthKey) {
+      this.prev.stealthKey = stealthKey;
+      this.elStealthBadge.textContent = concealment;
+      const stateCls =
+        concealment === 'SPOTTED'
+          ? 'state-spotted'
+          : concealment === 'EXPOSED'
+          ? 'state-exposed'
+          : concealment === 'CONCEALED'
+          ? 'state-concealed'
+          : 'state-hidden';
+      this.elStealthBadge.className = `stealth-badge ${stateCls}`;
+      this.elNoiseFill.style.width = `${Math.max(5, noisePct)}%`;
+      this.elNoiseFill.style.background =
+        concealment === 'SPOTTED'
+          ? '#ff5447'
+          : concealment === 'EXPOSED'
+          ? '#f4ad54'
+          : concealment === 'CONCEALED'
+          ? '#4fc8f0'
+          : '#38c97a';
+      const noiseDb = Math.round(10 + noisePct * 0.82);
+      this.elNoiseTxt.textContent = `${noiseDb}dB`;
+    }
+
+    // Well-Fed Sustenance Chip
+    const wellFedSec = Math.ceil(Math.max(0, owSnap.wellFedRemainingSec ?? 0));
+    if (wellFedSec !== this.prev.wellFedSec) {
+      this.prev.wellFedSec = wellFedSec;
+      if (wellFedSec <= 0) {
+        this.elWellFedTag.classList.add('hidden');
+      } else {
+        this.elWellFedTag.classList.remove('hidden');
+        this.elWellFedTag.textContent = `WELL-FED ${wellFedSec}s`;
+      }
+    }
+
+    // Seismic Harvester Proximity Readout (< 155m)
+    let rawNearestHarv = owSnap.nearestHarvesterDistM;
+    if (typeof rawNearestHarv !== 'number') {
+      rawNearestHarv = 999;
+      for (let i = 0; i < snap.radarBlips.length; i++) {
+        const b = snap.radarBlips[i];
+        if (b.type === 'harvester') {
+          const d = Math.hypot(b.x - snap.playerX, b.z - snap.playerZ);
+          if (d < rawNearestHarv) rawNearestHarv = d;
+        }
+      }
+    }
+    const seismicDistR = rawNearestHarv < 155 ? Math.max(1, Math.round(rawNearestHarv)) : 999;
+    if (seismicDistR !== this.prev.seismicDistR) {
+      this.prev.seismicDistR = seismicDistR;
+      if (seismicDistR >= 155) {
+        this.elSeismicStrip.classList.add('hidden');
+      } else {
+        this.elSeismicStrip.classList.remove('hidden');
+        if (seismicDistR < 65) {
+          this.elSeismicStrip.className = 'hud-seismic-strip seismic-near';
+          this.elSeismicTxt.textContent = `⚠ SEISMIC: ${seismicDistR}m`;
+        } else if (seismicDistR < 100) {
+          this.elSeismicStrip.className = 'hud-seismic-strip seismic-mid';
+          this.elSeismicTxt.textContent = `SEISMIC: ${seismicDistR}m`;
+        } else {
+          this.elSeismicStrip.className = 'hud-seismic-strip';
+          this.elSeismicTxt.textContent = `SEISMIC: ${seismicDistR}m`;
+        }
+      }
+    }
+
+    // Craftable +N Indicator Badge on BAG Button
+    const craftableIds = this.getCraftableIdsForHud(snap);
+    const craftCnt = craftableIds.length;
+    if (craftCnt !== this.prev.craftBadgeCnt) {
+      this.prev.craftBadgeCnt = craftCnt;
+      if (craftCnt <= 0) {
+        this.elBagCraftBadge.classList.add('hidden');
+        this.btnHudBag.classList.remove('has-craft');
+      } else {
+        this.elBagCraftBadge.textContent = `+${craftCnt}`;
+        this.elBagCraftBadge.classList.remove('hidden');
+        this.btnHudBag.classList.add('has-craft');
+      }
     }
 
     if (snap.bleeding !== this.prev.bleeding) {
@@ -1371,7 +2065,7 @@ export class RaidHUD {
       this.elOverweightTag.classList.toggle('hidden', !isOver);
     }
 
-    // 2. Objective, Neighborhood Discovery Banner, POI Banner, Thermal Sweep, Extract & Alerts
+    // 2. Primary Objective, Optional Sandbox Contracts, Discovery Banner, POI Banner & Alerts
     const objKey = `${snap.objectiveText}|${snap.objectiveProgress}|${snap.objectiveComplete}`;
     if (objKey !== this.prev.objKey) {
       this.prev.objKey = objKey;
@@ -1380,7 +2074,48 @@ export class RaidHUD {
       this.elObjStrip.classList.toggle('complete', snap.objectiveComplete);
     }
 
-    const owSnap = snap as OpenWorldHudSnapshot;
+    const optContracts = this.getResolvedOptionalContracts(snap);
+    let optContractsKey = '';
+    for (let i = 0; i < optContracts.length; i++) {
+      const c = optContracts[i];
+      optContractsKey += `${c.id}:${c.current}/${c.target}:${c.completed ? 1 : 0};`;
+    }
+    if (optContractsKey !== this.prev.optContractsKey) {
+      this.prev.optContractsKey = optContractsKey;
+      if (optContracts.length === 0) {
+        this.elOptWrap.classList.add('hidden');
+      } else {
+        this.elOptWrap.classList.remove('hidden');
+        let doneCnt = 0;
+        let earnedSc = 0;
+        for (let i = 0; i < optContracts.length; i++) {
+          if (optContracts[i].completed) {
+            doneCnt++;
+            earnedSc += optContracts[i].bonusScrip;
+          }
+        }
+        const allDone = doneCnt >= optContracts.length;
+        this.elOptPill.classList.toggle('all-done', allDone);
+        this.elOptPill.textContent =
+          earnedSc > 0
+            ? `${allDone ? '✓ ' : ''}CONTRACTS: ${doneCnt}/${optContracts.length} · +${earnedSc} SC`
+            : `CONTRACTS: ${doneCnt}/${optContracts.length}`;
+
+        for (let i = 0; i < CONTRACT_POOL_SIZE; i++) {
+          const row = this.optHudRows[i];
+          if (i >= optContracts.length) {
+            row.root.classList.add('hidden');
+            continue;
+          }
+          const c = optContracts[i];
+          row.root.classList.remove('hidden');
+          row.root.classList.toggle('done', c.completed);
+          row.lbl.textContent = `${c.completed ? '✓' : '◇'} ${c.label}`;
+          row.meta.textContent = `${Math.min(c.current, c.target)}/${c.target} · +${c.bonusScrip} SC`;
+        }
+      }
+    }
+
     const disc = owSnap.discoveryToast ?? null;
     const discKey = disc
       ? `${disc.poiId}|${disc.name}|${disc.category}|${disc.bonusScrip}|${disc.subtitle}`
@@ -1659,7 +2394,8 @@ export class RaidHUD {
       this.prev.medUrgent = medUrgent;
       this.btnUtilMed.classList.toggle('urgent-red', medUrgent);
     }
-    const plateUrgent = snap.armorPlateCount > 0 && snap.maxArmor > 0 && snap.armor < snap.maxArmor * 0.35;
+    const plateUrgent =
+      snap.armorPlateCount > 0 && (snap.maxArmor <= 0 || snap.armor < snap.maxArmor * 0.35);
     if (plateUrgent !== this.prev.plateUrgent) {
       this.prev.plateUrgent = plateUrgent;
       this.btnUtilPlate.classList.toggle('urgent-cyan', plateUrgent);
@@ -1703,7 +2439,7 @@ export class RaidHUD {
     // 7. Non-blocking Quick-Loot Strip (#loot-strip)
     this.updateLootStrip(snap);
 
-    // 8. Bag Modal (if open)
+    // 8. Bag & Field Fabrication Modal (if open)
     if (this.showBagModal) {
       this.renderBagModal(snap);
     }
@@ -1724,7 +2460,7 @@ export class RaidHUD {
   }
 
   private updateLootStrip(snap: RaidHudSnapshot): void {
-    const ld = snap.lootDrawer;
+    const ld = snap.lootDrawer as V4LootDrawerState | null;
     if (!ld) {
       if (this.prev.lootOpen) {
         this.prev.lootOpen = false;
@@ -1749,109 +2485,180 @@ export class RaidHUD {
       this.elLootSearchPct.textContent = `SEARCHING ${pct}%`;
     }
 
-    const sig = `${ld.containerId}|${ld.title}|${ld.revealedCount}|${ld.items
-      .map((s) => `${s.itemId}:${s.qty}`)
-      .join(',')}`;
+    let itemsSig = '';
+    for (let i = 0; i < ld.items.length; i++) {
+      itemsSig += `${ld.items[i].itemId}:${ld.items[i].qty},`;
+    }
+    const sig = `${ld.containerId}|${ld.title}|${ld.containerKind ?? ''}|${ld.searchNoiseDb ?? ''}|${ld.revealedCount}|${itemsSig}`;
     if (sig === this.prev.lootSig) return;
     this.prev.lootSig = sig;
 
+    const archMeta = ld.containerKind ? CONTAINER_ARCHETYPE_META[ld.containerKind] : null;
+    const archLabel = archMeta ? archMeta.label.toUpperCase() : ld.title.toUpperCase();
+    const noiseDb = ld.searchNoiseDb ?? archMeta?.noiseDb ?? 18;
     this.elLootTitle.textContent = ld.title.toUpperCase();
-    const visibleItems = ld.items.slice(0, ld.revealedCount);
+    this.elLootSub.textContent = `${archLabel} · ${noiseDb} dB`;
+
+    const visibleCount = Math.min(LOOT_ROW_POOL_SIZE, ld.revealedCount, ld.items.length);
     const hiddenCount = Math.max(0, ld.items.length - ld.revealedCount);
 
-    if (ld.items.length === 0) {
-      this.elLootItems.innerHTML =
-        '<div class="mono" style="font-size:10.5px; color:var(--text-muted); padding:6px 4px;">Container empty.</div>';
-      return;
+    this.elLootEmpty.classList.toggle('hidden', ld.items.length > 0);
+    if (hiddenCount > 0) {
+      this.elLootScanning.classList.remove('hidden');
+      this.elLootScanning.textContent = `SEARCHING COMPARTMENT... (${hiddenCount} UNREVEALED)`;
+    } else {
+      this.elLootScanning.classList.add('hidden');
     }
 
-    const rows = visibleItems
-      .map((s, idx) => {
-        const def = LOOT_ITEMS[s.itemId];
-        const canUse =
-          def?.usableInRaid === 'heal' || def?.usableInRaid === 'plate' || def?.usableInRaid === 'ammo';
-        return `
-          <div class="loot-strip-row">
-            <div style="min-width:0; overflow:hidden;">
-              <span class="rarity-${def?.rarity ?? 'common'}" style="font-weight:600;">${def?.name ?? s.itemId}</span>
-              <span class="mono" style="color:var(--text-soft);"> ×${s.qty}</span>
-              <div class="mono" style="font-size:9px; color:var(--text-muted);">${def?.value ?? 0} SC · ${def?.weight ?? 0.5} kg</div>
-            </div>
-            <div style="display:flex; gap:4px; flex:0 0 auto;">
-              ${
-                canUse
-                  ? `<button class="hud-pill-btn accent-emerald" data-loot-act="use" data-idx="${idx}" type="button">USE</button>`
-                  : ''
-              }
-              <button class="hud-pill-btn accent-amber" data-loot-act="take" data-idx="${idx}" type="button">TAKE</button>
-              <button class="hud-pill-btn accent-cyan" data-loot-act="safe" data-idx="${idx}" type="button">🔒 SAFE</button>
-            </div>
-          </div>`;
-      })
-      .join('');
+    for (let i = 0; i < LOOT_ROW_POOL_SIZE; i++) {
+      const row = this.lootRowPool[i];
+      if (i >= visibleCount) {
+        row.root.classList.add('hidden');
+        continue;
+      }
+      const s = ld.items[i];
+      const def = LOOT_ITEMS[s.itemId];
+      const isRation = def?.usableInRaid === 'ration';
+      const canUse =
+        isRation ||
+        def?.usableInRaid === 'heal' ||
+        def?.usableInRaid === 'plate' ||
+        def?.usableInRaid === 'ammo';
 
-    const scanningRows =
-      hiddenCount > 0
-        ? `<div class="mono" style="font-size:10px; color:var(--amber-bright); padding:4px 6px; border:1px dashed rgba(244,173,84,0.35);">SEARCHING COMPARTMENT... (${hiddenCount} UNREVEALED)</div>`
-        : '';
+      row.root.classList.remove('hidden');
+      row.nameSpan.className = `rarity-${def?.rarity ?? 'common'}`;
+      row.nameSpan.textContent = def?.name ?? s.itemId;
+      row.qtySpan.textContent = ` ×${s.qty}`;
+      row.craftTag.classList.toggle('hidden', !def?.craftMaterial);
+      row.rationTag.classList.toggle('hidden', !isRation);
+      row.metaDiv.textContent = `${def?.value ?? 0} SC · ${def?.weight ?? 0.5} kg`;
 
-    this.elLootItems.innerHTML = rows + scanningRows;
+      if (canUse) {
+        row.btnUse.classList.remove('hidden');
+        row.btnUse.textContent = isRation ? 'EAT' : 'USE';
+      } else {
+        row.btnUse.classList.add('hidden');
+      }
+    }
   }
 
   private renderBagModal(snap: RaidHudSnapshot): void {
-    const sig = `${snap.weightKg.toFixed(1)}/${snap.maxWeightKg}|${snap.lockboxSlots}|${snap.bagItems
-      .map((x) => `${x.itemId}:${x.qty}`)
-      .join(',')}|${snap.lockboxItems.map((x) => `${x.itemId}:${x.qty}`).join(',')}`;
+    const craftableIds = this.getCraftableIdsForHud(snap);
+    let bagItemsSig = '';
+    for (let i = 0; i < snap.bagItems.length; i++) {
+      bagItemsSig += `${snap.bagItems[i].itemId}:${snap.bagItems[i].qty},`;
+    }
+    let lockItemsSig = '';
+    for (let i = 0; i < snap.lockboxItems.length; i++) {
+      const st = snap.lockboxItems[i];
+      lockItemsSig += st ? `${st.itemId}:${st.qty},` : '_,';
+    }
+    const sig = `${snap.weightKg.toFixed(1)}/${snap.maxWeightKg}|${snap.encumbranceTier}|${snap.lockboxSlots}|${snap.bandageCount}|${snap.flareCount}|${snap.empCount}|${snap.armorPlateCount}|${snap.ammoTinCount}|${craftableIds.join(',')}|${bagItemsSig}|${lockItemsSig}`;
     if (sig === this.prev.bagSig) return;
     this.prev.bagSig = sig;
 
+    this.elBagConsSummary.textContent = `WRAPS ${snap.bandageCount} · PLATES ${snap.armorPlateCount} · FLR ${snap.flareCount} · EMP ${snap.empCount}`;
     this.elBagWeight.textContent = `${snap.weightKg.toFixed(1)} / ${snap.maxWeightKg.toFixed(0)} KG (${snap.encumbranceTier.toUpperCase()})`;
-    this.elLockboxTitle.textContent = `TITANIUM SAFE LOCKBOX (${snap.lockboxItems.length}/${snap.lockboxSlots} SLOTS — SAFE ON KIA)`;
 
-    this.elBagList.innerHTML =
-      snap.bagItems.length === 0
-        ? '<div class="mono" style="font-size:10.5px; color:var(--text-muted);">Backpack empty. Scavenge surface containers to haul salvage.</div>'
-        : snap.bagItems
-            .map((s, idx) => {
-              const def = LOOT_ITEMS[s.itemId];
-              const canUse =
-                def?.usableInRaid === 'heal' || def?.usableInRaid === 'plate' || def?.usableInRaid === 'ammo';
-              return `
-                <div class="item-row">
-                  <div>
-                    <span class="rarity-${def?.rarity ?? 'common'}">${def?.name ?? s.itemId}</span> ×${s.qty}
-                    <div class="meta">${def?.value ?? 0} SC · ${(def?.weight ?? 0.5) * s.qty} kg</div>
-                  </div>
-                  <div style="display:flex; gap:4px; flex-wrap:wrap; justify-content:flex-end;">
-                    ${
-                      canUse
-                        ? `<button class="hud-pill-btn accent-emerald" data-bag-act="use" data-idx="${idx}" type="button">USE</button>`
-                        : ''
-                    }
-                    <button class="hud-pill-btn accent-cyan" data-bag-act="safe" data-idx="${idx}" type="button">🔒 SAFE</button>
-                    <button class="hud-pill-btn accent-danger" data-bag-act="drop" data-idx="${idx}" type="button">DROP</button>
-                  </div>
-                </div>`;
-            })
-            .join('');
-
-    const lockRows: string[] = [];
+    let filledLockSlots = 0;
     for (let i = 0; i < snap.lockboxSlots; i++) {
-      const st = snap.lockboxItems[i];
-      if (!st) {
-        lockRows.push(`<div class="item-row"><span class="meta">SLOT ${i + 1}: EMPTY SAFE SLOT</span></div>`);
+      if (snap.lockboxItems[i]) filledLockSlots++;
+    }
+    this.elLockboxTitle.textContent = `TITANIUM SAFE LOCKBOX (${filledLockSlots}/${snap.lockboxSlots} SLOTS — SAFE ON KIA)`;
+
+    // 1. Update pooled Backpack rows
+    this.elBagEmpty.classList.toggle('hidden', snap.bagItems.length > 0);
+    const bagCount = Math.min(BAG_ROW_POOL_SIZE, snap.bagItems.length);
+    for (let i = 0; i < BAG_ROW_POOL_SIZE; i++) {
+      const row = this.bagRowPool[i];
+      if (i >= bagCount) {
+        row.root.classList.add('hidden');
+        continue;
+      }
+      const s = snap.bagItems[i];
+      const def = LOOT_ITEMS[s.itemId];
+      const isRation = def?.usableInRaid === 'ration';
+      const canUse =
+        isRation ||
+        def?.usableInRaid === 'heal' ||
+        def?.usableInRaid === 'plate' ||
+        def?.usableInRaid === 'ammo';
+
+      row.root.classList.remove('hidden');
+      row.nameSpan.className = `rarity-${def?.rarity ?? 'common'}`;
+      row.nameSpan.textContent = def?.name ?? s.itemId;
+      row.qtySpan.textContent = ` ×${s.qty}`;
+      row.craftTag.classList.toggle('hidden', !def?.craftMaterial);
+      row.rationTag.classList.toggle('hidden', !isRation);
+      row.metaDiv.textContent = `${def?.value ?? 0} SC · ${((def?.weight ?? 0.5) * s.qty).toFixed(1)} kg`;
+
+      if (canUse) {
+        row.btnUse.classList.remove('hidden');
+        row.btnUse.textContent = isRation ? 'EAT' : 'USE';
       } else {
-        const def = LOOT_ITEMS[st.itemId];
-        lockRows.push(`
-          <div class="item-row">
-            <div>
-              <span class="rarity-${def?.rarity ?? 'common'}">🔒 ${def?.name ?? st.itemId}</span> ×${st.qty}
-              <div class="meta">${def?.value ?? 0} SC · PRESERVED ON KIA</div>
-            </div>
-          </div>`);
+        row.btnUse.classList.add('hidden');
       }
     }
-    this.elLockboxList.innerHTML = lockRows.join('');
+
+    // 2. Update pooled Lockbox slot rows
+    const lockSlotCount = Math.min(LOCKBOX_ROW_POOL_SIZE, snap.lockboxSlots);
+    for (let i = 0; i < LOCKBOX_ROW_POOL_SIZE; i++) {
+      const row = this.lockboxRowPool[i];
+      if (i >= lockSlotCount) {
+        row.root.classList.add('hidden');
+        continue;
+      }
+      row.root.classList.remove('hidden');
+      const st = snap.lockboxItems[i];
+      if (!st) {
+        row.emptySpan.classList.remove('hidden');
+        row.filledWrap.classList.add('hidden');
+      } else {
+        const def = LOOT_ITEMS[st.itemId];
+        row.emptySpan.classList.add('hidden');
+        row.filledWrap.classList.remove('hidden');
+        row.nameSpan.className = `rarity-${def?.rarity ?? 'common'}`;
+        row.nameSpan.textContent = `🔒 ${def?.name ?? st.itemId}`;
+        row.qtySpan.textContent = ` ×${st.qty}`;
+        row.craftTag.classList.toggle('hidden', !def?.craftMaterial);
+        row.metaDiv.textContent = `${def?.value ?? 0} SC · PRESERVED ON KIA`;
+      }
+    }
+
+    // 3. Update pre-built Field Fabrication recipe cards
+    const craftableSet = new Set<FieldCraftRecipeId>(craftableIds);
+    if (craftableIds.length > 0) {
+      this.elBagCraftStatus.textContent = `READY: ${craftableIds.length} RECIPE${craftableIds.length > 1 ? 'S' : ''}`;
+      this.elBagCraftStatus.style.color = 'var(--emerald)';
+    } else {
+      this.elBagCraftStatus.textContent = 'SCAVENGE PARTS';
+      this.elBagCraftStatus.style.color = 'var(--text-muted)';
+    }
+
+    for (let i = 0; i < this.craftRowNodes.length; i++) {
+      const node = this.craftRowNodes[i];
+      const rec = node.recipe;
+      const canCraft = craftableSet.has(rec.id);
+      node.root.classList.toggle('craftable', canCraft);
+      node.btnCraft.disabled = !canCraft;
+
+      let ownedOut = 0;
+      if (rec.grantConsumable === 'bandage') ownedOut = snap.bandageCount;
+      else if (rec.grantConsumable === 'med_injector') ownedOut = snap.medkitCount;
+      else if (rec.grantConsumable === 'decoy_flare') ownedOut = snap.flareCount;
+      else if (rec.grantConsumable === 'emp_charge') ownedOut = snap.empCount;
+      else if (rec.grantItem) ownedOut = this.getTotalItemCountForHud(snap, rec.grantItem.itemId);
+      node.haveSpan.textContent = `(HAVE ${ownedOut})`;
+
+      for (let j = 0; j < rec.ingredients.length; j++) {
+        const ing = rec.ingredients[j];
+        const chip = node.ingChips[j];
+        const haveQty = this.getTotalItemCountForHud(snap, ing.itemId);
+        const shortName = CRAFT_INGREDIENT_SHORT[ing.itemId] ?? LOOT_ITEMS[ing.itemId]?.name ?? ing.itemId;
+        chip.textContent = `${haveQty}/${ing.qty} ${shortName}`;
+        chip.classList.toggle('ready', haveQty >= ing.qty);
+      }
+    }
   }
 
   private updateWorldMarkers(snap: RaidHudSnapshot): void {
@@ -2400,6 +3207,50 @@ export class RaidHUD {
     ctx.closePath();
     ctx.fill();
 
+    // Live Player Acoustic Noise Radius Ring (expands on sprint/gunfire, contracts on indoor crouch-sneak)
+    const owRadar = snap as OpenWorldHudSnapshot;
+    const concealment: ConcealmentState =
+      owRadar.concealmentState ??
+      (snap.harvesterBeamLock || snap.harvesterAlertLevel >= 0.55
+        ? 'SPOTTED'
+        : snap.isSprinting && !snap.underRoof
+        ? 'EXPOSED'
+        : snap.underRoof || snap.inCover
+        ? 'HIDDEN'
+        : 'CONCEALED');
+    const hearingM =
+      typeof owRadar.stealthHearingRadiusM === 'number'
+        ? owRadar.stealthHearingRadiusM
+        : (owRadar.stealthNoisePct ?? (snap.isSprinting ? 78 : snap.isCrouching ? 10 : 28)) *
+          (snap.underRoof ? 0.52 : 0.85);
+    const noiseRadPx = Math.max(6, Math.min(rMax - 3, hearingM * scale));
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cx, noiseRadPx, 0, Math.PI * 2);
+    ctx.fillStyle =
+      concealment === 'SPOTTED'
+        ? 'rgba(255, 68, 56, 0.11)'
+        : concealment === 'EXPOSED'
+        ? 'rgba(244, 173, 84, 0.09)'
+        : concealment === 'CONCEALED'
+        ? 'rgba(79, 200, 240, 0.06)'
+        : 'rgba(56, 201, 122, 0.05)';
+    ctx.fill();
+    ctx.setLineDash([4, 3]);
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle =
+      concealment === 'SPOTTED'
+        ? 'rgba(255, 82, 70, 0.86)'
+        : concealment === 'EXPOSED'
+        ? 'rgba(244, 173, 84, 0.74)'
+        : concealment === 'CONCEALED'
+        ? 'rgba(79, 200, 240, 0.54)'
+        : 'rgba(56, 201, 122, 0.48)';
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+
     // Radar blips
     for (const b of snap.radarBlips) {
       if (b.type === 'waypoint') continue;
@@ -2496,6 +3347,48 @@ export class RaidHUD {
     if (exploreTxt !== this.prev.mapExploreKey) {
       this.prev.mapExploreKey = exploreTxt;
       this.elMapExploreTxt.textContent = exploreTxt;
+    }
+
+    // Optional Sandbox Contracts 3-Item Side-Panel Checklist (dirty-checked, zero innerHTML)
+    const optContracts = this.getResolvedOptionalContracts(snap);
+    let mapContractsKey = '';
+    for (let i = 0; i < optContracts.length; i++) {
+      const c = optContracts[i];
+      mapContractsKey += `${c.id}:${c.current}/${c.target}:${c.completed ? 1 : 0};`;
+    }
+    if (mapContractsKey !== this.prev.mapContractsKey) {
+      this.prev.mapContractsKey = mapContractsKey;
+      if (optContracts.length === 0) {
+        this.elMapContractsBox.classList.add('hidden');
+      } else {
+        this.elMapContractsBox.classList.remove('hidden');
+        let doneCnt = 0;
+        let earnedSc = 0;
+        for (let i = 0; i < optContracts.length; i++) {
+          if (optContracts[i].completed) {
+            doneCnt++;
+            earnedSc += optContracts[i].bonusScrip;
+          }
+        }
+        this.elMapContractsCnt.textContent =
+          earnedSc > 0 ? `${doneCnt}/${optContracts.length} · +${earnedSc} SC` : `${doneCnt}/${optContracts.length}`;
+        this.elMapContractsCnt.style.color =
+          doneCnt >= optContracts.length ? 'var(--emerald)' : 'var(--amber-bright)';
+
+        for (let i = 0; i < CONTRACT_POOL_SIZE; i++) {
+          const row = this.optMapRows[i];
+          if (i >= optContracts.length) {
+            row.root.classList.add('hidden');
+            continue;
+          }
+          const c = optContracts[i];
+          row.root.classList.remove('hidden');
+          row.root.classList.toggle('done', c.completed);
+          row.lbl.textContent = `${c.completed ? '✓' : '○'} ${c.label}`;
+          row.lbl.title = c.label;
+          row.meta.textContent = `${Math.min(c.current, c.target)}/${c.target} +${c.bonusScrip}SC`;
+        }
+      }
     }
 
     // Waypoint status readout (dirty-checked)
@@ -2658,6 +3551,7 @@ export class RaidHUD {
       const bw = b.w * mScale;
       const bd = b.d * mScale;
       const maxDim = Math.max(bw, bd);
+      const minDim = Math.min(bw, bd);
       if (x + maxDim < -12 || x - maxDim > size + 12 || y + maxDim < -12 || y - maxDim > size + 12) {
         continue;
       }
@@ -2667,20 +3561,20 @@ export class RaidHUD {
       if (b.rotY) ctx.rotate(-b.rotY);
       ctx.fillStyle = catStyle ? catStyle.fill : 'rgba(54, 132, 158, 0.4)';
       ctx.strokeStyle = catStyle ? catStyle.stroke : 'rgba(107, 226, 255, 0.88)';
-      ctx.lineWidth = isLocal ? 2.2 : 1.8;
+      ctx.lineWidth = isLocal ? 2.2 : 1.7;
       ctx.fillRect(-bw * 0.5, -bd * 0.5, bw, bd);
       ctx.strokeRect(-bw * 0.5, -bd * 0.5, bw, bd);
 
-      // Subtle inner floor cutout in 2x LOCAL mode so enterable footprints read clearly
-      if (isLocal && bw >= 12 && bd >= 12) {
+      // Subtle inner floor cutout in 2x LOCAL mode so enterable footprints (bodega, motel, triage tent, house) read clearly
+      if (isLocal && bw >= 11 && bd >= 11) {
         ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
         ctx.lineWidth = 1;
-        ctx.strokeRect(-bw * 0.5 + 3, -bd * 0.5 + 3, bw - 6, bd - 6);
+        ctx.strokeRect(-bw * 0.5 + 2.5, -bd * 0.5 + 2.5, bw - 5, bd - 5);
       }
       ctx.restore();
 
-      // Collect enterable building micro-labels in 2x LOCAL mode to draw AFTER sortedBlips (shelter triangles)
-      if (isLocal && b.label && bw >= 20 && bd >= 14) {
+      // Collect enterable building micro-labels in 2x LOCAL mode (rotation-invariant check for bodegas, motels & triage tents)
+      if (isLocal && b.label && maxDim >= 18 && minDim >= 11) {
         const rot = b.rotY || 0;
         const visHalfH = (bw * Math.abs(Math.sin(rot)) + bd * Math.abs(Math.cos(rot))) * 0.5;
         const prio =
@@ -2731,10 +3625,10 @@ export class RaidHUD {
       ctx.font = isDiscovered
         ? isLocal
           ? '700 13.5px "IBM Plex Mono", monospace'
-          : '700 12.5px "IBM Plex Mono", monospace'
+          : '700 12px "IBM Plex Mono", monospace'
         : isLocal
         ? '600 12.5px "IBM Plex Mono", monospace'
-        : '600 11.5px "IBM Plex Mono", monospace';
+        : '600 11px "IBM Plex Mono", monospace';
 
       const pipPad = isDiscovered ? 12 : 4;
       const tw = ctx.measureText(text).width + pipPad + 10;
@@ -2882,28 +3776,21 @@ export class RaidHUD {
       }
 
       if (b.type === 'shelter') {
-        if (isLocal) {
-          // Compact 9px roof-shelter triangle inside footprint so 2x building labels never collide
-          avoidBlips.push({ x, y, r: 6.5 });
-          ctx.fillStyle = col;
-          ctx.beginPath();
-          ctx.moveTo(x, y - 4.5);
-          ctx.lineTo(x + 4.5, y + 3.5);
-          ctx.lineTo(x - 4.5, y + 3.5);
-          ctx.closePath();
-          ctx.fill();
-          ctx.strokeStyle = 'rgba(6, 10, 16, 0.88)';
-          ctx.lineWidth = 1.4;
-          ctx.stroke();
-          continue;
-        }
+        // Compact crisp roof-shelter pip inside footprint so dense 1x/2x bodega/motel/triage footprints & labels stay collision-free
+        if (isLocal) avoidBlips.push({ x, y, r: 6 });
+        const triTop = isLocal ? 4.4 : 4.8;
+        const triBot = isLocal ? 3.4 : 3.8;
+        const triHalfW = isLocal ? 4.4 : 4.8;
         ctx.fillStyle = col;
         ctx.beginPath();
-        ctx.moveTo(x, y - 7.5);
-        ctx.lineTo(x + 7.5, y + 5.5);
-        ctx.lineTo(x - 7.5, y + 5.5);
+        ctx.moveTo(x, y - triTop);
+        ctx.lineTo(x + triHalfW, y + triBot);
+        ctx.lineTo(x - triHalfW, y + triBot);
         ctx.closePath();
         ctx.fill();
+        ctx.strokeStyle = 'rgba(6, 10, 16, 0.88)';
+        ctx.lineWidth = 1.3;
+        ctx.stroke();
         continue;
       }
 
@@ -2982,14 +3869,19 @@ export class RaidHUD {
         const lx = Math.max(halfW + 6, Math.min(size - halfW - 6, item.x));
         if (Math.abs(lx - item.x) > 24) continue;
 
-        // Primary: cleanly below building footprint; fallback: above building footprint
-        const belowY = item.y + item.visHalfH + 8;
-        const aboveY = item.y - item.visHalfH - 8;
+        // Primary: cleanly below building footprint; fallbacks: above or further clear offset
+        const candidatesY = [
+          item.y + item.visHalfH + 8,
+          item.y - item.visHalfH - 8,
+          item.y + item.visHalfH + 21,
+          item.y - item.visHalfH - 21,
+        ];
         let ly: number | null = null;
-        if (!collides(lx, belowY, halfW)) {
-          ly = belowY;
-        } else if (!collides(lx, aboveY, halfW)) {
-          ly = aboveY;
+        for (let cIdx = 0; cIdx < candidatesY.length; cIdx++) {
+          if (!collides(lx, candidatesY[cIdx], halfW)) {
+            ly = candidatesY[cIdx];
+            break;
+          }
         }
         if (ly === null) continue;
 

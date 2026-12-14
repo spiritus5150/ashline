@@ -701,7 +701,7 @@ export class WeatherFX {
     this.ashMesh.instanceMatrix.needsUpdate = true;
 
     // --- 4. Update instanced fire tongues & rising dark ash smoke plumes (2 draw calls total) ---
-    const fireMaxDistSq = 250 * 250;
+    const fireMaxDistSq = 320 * 320;
     if (this.fireParticles.length > 0) {
       for (let i = 0; i < this.fireParticles.length; i++) {
         const fp = this.fireParticles[i];

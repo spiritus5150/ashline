@@ -25,6 +25,14 @@ const POI_SHORT: Record<string, string> = {
   extract: 'EXFIL',
 };
 
+const CHAPTER_ARC_LABELS: Record<ChapterId, string> = {
+  prologue: 'PROLOGUE: OUTSKIRTS',
+  ch1: 'CH. I: PERIMETER',
+  ch2: 'CH. II: INDUSTRIAL RING',
+  ch3: 'CH. III: DOWNTOWN',
+  ch4: 'CH. IV: GROUND ZERO',
+};
+
 export class ShelterHubUI {
   readonly el: HTMLDivElement;
   private activeTab: HubTab = 'deploy';
@@ -124,6 +132,10 @@ export class ShelterHubUI {
       const sel = CHAPTERS[this.selectedChapter];
       const primName = save.loadout.primary ? WEAPONS[save.loadout.primary].name : 'NONE (Sidearm Only)';
       const armorDef = ARMOR_TIERS[save.loadout.armorTier] ?? ARMOR_TIERS[0];
+      const isParka = save.loadout.armorTier === 0 || armorDef.maxArmor <= 0;
+      const armorDeployTxt = isParka
+        ? '<span style="color:var(--amber-bright);">PARKA (0 ARMOR) — SCAVENGE OR BUY RIG</span>'
+        : `${armorDef.name} (${armorDef.maxArmor} ARM)`;
       const canBlackout = save.completedChapters.includes('ch1') || save.completedChapters.includes('ch2');
       const lockboxUsed = save.loadout.lockbox.filter(Boolean).length;
       const lockboxCap = saveManager.getLockboxCapacity();
@@ -135,6 +147,7 @@ export class ShelterHubUI {
         const done = save.completedChapters.includes(cid);
         const districts = ch.neighborhoodCount ?? ch.pois.length;
         const enterableShort = ch.enterableCount ? ` · ${ch.enterableCount} BLDGS` : '';
+        const arcLabel = CHAPTER_ARC_LABELS[cid] ?? ch.numberLabel;
         const tags: string[] = [];
         if (ch.hasThermalSweep) tags.push('SWEEP');
         if (ch.hasSupplyDrop) tags.push('DROP');
@@ -143,10 +156,10 @@ export class ShelterHubUI {
           <div class="chapter-card ${cid === this.selectedChapter ? 'selected' : ''} ${unlocked ? '' : 'locked'}" data-ch="${cid}">
             <div class="chapter-thumb" style="background-image:url('${ch.artPath}')"></div>
             <div class="chapter-info">
-              <div class="mono" style="font-size:9px; color:${done ? 'var(--emerald)' : 'var(--amber-bright)'};">
-                ${ch.numberLabel} ${done ? '✓' : unlocked ? '' : '🔒'}
+              <div class="mono" style="font-size:8.8px; font-weight:700; color:${done ? 'var(--emerald)' : 'var(--amber-bright)'}; letter-spacing:0.04em;">
+                ${arcLabel} ${done ? '✓' : unlocked ? '' : '🔒'}
               </div>
-              <div style="font-family:var(--font-display); font-size:14px; letter-spacing:0.06em; line-height:1.15;">${ch.title}</div>
+              <div style="font-family:var(--font-display); font-size:13.5px; letter-spacing:0.05em; line-height:1.15;">${ch.title}</div>
               <div class="mono" style="font-size:8.8px; color:var(--cyan); opacity:0.92; white-space:nowrap;">
                 ${ch.mapSize}×${ch.mapSize}m · ${districts} DIST${enterableShort}
               </div>
@@ -168,6 +181,8 @@ export class ShelterHubUI {
       const selDistricts = sel.neighborhoodCount ?? sel.pois.length;
       const selEnterable = sel.enterableCount ? ` · ${sel.enterableCount} ENTERABLE BUILDINGS` : '';
       const selScaleTelemetry = `${sel.mapSize}×${sel.mapSize}m · ${selDistricts} DISTRICTS${selEnterable}`;
+      const selOptList = sel.optionalObjectives ?? [];
+      const selOptBonus = selOptList.reduce((acc, o) => acc + o.bonusScrip, 0);
 
       const poiTags = sel.pois
         .map(
@@ -181,6 +196,9 @@ export class ShelterHubUI {
       if (sel.hasSupplyDrop) hazardPills.push('<span class="badge-chip event">★ SUPPLY DROPS</span>');
       if (sel.bossName) hazardPills.push(`<span class="badge-chip hazard">☠ ${sel.bossName}</span>`);
       if (sel.isTutorial) hazardPills.push('<span class="badge-chip poi-extract">TRAINING PROTECTION</span>');
+      if (selOptList.length > 0) {
+        hazardPills.push(`<span class="badge-chip poi-objective">${selOptList.length} CONTRACTS (+${selOptBonus} SC)</span>`);
+      }
 
       return `
         <div class="deploy-grid">${cards}</div>
@@ -188,14 +206,14 @@ export class ShelterHubUI {
           <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:flex-start; gap:8px;">
             <div style="flex:1; min-width:240px;">
               <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px;">
-                <span class="panel-title">${sel.title} — ${sel.subtitle}</span>
+                <span class="panel-title">${CHAPTER_ARC_LABELS[sel.id]} // ${sel.title}</span>
                 ${hazardPills.join('')}
               </div>
               <div class="mono" style="font-size:10px; color:var(--cyan); margin-top:3px;">
-                OPEN-WORLD SECTOR: ${selScaleTelemetry}
+                OPEN-WORLD SECTOR: ${selScaleTelemetry} · ${sel.subtitle}
               </div>
               <div class="mono" style="font-size:10.5px; color:#c8d4e0; margin-top:3px;">
-                KIT: ${primName} + ${WEAPONS[save.loadout.sidearm].name} | ${armorDef.name} (${armorDef.maxArmor} ARM) | LOCKBOX ${lockboxUsed}/${lockboxCap} | STASH ${stashCount} ITEMS
+                KIT: ${primName} + ${WEAPONS[save.loadout.sidearm].name} | ${armorDeployTxt} | LOCKBOX ${lockboxUsed}/${lockboxCap} | STASH ${stashCount} ITEMS
               </div>
               <div class="mono" style="font-size:10px; color:var(--text-muted); margin-top:2px;">
                 CONSUMABLES: WRAPS ${save.loadout.consumables.bandage} · MED ${save.loadout.consumables.med_injector} · FLARE ${save.loadout.consumables.decoy_flare} · EMP ${save.loadout.consumables.emp_charge}
@@ -231,6 +249,7 @@ export class ShelterHubUI {
             <div class="item-row">
               <div>
                 <span class="rarity-${def?.rarity ?? 'common'}">🔒 ${def?.name ?? st.itemId}</span>
+                ${def?.craftMaterial ? '<span class="craft-mat-tag">CRAFT MAT</span>' : ''}
                 <div class="meta">${def?.usableInRaid === 'keycard' ? 'SILENT CONDUIT / VAULT KEYCARD' : `${def?.value ?? 0} SC · NEVER LOST ON KIA`}</div>
               </div>
               <button class="hud-pill-btn" data-lock-out="${idx}" type="button">TO STASH</button>
@@ -241,15 +260,19 @@ export class ShelterHubUI {
 
       const stashRows =
         save.stash.length === 0
-          ? `<div class="mono" style="font-size:11px; color:var(--text-muted);">Bunker stash empty. Raid surface containers to haul salvage.</div>`
+          ? `<div class="mono" style="font-size:11px; color:var(--text-muted);">Bunker stash empty. Raid surface homes, trunks &amp; cabinets to haul salvage.</div>`
           : save.stash
               .map((s) => {
                 const def = LOOT_ITEMS[s.itemId];
                 const isKey = def?.usableInRaid === 'keycard';
+                const isCraft = Boolean(def?.craftMaterial);
+                const isRation = def?.usableInRaid === 'ration';
                 return `
                   <div class="item-row">
                     <div>
                       <span class="rarity-${def?.rarity ?? 'common'}">${def?.name ?? s.itemId}</span> ×${s.qty}
+                      ${isCraft ? '<span class="craft-mat-tag">CRAFT MAT</span>' : ''}
+                      ${isRation ? '<span class="ration-tag">RATION</span>' : ''}
                       ${isKey ? '<span class="badge-chip poi-extract" style="margin-left:4px;">KEYCARD</span>' : ''}
                       <div class="meta">${def?.value ?? 0} SC each · ${def?.weight ?? 0.5} kg</div>
                     </div>
@@ -280,6 +303,13 @@ export class ShelterHubUI {
         .join('');
 
       const armorSummary = ARMOR_TIERS[save.loadout.armorTier] ?? ARMOR_TIERS[0];
+      const isParka = save.loadout.armorTier === 0 || armorSummary.maxArmor <= 0;
+      const ownedPaidRigs = save.ownedArmorTiers.filter((t) => t > 0);
+      const armorActionHtml = isParka
+        ? ownedPaidRigs.length > 0
+          ? `<button class="hud-pill-btn accent-cyan" data-buy-arm="${ownedPaidRigs[ownedPaidRigs.length - 1]}" type="button">EQUIP T${ownedPaidRigs[ownedPaidRigs.length - 1]}</button>`
+          : `<button class="hud-pill-btn accent-amber" data-tab="quartermaster" type="button">BUY RIG</button>`
+        : `<span class="mono" style="font-size:10px; color:var(--cyan);">TIER ${armorSummary.tier}</span>`;
 
       return `
         <div class="hub-split">
@@ -293,12 +323,23 @@ export class ShelterHubUI {
               <div><strong>${WEAPONS.m9s.name}</strong><div class="meta">Permanent Suppressed Backup · 18m Noise</div></div>
               <span class="mono" style="font-size:10px; color:var(--emerald);">SIDEARM</span>
             </div>
-            <div class="item-row">
-              <div><strong>${armorSummary.name}</strong><div class="meta">${armorSummary.maxArmor} Armor · ${Math.round(armorSummary.reduction * 100)}% Mitigation · Owned Tiers: ${save.ownedArmorTiers.filter((t) => t > 0).map((t) => `T${t}`).join(', ') || 'None'}</div></div>
-              <span class="mono" style="font-size:10px; color:var(--cyan);">ARMOR</span>
+            <div class="item-row" style="${isParka ? 'border-color:rgba(244,173,84,0.45);' : ''}">
+              <div>
+                <strong style="${isParka ? 'color:var(--amber-bright);' : ''}">
+                  ${isParka ? 'PARKA (0 ARMOR) — SCAVENGE OR BUY RIG' : armorSummary.name}
+                </strong>
+                <div class="meta">
+                  ${
+                    isParka
+                      ? `Rain-Soaked Parka · 0% Mitigation · Strap Ceramic Plate in-raid or buy Tier 1–3 Rig (Owned: ${ownedPaidRigs.map((t) => `T${t}`).join(', ') || 'None'})`
+                      : `${armorSummary.maxArmor} Armor · ${Math.round(armorSummary.reduction * 100)}% Mitigation · Owned Tiers: ${ownedPaidRigs.map((t) => `T${t}`).join(', ') || 'None'}`
+                  }
+                </div>
+              </div>
+              ${armorActionHtml}
             </div>
             <div class="panel-title" style="margin-top:4px; color:var(--cyan);">TITANIUM SAFE LOCKBOX (${saveManager.getLockboxCapacity()} SLOTS — NEVER LOST ON KIA)</div>
-            <div class="mono" style="font-size:9.5px; color:var(--text-muted);">Bring Metro Conduit Keycards in your Safe for silent hatches, or keep slots open to secure high-value cores mid-raid.</div>
+            <div class="mono" style="font-size:9.5px; color:var(--text-muted);">Bring Metro Conduit Keycards or crafting parts in your Safe, or keep slots open to secure high-value cores mid-raid.</div>
             ${lockboxSlots}
           </div>
           <div class="panel-box">
@@ -336,6 +377,16 @@ export class ShelterHubUI {
         })
         .join('');
 
+      const curArmor = ARMOR_TIERS[save.loadout.armorTier] ?? ARMOR_TIERS[0];
+      const isWearingParka = save.loadout.armorTier === 0 || curArmor.maxArmor <= 0;
+      const parkaNotice = isWearingParka
+        ? `<div class="mono" style="font-size:9.8px; color:var(--amber-bright); background:rgba(82,44,14,0.38); border:1px solid rgba(244,173,84,0.42); padding:5px 8px;">
+             ACTIVE RIG: PARKA (0 ARMOR) — SCAVENGE OR BUY RIG BELOW
+           </div>`
+        : `<div class="mono" style="font-size:9.8px; color:var(--emerald); background:rgba(16,62,38,0.36); border:1px solid rgba(56,201,122,0.38); padding:5px 8px;">
+             ACTIVE RIG: ${curArmor.name.toUpperCase()} (${curArmor.maxArmor} ARMOR · ${Math.round(curArmor.reduction * 100)}% MITIGATION)
+           </div>`;
+
       // P0-12 / P0-14 fix: honor saveManager.ownsArmorTier(tier) — owned tiers re-equip FREE
       const armorShop = ARMOR_TIERS.slice(1)
         .map((a) => {
@@ -346,9 +397,9 @@ export class ShelterHubUI {
             <div class="item-row">
               <div>
                 <strong>${a.name}</strong>
-                <div class="meta">${a.maxArmor} Armor · ${Math.round(a.reduction * 100)}% Mitig. · ${owned ? 'OWNED' : `${cost} SC`}</div>
+                <div class="meta">Tier ${a.tier} · ${a.maxArmor} Armor · ${Math.round(a.reduction * 100)}% Mitig. · ${owned ? 'OWNED' : `${cost} SC`}</div>
               </div>
-              <button class="hud-pill-btn ${worn ? 'accent-emerald' : owned ? 'accent-cyan' : ''}" data-buy-arm="${a.tier}" ${worn ? 'disabled' : ''} type="button">
+              <button class="hud-pill-btn ${worn ? 'accent-emerald' : owned ? 'accent-cyan' : 'accent-amber'}" data-buy-arm="${a.tier}" ${worn ? 'disabled' : ''} type="button">
                 ${worn ? 'WORN' : owned ? 'EQUIP (OWNED)' : `BUY ${cost} SC`}
               </button>
             </div>
@@ -400,6 +451,8 @@ export class ShelterHubUI {
               ${discount < 1 ? '<span class="badge-chip poi-extract">-20% ARMORY DISCOUNT</span>' : ''}
             </div>
             ${wepShop}
+            <div class="panel-title" style="margin-top:4px;">BALLISTIC ARMOR RIGS</div>
+            ${parkaNotice}
             ${armorShop}
           </div>
           <div class="panel-box">
@@ -519,7 +572,7 @@ export class ShelterHubUI {
       const g = saveManager.sellAllNonCraftLoot();
       this.setToast(
         g > 0
-          ? `Liquidated trade goods for +${g} Scrip (preserved Alloys, Cores & Keycards).`
+          ? `Liquidated trade goods for +${g} Scrip (preserved Craft Materials, Rations, Field Supplies & Keycards).`
           : 'No non-crafting trade goods to sell.'
       );
     });

@@ -442,12 +442,14 @@ export class CombatSystem {
         nearestHarv = tp;
       }
     }
+    const roofMuffle = player.underRoof ? (def.id === 'm9s' ? 0.58 : 0.85) : 1.0;
+    const effectiveGunRadius = noiseRadius * roofMuffle;
     for (let i = 0; i < tripods.length; i++) {
       const tp = tripods[i];
       const allowMacro = tp.kind !== 'harvester' || tp === nearestHarv;
-      tp.alertToNoise(player.pos, noiseRadius, def.id === 'm9s' ? 8 : 34, true, allowMacro);
+      tp.alertToNoise(player.pos, effectiveGunRadius, def.id === 'm9s' ? 8 : 34, true, allowMacro);
     }
-    onNoiseEmit?.(player.pos, noiseRadius, 'gun');
+    onNoiseEmit?.(player.pos, effectiveGunRadius, 'gun');
 
     const hitmarkerKind: HitmarkerKind = anyKill
       ? 'kill'

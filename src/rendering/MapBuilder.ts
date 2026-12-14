@@ -5,9 +5,12 @@ import {
   ModelKey,
   PbrMaterialName,
 } from '../core/AssetLoader';
+import { CONTAINER_ARCHETYPE_META } from '../data/items';
 import { rebuildColliderGrid, WorldCollider } from '../gameplay/PhysicsHelper';
 import {
   ChapterDef,
+  ChapterId,
+  ContainerArchetype,
   ItemStack,
   MapBuildingDef,
   MapLayoutData,
@@ -31,6 +34,9 @@ export interface MapLootCrate {
   searched?: boolean;
   isObjective: boolean;
   rarity?: 'common' | 'military' | 'medical' | 'objective';
+  containerKind?: ContainerArchetype;
+  searchDuration?: number;
+  searchNoiseDb?: number;
   logId?: string;
   mesh: THREE.Group;
   lidMesh?: THREE.Object3D | null;
@@ -192,11 +198,18 @@ interface InstancedExtractValveProxy {
   lastRotY: number;
 }
 
-interface InstancedLogOrbProxy {
+interface InstancedLogBeaconProxy {
   rootGroup: THREE.Group;
   ledProxyMat: THREE.MeshStandardMaterial;
   lastEmissiveHex: number;
   lastEmissiveIntensity: number;
+}
+
+interface DeferredContextualProp {
+  crate: MapLootCrate;
+  propKey: ModelKey;
+  rotY: number;
+  tintHex?: number;
 }
 
 function makeRng(seed: number): () => number {
@@ -217,12 +230,16 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
   return t * t * (3 - 2 * t);
 }
 
-function addWhiteVertexColors(geo: THREE.BufferGeometry): void {
+function addWhiteVertexColors(geo: THREE.BufferGeometry, rgb: [number, number, number] = [1, 1, 1]): void {
   if (geo.attributes.color) return;
   const pos = geo.attributes.position;
   if (!pos) return;
   const cols = new Float32Array(pos.count * 3);
-  cols.fill(1.0);
+  for (let i = 0; i < pos.count; i++) {
+    cols[i * 3] = rgb[0];
+    cols[i * 3 + 1] = rgb[1];
+    cols[i * 3 + 2] = rgb[2];
+  }
   geo.setAttribute('color', new THREE.BufferAttribute(cols, 3));
 }
 
@@ -238,12 +255,37 @@ function localToWorld(
   return [ox + lx * c + lz * s, oz - lx * s + lz * c];
 }
 
+function subtractIntervals(
+  start: number,
+  end: number,
+  cuts: Array<[number, number]>,
+  minLen = 0.8
+): Array<[number, number]> {
+  let segs: Array<[number, number]> = [[Math.min(start, end), Math.max(start, end)]];
+  for (let c = 0; c < cuts.length; c++) {
+    const c0 = Math.min(cuts[c][0], cuts[c][1]);
+    const c1 = Math.max(cuts[c][0], cuts[c][1]);
+    const next: Array<[number, number]> = [];
+    for (let i = 0; i < segs.length; i++) {
+      const [s0, s1] = segs[i];
+      if (c1 <= s0 || c0 >= s1) {
+        next.push([s0, s1]);
+      } else {
+        if (c0 - s0 >= minLen) next.push([s0, c0]);
+        if (s1 - c1 >= minLen) next.push([c1, s1]);
+      }
+    }
+    segs = next;
+  }
+  return segs;
+}
+
 /**
- * Deterministic 128x128 sculpted terrain heightfield with bilinear interpolation
- * and optional walkable ramp overlays for 320m-480m open-world chapters.
+ * Deterministic 160x160 sculpted terrain heightfield (1 draw call) with bilinear interpolation
+ * and optional walkable ramp overlays for 380m-520m open-world sandboxes.
  */
 class TerrainHeightfield {
-  readonly segs = 128;
+  readonly segs = 160;
   readonly extent: number;
   readonly heights: Float32Array;
   readonly ramps: WalkableRamp[] = [];
@@ -342,7 +384,6 @@ class TerrainHeightfield {
         const b = a + 1;
         const c = (iz + 1) * n + ix;
         const d = c + 1;
-        // Counter-clockwise upward-facing triangles (+Y normal)
         indices[ptr++] = a;
         indices[ptr++] = c;
         indices[ptr++] = b;
@@ -465,9 +506,9 @@ function mergeTransformedGeometries(
 }
 
 /**
- * Merges ALL static architecture, props, fences, road sign gantries, tinted vehicles/containers
- * (via baked linear vertex-color tinting) & interactive prop bodies by shared PBR material
- * (1 draw call per unique shared material across the entire 320m-480m city!).
+ * Merges ALL static architecture, interstitial props, catenary wires, 3D roads/sidewalks,
+ * contextual containers & interactive prop bodies by shared PBR material
+ * (1 draw call per unique shared material across the entire 380m-520m world!).
  */
 class InstancedPropBatcher {
   private buckets = new Map<ModelKey, BatchEntry[]>();
@@ -522,50 +563,6 @@ class InstancedPropBatcher {
     list.push({ geometry, matrix: matrix.clone(), tint });
   }
 
-  /**
-   * Moves non-animated static meshes from an interactive prop (e.g. Terminal_Body, Hatch_Base, Log base)
-   * into the world's shared per-material merged geometry (0 extra draw calls!).
-   */
-  extractStaticFromGroup(
-    propRoot: THREE.Object3D,
-    shouldKeep: (obj: THREE.Object3D) => boolean
-  ): void {
-    propRoot.updateMatrixWorld(true);
-    const toRemove: THREE.Mesh[] = [];
-
-    const isKeptInAncestry = (obj: THREE.Object3D): boolean => {
-      let cur: THREE.Object3D | null = obj;
-      while (cur && cur !== propRoot) {
-        if (shouldKeep(cur)) return true;
-        cur = cur.parent;
-      }
-      return false;
-    };
-
-    propRoot.traverse((obj) => {
-      if (!(obj as THREE.Mesh).isMesh) return;
-      if (isKeptInAncestry(obj)) return;
-      const m = obj as THREE.Mesh;
-      const mat = Array.isArray(m.material) ? m.material[0] : m.material;
-      if (!mat || !m.geometry) return;
-      let sharedMat: THREE.Material = mat;
-      const matName = (mat.name || '').replace(/\.\d+$/, '');
-      if (matName.startsWith('pbr_')) {
-        try {
-          sharedMat = assetLoader.getSharedMaterial(matName);
-        } catch {
-          sharedMat = mat;
-        }
-      }
-      this.addStaticPart(m.geometry, sharedMat, m.matrixWorld);
-      toRemove.push(m);
-    });
-
-    for (let i = 0; i < toRemove.length; i++) {
-      toRemove[i].parent?.remove(toRemove[i]);
-    }
-  }
-
   finalize(parent: THREE.Group): void {
     const mergeByMat = new Map<
       THREE.Material,
@@ -595,7 +592,11 @@ class InstancedPropBatcher {
         const mat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
         if (!mat) continue;
         const matName = (mat.name ?? '').replace(/\.\d+$/, '');
-        const tintable = matName === 'pbr_painted_chassis' || matName === 'pbr_corrugated';
+        const tintable =
+          matName === 'pbr_painted_chassis' ||
+          matName === 'pbr_corrugated' ||
+          matName === 'pbr_tactical_fabric' ||
+          matName === 'pbr_brick_ruin';
 
         let list = mergeByMat.get(mat);
         if (!list) {
@@ -625,7 +626,8 @@ class InstancedPropBatcher {
 }
 
 /**
- * Lightweight merged geometry builder for road markings decals, raised sidewalks, rail beds, and water sheets.
+ * Lightweight merged geometry builder for 3D asphalt roads, raised concrete sidewalks/curbs/driveways,
+ * lane decals, rail beds, tectonic magma fissures, and water sheets.
  */
 class MergedQuadBuilder {
   private pos: number[] = [];
@@ -644,7 +646,13 @@ class MergedQuadBuilder {
     uv2: [number, number],
     uv3: [number, number],
     normal: [number, number, number] = [0, 1, 0],
-    color: [number, number, number] = [1, 1, 1]
+    color: [number, number, number] = [1, 1, 1],
+    colors4?: [
+      [number, number, number],
+      [number, number, number],
+      [number, number, number],
+      [number, number, number],
+    ]
   ): void {
     const base = this.pos.length / 3;
     const pts = [p0, p1, p2, p3];
@@ -653,19 +661,13 @@ class MergedQuadBuilder {
       this.pos.push(pts[i][0], pts[i][1], pts[i][2]);
       this.norm.push(normal[0], normal[1], normal[2]);
       this.uv.push(uvs[i][0], uvs[i][1]);
-      this.col.push(color[0], color[1], color[2]);
+      const c = colors4 ? colors4[i] : color;
+      this.col.push(c[0], c[1], c[2]);
     }
     this.idx.push(base, base + 1, base + 2, base, base + 2, base + 3);
   }
 
-  addFlatRect(
-    cx: number,
-    cz: number,
-    w: number,
-    d: number,
-    y: number,
-    uvScale = 0.1
-  ): void {
+  addFlatRect(cx: number, cz: number, w: number, d: number, y: number, uvScale = 0.1): void {
     const hx = w * 0.5;
     const hz = d * 0.5;
     this.addQuad(
@@ -680,6 +682,46 @@ class MergedQuadBuilder {
     );
   }
 
+  addWorldAsphaltRect(
+    minX: number,
+    maxX: number,
+    minZ: number,
+    maxZ: number,
+    yOffset: number,
+    uvScale: number,
+    getHeightAt: (x: number, z: number) => number,
+    color: [number, number, number] = [0.88, 0.9, 0.92]
+  ): void {
+    const w = maxX - minX;
+    const d = maxZ - minZ;
+    if (w < 0.2 || d < 0.2) return;
+    const segX = Math.max(1, Math.round(w / 6));
+    const segZ = Math.max(1, Math.round(d / 6));
+    const dx = w / segX;
+    const dz = d / segZ;
+
+    for (let iz = 0; iz < segZ; iz++) {
+      for (let ix = 0; ix < segX; ix++) {
+        const x0 = minX + ix * dx;
+        const x1 = x0 + dx;
+        const z0 = minZ + iz * dz;
+        const z1 = z0 + dz;
+        this.addQuad(
+          [x0, getHeightAt(x0, z0) + yOffset, z0],
+          [x0, getHeightAt(x0, z1) + yOffset, z1],
+          [x1, getHeightAt(x1, z1) + yOffset, z1],
+          [x1, getHeightAt(x1, z0) + yOffset, z0],
+          [x0 * uvScale, z0 * uvScale],
+          [x0 * uvScale, z1 * uvScale],
+          [x1 * uvScale, z1 * uvScale],
+          [x1 * uvScale, z0 * uvScale],
+          [0, 1, 0],
+          color
+        );
+      }
+    }
+  }
+
   addTerrainStrip(
     x0: number,
     z0: number,
@@ -692,7 +734,8 @@ class MergedQuadBuilder {
     yOffset: number,
     getHeightAt: (x: number, z: number) => number,
     segments = 16,
-    vFixed?: [number, number]
+    vFixed?: [number, number],
+    edgeColors?: [[number, number, number], [number, number, number]]
   ): void {
     const dx = x1 - x0;
     const dz = z1 - z0;
@@ -722,16 +765,52 @@ class MergedQuadBuilder {
       const v0 = vFixed ? vFixed[0] + (vFixed[1] - vFixed[0]) * f0 : f0 * len * vRepeatPerMeter;
       const v1 = vFixed ? vFixed[0] + (vFixed[1] - vFixed[0]) * f1 : f1 * len * vRepeatPerMeter;
 
-      this.addQuad(
-        [ax0, getHeightAt(ax0, az0) + yOffset, az0],
-        [ax1, getHeightAt(ax1, az1) + yOffset, az1],
-        [bx1, getHeightAt(bx1, bz1) + yOffset, bz1],
-        [bx0, getHeightAt(bx0, bz0) + yOffset, bz0],
-        [uMin, v0],
-        [uMin, v1],
-        [uMax, v1],
-        [uMax, v0]
-      );
+      if (edgeColors) {
+        const mx0 = cx0;
+        const mz0 = cz0;
+        const mx1 = cx1;
+        const mz1 = cz1;
+        const vMid = (uMin + uMax) * 0.5;
+        const cEdge = edgeColors[0];
+        const cCore = edgeColors[1];
+        this.addQuad(
+          [ax0, getHeightAt(ax0, az0) + yOffset, az0],
+          [ax1, getHeightAt(ax1, az1) + yOffset, az1],
+          [mx1, getHeightAt(mx1, mz1) + yOffset, mz1],
+          [mx0, getHeightAt(mx0, mz0) + yOffset, mz0],
+          [uMin, v0],
+          [uMin, v1],
+          [vMid, v1],
+          [vMid, v0],
+          [0, 1, 0],
+          cCore,
+          [cEdge, cEdge, cCore, cCore]
+        );
+        this.addQuad(
+          [mx0, getHeightAt(mx0, mz0) + yOffset, mz0],
+          [mx1, getHeightAt(mx1, mz1) + yOffset, mz1],
+          [bx1, getHeightAt(bx1, bz1) + yOffset, bz1],
+          [bx0, getHeightAt(bx0, bz0) + yOffset, bz0],
+          [vMid, v0],
+          [vMid, v1],
+          [uMax, v1],
+          [uMax, v0],
+          [0, 1, 0],
+          cCore,
+          [cCore, cCore, cEdge, cEdge]
+        );
+      } else {
+        this.addQuad(
+          [ax0, getHeightAt(ax0, az0) + yOffset, az0],
+          [ax1, getHeightAt(ax1, az1) + yOffset, az1],
+          [bx1, getHeightAt(bx1, bz1) + yOffset, bz1],
+          [bx0, getHeightAt(bx0, bz0) + yOffset, bz0],
+          [uMin, v0],
+          [uMin, v1],
+          [uMax, v1],
+          [uMax, v0]
+        );
+      }
     }
   }
 
@@ -743,12 +822,13 @@ class MergedQuadBuilder {
     slabHeight: number,
     uvScale: number,
     getHeightAt: (x: number, z: number) => number,
-    color: [number, number, number] = [0.92, 0.93, 0.95]
+    color: [number, number, number] = [0.91, 0.92, 0.94]
   ): void {
+    if (w < 0.25 || d < 0.25) return;
     const hx = w * 0.5;
     const hz = d * 0.5;
-    const segX = Math.max(1, Math.round(w / 10));
-    const segZ = Math.max(1, Math.round(d / 10));
+    const segX = Math.max(1, Math.round(w / 8));
+    const segZ = Math.max(1, Math.round(d / 8));
     const dx = w / segX;
     const dz = d / segZ;
 
@@ -811,6 +891,53 @@ class MergedQuadBuilder {
     addEdge(cx - hx, cz - hz, cx - hx, cz + hz, [-1, 0, 0], segZ);
   }
 
+  addLocalSlab(
+    ox: number,
+    oz: number,
+    rotY: number,
+    lx0: number,
+    lx1: number,
+    lz0: number,
+    lz1: number,
+    slabHeight: number,
+    uvScale: number,
+    getHeightAt: (x: number, z: number) => number,
+    color: [number, number, number] = [0.87, 0.88, 0.9]
+  ): void {
+    const w = lx1 - lx0;
+    const d = lz1 - lz0;
+    if (w < 0.2 || d < 0.2) return;
+    const segX = Math.max(1, Math.round(w / 5));
+    const segZ = Math.max(1, Math.round(d / 5));
+    const dx = w / segX;
+    const dz = d / segZ;
+
+    for (let iz = 0; iz < segZ; iz++) {
+      for (let ix = 0; ix < segX; ix++) {
+        const a0 = lx0 + ix * dx;
+        const a1 = a0 + dx;
+        const b0 = lz0 + iz * dz;
+        const b1 = b0 + dz;
+        const [wx00, wz00] = localToWorld(ox, oz, rotY, a0, b0);
+        const [wx01, wz01] = localToWorld(ox, oz, rotY, a0, b1);
+        const [wx11, wz11] = localToWorld(ox, oz, rotY, a1, b1);
+        const [wx10, wz10] = localToWorld(ox, oz, rotY, a1, b0);
+        this.addQuad(
+          [wx00, getHeightAt(wx00, wz00) + slabHeight, wz00],
+          [wx01, getHeightAt(wx01, wz01) + slabHeight, wz01],
+          [wx11, getHeightAt(wx11, wz11) + slabHeight, wz11],
+          [wx10, getHeightAt(wx10, wz10) + slabHeight, wz10],
+          [wx00 * uvScale, wz00 * uvScale],
+          [wx01 * uvScale, wz01 * uvScale],
+          [wx11 * uvScale, wz11 * uvScale],
+          [wx10 * uvScale, wz10 * uvScale],
+          [0, 1, 0],
+          color
+        );
+      }
+    }
+  }
+
   build(): THREE.BufferGeometry | null {
     if (this.pos.length === 0) return null;
     const geo = new THREE.BufferGeometry();
@@ -824,13 +951,351 @@ class MergedQuadBuilder {
   }
 }
 
+/**
+ * Procedural 3-sided prism sagging catenary overhead powerline builder.
+ * Merges straight into shared `pbr_dark_alloy` at 0 extra WebGL draw calls!
+ */
+class CatenaryCableBuilder {
+  private pos: number[] = [];
+  private norm: number[] = [];
+  private uv: number[] = [];
+  private col: number[] = [];
+  private idx: number[] = [];
+
+  addSpan(
+    ax: number,
+    ay: number,
+    az: number,
+    bx: number,
+    by: number,
+    bz: number,
+    sagMeters: number,
+    radius = 0.026,
+    segments = 6
+  ): void {
+    const dx = bx - ax;
+    const dz = bz - az;
+    const hLen = Math.hypot(dx, dz);
+    if (hLen < 0.5) return;
+
+    // Orthonormal cross-section basis around wire tangent
+    const rx = -dz / hLen;
+    const rz = dx / hLen;
+    const ringAngles = [0, (Math.PI * 2) / 3, (Math.PI * 4) / 3];
+    const baseVert = this.pos.length / 3;
+
+    for (let s = 0; s <= segments; s++) {
+      const u = s / segments;
+      const px = ax + dx * u;
+      const pz = az + dz * u;
+      const py = ay + (by - ay) * u - 4 * sagMeters * u * (1 - u);
+
+      for (let k = 0; k < 3; k++) {
+        const ang = ringAngles[k];
+        const ca = Math.cos(ang);
+        const sa = Math.sin(ang);
+        const nx = rx * ca;
+        const ny = sa;
+        const nz = rz * ca;
+        this.pos.push(px + nx * radius, py + ny * radius, pz + nz * radius);
+        this.norm.push(nx, ny, nz);
+        this.uv.push(u * hLen * 0.25, k / 3);
+        this.col.push(0.54, 0.57, 0.62);
+      }
+    }
+
+    for (let s = 0; s < segments; s++) {
+      const r0 = baseVert + s * 3;
+      const r1 = r0 + 3;
+      for (let k = 0; k < 3; k++) {
+        const kNext = (k + 1) % 3;
+        const a = r0 + k;
+        const b = r1 + k;
+        const c = r1 + kNext;
+        const d = r0 + kNext;
+        this.idx.push(a, b, c, a, c, d);
+      }
+    }
+  }
+
+  build(): THREE.BufferGeometry | null {
+    if (this.pos.length === 0) return null;
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(this.pos, 3));
+    geo.setAttribute('normal', new THREE.Float32BufferAttribute(this.norm, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(this.uv, 2));
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(this.col, 3));
+    geo.setIndex(this.idx);
+    geo.computeBoundingSphere();
+    return geo;
+  }
+}
+
+interface RoadAxisSpec {
+  coord: number;
+  start: number;
+  end: number;
+  width: number;
+  kind: NonNullable<MapRoadDef['kind']>;
+  withSidewalks: boolean;
+  swWidth: number;
+  withMarkings: boolean;
+}
+
+/**
+ * Generates non-overlapping 3D asphalt roads, clipped raised concrete sidewalks & curbs,
+ * and road lane/crosswalk decals for EVERY primary and secondary street (ZERO Z-fighting!).
+ */
+class RoadNetworkBuilder {
+  private nsRoads: RoadAxisSpec[] = [];
+  private ewRoads: RoadAxisSpec[] = [];
+
+  addNS(
+    x: number,
+    z0: number,
+    z1: number,
+    width: number,
+    kind: NonNullable<MapRoadDef['kind']> = 'street',
+    withSidewalks = true,
+    swWidth = 2.4,
+    withMarkings = true
+  ): void {
+    this.nsRoads.push({
+      coord: x,
+      start: Math.min(z0, z1),
+      end: Math.max(z0, z1),
+      width,
+      kind,
+      withSidewalks,
+      swWidth,
+      withMarkings,
+    });
+  }
+
+  addEW(
+    z: number,
+    x0: number,
+    x1: number,
+    width: number,
+    kind: NonNullable<MapRoadDef['kind']> = 'street',
+    withSidewalks = true,
+    swWidth = 2.4,
+    withMarkings = true
+  ): void {
+    this.ewRoads.push({
+      coord: z,
+      start: Math.min(x0, x1),
+      end: Math.max(x0, x1),
+      width,
+      kind,
+      withSidewalks,
+      swWidth,
+      withMarkings,
+    });
+  }
+
+  emit(
+    roadsOut: MapRoadDef[],
+    asphaltBuilder: MergedQuadBuilder,
+    sidewalkBuilder: MergedQuadBuilder,
+    decalBuilder: MergedQuadBuilder,
+    getHeightAt: (x: number, z: number) => number
+  ): void {
+    const roadY = 0.036;
+    const decalY = 0.068;
+    const curbH = 0.145;
+
+    // 1. N-S Roads (continuous asphalt along Z; decals & sidewalks split cleanly at E-W intersections)
+    for (const ns of this.nsRoads) {
+      const len = ns.end - ns.start;
+      const midZ = (ns.start + ns.end) * 0.5;
+      roadsOut.push({ x: ns.coord, z: midZ, w: ns.width, d: len, kind: ns.kind });
+
+      asphaltBuilder.addWorldAsphaltRect(
+        ns.coord - ns.width * 0.5,
+        ns.coord + ns.width * 0.5,
+        ns.start,
+        ns.end,
+        roadY,
+        0.22,
+        getHeightAt
+      );
+
+      const ewCuts: Array<[number, number]> = [];
+      for (const ew of this.ewRoads) {
+        if (ns.coord >= ew.start - ns.width && ns.coord <= ew.end + ns.width) {
+          ewCuts.push([ew.coord - ew.width * 0.5 - 0.15, ew.coord + ew.width * 0.5 + 0.15]);
+        }
+      }
+
+      if (ns.withMarkings) {
+        const markSegs = subtractIntervals(ns.start + 2, ns.end - 2, ewCuts, 4.0);
+        for (const [s0, s1] of markSegs) {
+          const steps = Math.max(2, Math.round((s1 - s0) / 8));
+          decalBuilder.addTerrainStrip(
+            ns.coord,
+            s0,
+            ns.coord,
+            s1,
+            ns.kind === 'highway' ? 0.68 : 0.48,
+            0.0,
+            0.25,
+            0.24,
+            decalY,
+            getHeightAt,
+            steps
+          );
+          if (ns.width >= 22) {
+            const laneOff = ns.width * 0.24;
+            decalBuilder.addTerrainStrip(
+              ns.coord - laneOff,
+              s0,
+              ns.coord - laneOff,
+              s1,
+              0.42,
+              0.25,
+              0.5,
+              0.16,
+              decalY,
+              getHeightAt,
+              steps
+            );
+            decalBuilder.addTerrainStrip(
+              ns.coord + laneOff,
+              s0,
+              ns.coord + laneOff,
+              s1,
+              0.42,
+              0.25,
+              0.5,
+              0.16,
+              decalY,
+              getHeightAt,
+              steps
+            );
+          }
+        }
+      }
+
+      if (ns.withSidewalks && ns.swWidth > 0.3) {
+        const swSegs = subtractIntervals(ns.start, ns.end, ewCuts, 2.5);
+        const offX = ns.width * 0.5 + ns.swWidth * 0.5;
+        for (const [s0, s1] of swSegs) {
+          const scz = (s0 + s1) * 0.5;
+          const sd = s1 - s0;
+          sidewalkBuilder.addSlab(ns.coord - offX, scz, ns.swWidth, sd, curbH, 0.24, getHeightAt);
+          sidewalkBuilder.addSlab(ns.coord + offX, scz, ns.swWidth, sd, curbH, 0.24, getHeightAt);
+        }
+      }
+    }
+
+    // 2. E-W Roads (asphalt, sidewalks & decals split cleanly around N-S roads so ZERO quads overlap!)
+    for (const ew of this.ewRoads) {
+      const len = ew.end - ew.start;
+      const midX = (ew.start + ew.end) * 0.5;
+      roadsOut.push({ x: midX, z: ew.coord, w: len, d: ew.width, kind: ew.kind });
+
+      const nsRoadCuts: Array<[number, number]> = [];
+      const nsSwCuts: Array<[number, number]> = [];
+      for (const ns of this.nsRoads) {
+        if (ew.coord >= ns.start - ew.width && ew.coord <= ns.end + ew.width) {
+          nsRoadCuts.push([ns.coord - ns.width * 0.5, ns.coord + ns.width * 0.5]);
+          const extra = ns.withSidewalks ? ns.swWidth + 0.12 : 0.12;
+          nsSwCuts.push([ns.coord - ns.width * 0.5 - extra, ns.coord + ns.width * 0.5 + extra]);
+
+          // Stamp crosswalk zebra bars at major street intersections
+          if (ew.withMarkings && ns.withMarkings && (ns.width >= 14 || ew.width >= 14)) {
+            const cwHalf = Math.min(ns.width * 0.42, 9.5);
+            const zCross = ew.coord + (ew.coord >= 0 ? ew.width * 0.5 + 1.6 : -(ew.width * 0.5 + 1.6));
+            if (zCross > ns.start + 3 && zCross < ns.end - 3) {
+              decalBuilder.addTerrainStrip(
+                ns.coord - cwHalf,
+                zCross,
+                ns.coord + cwHalf,
+                zCross,
+                2.4,
+                0.75,
+                1.0,
+                0.1,
+                decalY + 0.003,
+                getHeightAt,
+                4,
+                [0.5, 1.0]
+              );
+            }
+          }
+        }
+      }
+
+      const asphaltSegs = subtractIntervals(ew.start, ew.end, nsRoadCuts, 0.5);
+      for (const [x0, x1] of asphaltSegs) {
+        asphaltBuilder.addWorldAsphaltRect(
+          x0,
+          x1,
+          ew.coord - ew.width * 0.5,
+          ew.coord + ew.width * 0.5,
+          roadY,
+          0.22,
+          getHeightAt
+        );
+      }
+
+      if (ew.withMarkings) {
+        const markSegs = subtractIntervals(ew.start + 2, ew.end - 2, nsSwCuts, 4.0);
+        for (const [x0, x1] of markSegs) {
+          const steps = Math.max(2, Math.round((x1 - x0) / 8));
+          decalBuilder.addTerrainStrip(
+            x0,
+            ew.coord,
+            x1,
+            ew.coord,
+            ew.kind === 'highway' ? 0.65 : 0.46,
+            0.0,
+            0.25,
+            0.24,
+            decalY,
+            getHeightAt,
+            steps
+          );
+        }
+      }
+
+      if (ew.withSidewalks && ew.swWidth > 0.3) {
+        const swSegs = subtractIntervals(ew.start, ew.end, nsSwCuts, 2.5);
+        const offZ = ew.width * 0.5 + ew.swWidth * 0.5;
+        for (const [x0, x1] of swSegs) {
+          const scx = (x0 + x1) * 0.5;
+          const sw = x1 - x0;
+          sidewalkBuilder.addSlab(scx, ew.coord - offZ, sw, ew.swWidth, curbH, 0.24, getHeightAt);
+          sidewalkBuilder.addSlab(scx, ew.coord + offZ, sw, ew.swWidth, curbH, 0.24, getHeightAt);
+        }
+      }
+    }
+  }
+}
+
 const CAR_TINTS = [0x4c5966, 0x6b3a32, 0x3b483d, 0x69645a, 0x2f353d, 0x5c4f3d];
+const PICKUP_TINTS = [0x3b5368, 0x7a382c, 0x425643, 0x7c7568, 0x343a42, 0x6e563a];
+const VAN_TINTS = [0xd4d9de, 0x3d4e5f, 0x5c4c3c, 0x48564a, 0x6d737a];
+const DUMPSTER_TINTS = [0x2f4d3b, 0x2e4559, 0x5e3d2e, 0x3d4348];
+const HOUSE_BRICK_TINTS = [0xffffff, 0xe8dfd5, 0xd8c8be, 0xcfd6dc, 0xe2d2c2];
+const BODEGA_AWNING_TINTS = [0xb84336, 0x2e6448, 0x34597a, 0x9e6b2e, 0x7a3b48];
+const MOTEL_TINTS = [0xe4d7c8, 0xcfd8de, 0xd9c2b2, 0xd8d2c5];
+const FEMA_TENT_TINTS = [0x6e785c, 0x7d7660, 0x5f6d5e];
 const CONTAINER_TINTS = [0x2a526e, 0x7c3a28, 0x45563b, 0x8a6d2e, 0x515862];
+
+const ARCHETYPE_PROP_KEY: Partial<Record<ContainerArchetype, ModelKey>> = {
+  medicine_cabinet: 'prop_med_cabinet',
+  pantry_rations: 'prop_pantry_shelf',
+  workbench_toolbox: 'prop_toolbox_bench',
+  police_locker: 'prop_police_locker',
+  civilian_duffel: 'prop_civilian_duffel',
+};
 
 function buildDistantSkylineRing(
   half: number,
   rng: () => number,
-  theme: ChapterDef['theme']
+  chapterId: ChapterId
 ): { mesh: THREE.InstancedMesh; geometry: THREE.BufferGeometry; material: THREE.MeshStandardMaterial } {
   const count = 96;
   const geo = new THREE.BoxGeometry(1, 1, 1, 1, 2, 1);
@@ -846,14 +1311,18 @@ function buildDistantSkylineRing(
   }
   geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
 
-  const texSet = assetLoader.getTextureSet(theme === 'cathedral' ? 'gothic_stone' : 'window_facade');
+  const texSet = assetLoader.getTextureSet(
+    chapterId === 'ch3' ? 'gothic_stone' : chapterId === 'prologue' ? 'brick_ruin' : 'window_facade'
+  );
   const tintColor =
-    theme === 'cradle'
+    chapterId === 'ch4'
       ? 0x160f0f
-      : theme === 'cathedral'
+      : chapterId === 'ch3'
       ? 0x15131a
-      : theme === 'depot'
+      : chapterId === 'ch2'
       ? 0x171412
+      : chapterId === 'prologue'
+      ? 0x151d24
       : 0x121820;
 
   const material = new THREE.MeshStandardMaterial({
@@ -875,17 +1344,22 @@ function buildDistantSkylineRing(
   for (let i = 0; i < count; i++) {
     const angle = (i / count) * Math.PI * 2 + (rng() - 0.5) * 0.06;
     const distFrac = rng();
-    const dist = half + 40 + distFrac * 120;
+    const dist = half + 38 + distFrac * 125;
     const tx = Math.cos(angle) * dist;
     const tz = Math.sin(angle) * dist;
-    const w = 14 + rng() * 22;
-    const d = 14 + rng() * 22;
+    const w = chapterId === 'prologue' ? 10 + rng() * 14 : 14 + rng() * 22;
+    const d = chapterId === 'prologue' ? 10 + rng() * 14 : 14 + rng() * 22;
+    // Outskirts-to-Downtown silhouette progression: low suburban roofs/treeline in Ch0 -> towering metropolis in Ch3/Ch4
     const aboveGround =
-      theme === 'cradle'
-        ? 18 + rng() * 32 + distFrac * 16
-        : theme === 'cathedral'
-        ? 22 + rng() * 36 + distFrac * 18
-        : 24 + rng() * 40 + distFrac * 20;
+      chapterId === 'prologue'
+        ? 7 + rng() * 11 + distFrac * 8
+        : chapterId === 'ch1'
+        ? 12 + rng() * 20 + distFrac * 14
+        : chapterId === 'ch2'
+        ? 16 + rng() * 26 + distFrac * 16
+        : chapterId === 'ch3'
+        ? 26 + rng() * 44 + distFrac * 22
+        : 22 + rng() * 38 + distFrac * 18;
     const h = 18 + aboveGround;
 
     dummy.position.set(tx, -18, tz);
@@ -919,7 +1393,6 @@ function isPositionBlockedByColliders(
     const c = colliders[i];
     const cMinY = c.minY ?? 0;
     const cMaxY = c.maxY ?? c.height;
-    // Overhead roofs/decks/arches do NOT block ground placement!
     if (cMinY >= y + actorHeight) continue;
     if (cMaxY <= y + 0.32) continue;
 
@@ -950,8 +1423,8 @@ function validateAndGroundPosition(
     return pos;
   }
 
-  for (let ring = 1; ring <= 18; ring++) {
-    const r = ring * 0.95;
+  for (let ring = 1; ring <= 22; ring++) {
+    const r = ring * 0.85;
     const dirs = 16;
     for (let k = 0; k < dirs; k++) {
       const ang = (k / dirs) * Math.PI * 2;
@@ -987,8 +1460,7 @@ function buildConnectedPatrolGraph(
 
   for (const spec of nodesSpec) {
     tmp.set(spec.x, getHeightAt(spec.x, spec.z), spec.z);
-    // Keep patrol waypoints cleanly clear of walls/props for 34m Harvesters & 7m Stalkers
-    validateAndGroundPosition(tmp, 2.2, colliders, half, getHeightAt);
+    validateAndGroundPosition(tmp, 2.0, colliders, half, getHeightAt);
     const node: PatrolGraphNode = {
       id: spec.id,
       x: Number(tmp.x.toFixed(2)),
@@ -1015,7 +1487,7 @@ function buildConnectedPatrolGraph(
 
 /**
  * Extracts static Crate_Body submeshes, hinged Crate_Lid merged geometry, and Crate_LED geometry
- * ONCE from `loot_crate.glb` so ALL 20-45+ crates & vaults render in ONLY 2 InstancedMesh draw calls!
+ * ONCE from `loot_crate.glb` so ALL Drop-Team Cases & Vaults render in ONLY 2 InstancedMesh draw calls!
  */
 function extractLootCrateTemplateData(ownedGeometries: THREE.BufferGeometry[]): {
   bodyParts: Array<{ geometry: THREE.BufferGeometry; material: THREE.Material; localMatrix: THREE.Matrix4 }>;
@@ -1034,12 +1506,12 @@ function extractLootCrateTemplateData(ownedGeometries: THREE.BufferGeometry[]): 
     localMatrix: THREE.Matrix4;
   }> = [];
   const lidParts: Array<{ geometry: THREE.BufferGeometry; matrix: THREE.Matrix4 }> = [];
-  let lidPos = new THREE.Vector3(0, 0.38, -0.32);
+  const lidPos = new THREE.Vector3(0, 0.38, -0.32);
   let ledGeo: THREE.BufferGeometry | null = null;
   let ledLocalMatrix = new THREE.Matrix4();
 
   const lidNode = template.getObjectByName('Crate_Lid');
-  let invLid = new THREE.Matrix4();
+  const invLid = new THREE.Matrix4();
   if (lidNode) {
     lidPos.copy(lidNode.position);
     invLid.copy(lidNode.matrixWorld).invert();
@@ -1066,7 +1538,9 @@ function extractLootCrateTemplateData(ownedGeometries: THREE.BufferGeometry[]): 
         : new THREE.Matrix4();
       lidParts.push({ geometry: m.geometry, matrix: lm });
     } else if (obj.name.includes('Crate_LED')) {
-      ledGeo = m.geometry;
+      const clonedLed = m.geometry.clone();
+      ownedGeometries.push(clonedLed);
+      ledGeo = clonedLed;
       ledLocalMatrix = new THREE.Matrix4().multiplyMatrices(invRoot, m.matrixWorld);
     } else {
       const mat = Array.isArray(m.material) ? m.material[0] : m.material;
@@ -1105,10 +1579,6 @@ function extractLootCrateTemplateData(ownedGeometries: THREE.BufferGeometry[]): 
   return { bodyParts, lidPos, lidGeo, ledGeo, ledLocalMatrix };
 }
 
-/**
- * Extracts static Terminal_Body submeshes plus Terminal_Screen & Terminal_LED geometries ONCE
- * from `field_terminal.glb` so ALL terminals render in 2 shared InstancedMesh draw calls (0 material clones!).
- */
 function extractFieldTerminalTemplateData(ownedGeometries: THREE.BufferGeometry[]): {
   bodyParts: Array<{ geometry: THREE.BufferGeometry; material: THREE.Material; localMatrix: THREE.Matrix4 }>;
   screenGeo: THREE.BufferGeometry;
@@ -1136,10 +1606,14 @@ function extractFieldTerminalTemplateData(ownedGeometries: THREE.BufferGeometry[
     if (!m.geometry) return;
 
     if (obj.name.includes('Terminal_Screen')) {
-      screenGeo = m.geometry;
+      const clonedScreen = m.geometry.clone();
+      ownedGeometries.push(clonedScreen);
+      screenGeo = clonedScreen;
       screenLocalMatrix = new THREE.Matrix4().multiplyMatrices(invRoot, m.matrixWorld);
     } else if (obj.name.includes('Terminal_LED')) {
-      ledGeo = m.geometry;
+      const clonedLed = m.geometry.clone();
+      ownedGeometries.push(clonedLed);
+      ledGeo = clonedLed;
       ledLocalMatrix = new THREE.Matrix4().multiplyMatrices(invRoot, m.matrixWorld);
     } else {
       const mat = Array.isArray(m.material) ? m.material[0] : m.material;
@@ -1178,10 +1652,6 @@ function extractFieldTerminalTemplateData(ownedGeometries: THREE.BufferGeometry[
   return { bodyParts, screenGeo, screenLocalMatrix, ledGeo, ledLocalMatrix };
 }
 
-/**
- * Extracts static Hatch_Base/Hatch_Hazard/Beacon_Light submeshes plus rotating Valve_Wheel geometry ONCE
- * from `extraction_hatch.glb` so ALL extraction valves render in ONE InstancedMesh draw call!
- */
 function extractExtractionHatchTemplateData(ownedGeometries: THREE.BufferGeometry[]): {
   bodyParts: Array<{ geometry: THREE.BufferGeometry; material: THREE.Material; localMatrix: THREE.Matrix4 }>;
   valvePos: THREE.Vector3;
@@ -1279,7 +1749,8 @@ export class MapBuilder {
     const instancedLootProxies: InstancedLootProxy[] = [];
     const instancedTerminalProxies: InstancedTerminalProxy[] = [];
     const instancedExtractValveProxies: InstancedExtractValveProxy[] = [];
-    const instancedLogOrbProxies: InstancedLogOrbProxy[] = [];
+    const instancedLogBeaconProxies: InstancedLogBeaconProxy[] = [];
+    const deferredContextualProps: DeferredContextualProp[] = [];
 
     const roads: MapRoadDef[] = [];
     const buildings: MapBuildingDef[] = [];
@@ -1298,165 +1769,155 @@ export class MapBuilder {
     const terminalTpl = extractFieldTerminalTemplateData(ownedGeometries);
     const hatchTpl = extractExtractionHatchTemplateData(ownedGeometries);
 
-    const seedMap: Record<ChapterDef['id'], number> = {
+    const seedMap: Record<ChapterId, number> = {
       prologue: 1019,
       ch1: 2029,
       ch2: 3037,
       ch3: 4049,
       ch4: 5059,
     };
-    const rng = makeRng(seedMap[chapter.id]);
+    const rng = makeRng(seedMap[chapter.id] ?? 1019);
 
     // =========================================================================
-    // 1. SCULPTED 128x128 OPEN-WORLD TERRAIN HEIGHTFIELD PER CHAPTER
-    //    Neighborhood plateaus are gently graded so zero building doors float/sink!
+    // 1. SCULPTED 160x160 OPEN-WORLD TERRAIN HEIGHTFIELD PER CHAPTER (1 Draw Call)
     // =========================================================================
     const buildTerrainFn = (): {
       heightFn: (x: number, z: number) => number;
       colorFn: (x: number, z: number, y: number, out: THREE.Color) => void;
       groundMatName: PbrMaterialName;
     } => {
-      if (chapter.theme === 'overpass') {
-        return {
-          groundMatName: 'pbr_asphalt',
-          heightFn: (x, z) => {
-            const absX = Math.abs(x);
-            let h = 0;
-            if (absX < 15.0) {
-              // 4-lane highway subtle crown
-              h = 0.06 * (1 - absX / 15.0);
-            } else if (x < -15.0) {
-              // West Cedar Row Suburb gentle raised terrace (+0.75m flat suburban plateau!)
-              const rise = smoothstep(-22, -36, x);
-              const subZ = 1 - smoothstep(104, 128, Math.abs(z - 12));
-              h = 0.75 * rise * subZ;
-            } else {
-              // East storm drainage swale between highway & Strip Blvd (x in [18, 30])
-              const ditch =
-                (1 - smoothstep(2, 7.5, Math.abs(x - 24))) *
-                (1 - smoothstep(55, 85, Math.abs(z)));
-              h = -0.95 * ditch;
-              // East Highway Strip & Clinic level +0.45m terrace beyond x > 34
-              const eastRise = smoothstep(29, 34.5, x);
-              h += 0.45 * eastRise;
-            }
-            const edge = Math.max(Math.abs(x), Math.abs(z));
-            h += smoothstep(half - 4, half + 24, edge) * 1.6;
-            return h;
-          },
-          colorFn: (x, z, y, out) => {
-            const absX = Math.abs(x);
-            if (absX < 14.5) {
-              const shoulder = smoothstep(10.0, 14.5, absX);
-              out.setRGB(0.84 - shoulder * 0.14, 0.86 - shoulder * 0.13, 0.89 - shoulder * 0.12);
-            } else if (y < -0.15) {
-              const mud = smoothstep(-0.15, -0.9, y);
-              out.setRGB(0.72 - mud * 0.24, 0.68 - mud * 0.24, 0.62 - mud * 0.22);
-            } else if (x < -30) {
-              // Damp suburban grass-ash & driveway grit
-              out.setRGB(0.68, 0.71, 0.66);
-            } else {
-              out.setRGB(0.78, 0.79, 0.82);
-            }
-            const wreckD = Math.hypot(x, z + 4);
-            if (wreckD < 16) {
-              const s = 1 - smoothstep(2, 16, wreckD);
-              out.multiplyScalar(1 - s * 0.22);
-            }
-          },
-        };
-      }
-
-      if (chapter.theme === 'avenue') {
-        return {
-          groundMatName: 'pbr_asphalt',
-          heightFn: (x, z) => {
-            // Flooded Central Boulevard basin (-0.48m beneath y=-0.18m water sheet)
-            const blvdMask =
-              (1 - smoothstep(13.0, 18.0, Math.abs(x))) *
-              (1 - smoothstep(115, 142, Math.abs(z)));
-            let h = -0.48 * blvdMask;
-            // Flooded West Canal channel along x = -156 for z in [-140, 110]
-            const canalMask =
-              (1 - smoothstep(5.5, 11.0, Math.abs(x + 156))) *
-              (1 - smoothstep(105, 130, Math.abs(z + 15)));
-            h = Math.min(h, -0.44 * canalMask);
-            // Dry raised urban district terraces beyond central boulevard
-            const urbanRaise = smoothstep(18.0, 26.0, Math.abs(x)) * 0.28;
-            h += urbanRaise * (1 - canalMask * 0.9);
-            const edge = Math.max(Math.abs(x), Math.abs(z));
-            h += smoothstep(half - 4, half + 26, edge) * 1.8;
-            return h;
-          },
-          colorFn: (x, z, y, out) => {
-            if (y < -0.18) {
-              out.setRGB(0.54, 0.6, 0.66);
-            } else if (x > 46 && z > -24 && z < 126) {
-              // Mercer Residential Quarter slightly warmer wet masonry/lawn tones
-              out.setRGB(0.76, 0.78, 0.76);
-            } else if (Math.abs(x) > 20) {
-              out.setRGB(0.82, 0.84, 0.86);
-            } else {
-              out.setRGB(0.75, 0.78, 0.82);
-            }
-          },
-        };
-      }
-
-      if (chapter.theme === 'depot') {
+      if (chapter.id === 'prologue') {
+        // Day 47: Oakridge Suburbs (380m) — damp residential lawns, shallow Route 9 drainage swales & level yards
         return {
           groundMatName: 'pbr_ash_earth',
           heightFn: (x, z) => {
-            // Twin sunken freight rail beds at x = -24 and x = +24
-            const railL = 1 - smoothstep(2.6, 6.2, Math.abs(x + 24));
-            const railR = 1 - smoothstep(2.6, 6.2, Math.abs(x - 24));
-            const railZ = 1 - smoothstep(155, 178, Math.abs(z + 10));
+            const absX = Math.abs(x);
+            let h = 0;
+            if (absX < 10.5) {
+              h = 0.04 * (1 - absX / 10.5);
+            } else if (x < -10.5) {
+              // Shallow roadside drainage swale along west Route 9 shoulder (x in [-16, -11])
+              const swaleW = (1 - smoothstep(1.2, 3.8, Math.abs(x + 14))) * (1 - smoothstep(120, 155, Math.abs(z)));
+              // Gentle raised Maple & Cedar residential lawn terrace (+0.38m)
+              const westLawn = smoothstep(-20, -34, x) * (1 - smoothstep(138, 168, Math.abs(z - 10)));
+              h = -0.24 * swaleW + 0.38 * westLawn;
+            } else {
+              const swaleE = (1 - smoothstep(1.2, 3.8, Math.abs(x - 14))) * (1 - smoothstep(120, 155, Math.abs(z)));
+              const eastLawn = smoothstep(20, 34, x) * (1 - smoothstep(138, 168, Math.abs(z - 6)));
+              h = -0.24 * swaleE + 0.28 * eastLawn;
+            }
+            const edge = Math.max(Math.abs(x), Math.abs(z));
+            h += smoothstep(half - 4, half + 26, edge) * 1.65;
+            return h;
+          },
+          colorFn: (x, z, y, out) => {
+            const lawnNoise = Math.sin(x * 0.055) * Math.cos(z * 0.048) * 0.5 + 0.5;
+            if (y < -0.08) {
+              out.setRGB(0.58, 0.57, 0.53);
+            } else if (z < -112) {
+              // Timberline substation gravel & ash
+              out.setRGB(0.68, 0.68, 0.67);
+            } else {
+              // Rain-soaked suburban olive-ash lawns & mud-tracked yards
+              out.setRGB(0.61 + lawnNoise * 0.07, 0.68 + lawnNoise * 0.07, 0.59 + lawnNoise * 0.06);
+            }
+          },
+        };
+      }
+
+      if (chapter.id === 'ch1') {
+        // Ch. I: Greenway Perimeter & Commuter Viaduct (460m)
+        return {
+          groundMatName: 'pbr_ash_earth',
+          heightFn: (x, z) => {
+            // Flooded central freeway underpass basin (-0.46m beneath y=-0.18m water sheet)
+            const fwyMask =
+              (1 - smoothstep(12.5, 17.5, Math.abs(x))) *
+              (1 - smoothstep(115, 138, Math.abs(z + 10)));
+            let h = -0.46 * fwyMask;
+            // Flooded West Outer Canal along x = -168 for z in [-155, 110]
+            const canalMask =
+              (1 - smoothstep(4.5, 9.5, Math.abs(x + 168))) *
+              (1 - smoothstep(120, 145, Math.abs(z + 20)));
+            h = Math.min(h, -0.44 * canalMask);
+            // Dry raised motel/auto-row/FEMA terraces
+            const dryPad = smoothstep(18.5, 28.0, Math.abs(x)) * 0.26;
+            h += dryPad * (1 - canalMask * 0.92);
+            const edge = Math.max(Math.abs(x), Math.abs(z));
+            h += smoothstep(half - 5, half + 26, edge) * 1.85;
+            return h;
+          },
+          colorFn: (x, z, y, out) => {
+            if (y < -0.15) {
+              out.setRGB(0.52, 0.58, 0.63);
+            } else if (z > 120 || (Math.abs(x) > 105 && z > 20)) {
+              // Suburban freeway collar grass-ash berms
+              out.setRGB(0.66, 0.71, 0.65);
+            } else {
+              out.setRGB(0.72, 0.74, 0.76);
+            }
+          },
+        };
+      }
+
+      if (chapter.id === 'ch2') {
+        // Ch. II: Ironworks & Milltown Freight (480m)
+        return {
+          groundMatName: 'pbr_ash_earth',
+          heightFn: (x, z) => {
+            const railL = 1 - smoothstep(2.6, 6.0, Math.abs(x + 24));
+            const railR = 1 - smoothstep(2.6, 6.0, Math.abs(x - 24));
+            const railZ = 1 - smoothstep(170, 195, Math.abs(z + 8));
             let h = -0.42 * Math.max(railL, railR) * railZ;
-            // Millworkers' Housing gentle western hill terrace (+0.85m)
-            const millHill = smoothstep(-52, -70, x) * (1 - smoothstep(95, 132, Math.abs(z - 45)));
-            h += 0.85 * millHill;
-            // Elevated North Freight Foundry pad (+0.65m)
+            // Bricklayers' Rowhouses western terrace (+0.72m)
+            const millHill = smoothstep(-66, -82, x) * (1 - smoothstep(130, 165, Math.abs(z - 42)));
+            h += 0.72 * millHill;
+            // Elevated North Freight Foundries pad (+0.55m)
             const foundryPad =
-              smoothstep(-46, -64, x) * smoothstep(-42, -58, -z) * (1 - smoothstep(145, 170, Math.abs(z + 115)));
-            h += 0.65 * foundryPad;
-            // Outer industrial gravel embankments
+              smoothstep(-52, -70, x) * smoothstep(68, 86, -z) * (1 - smoothstep(195, 222, Math.abs(z)));
+            h += 0.55 * foundryPad;
             const edge = Math.max(Math.abs(x), Math.abs(z));
             h += smoothstep(half - 6, half + 26, edge) * 2.1;
             return h;
           },
-          colorFn: (x, z, y, out) => {
-            const onRail = Math.min(Math.abs(x + 24), Math.abs(x - 24)) < 4.5 && Math.abs(z) < 175;
+          colorFn: (x, z, _y, out) => {
+            const onRail = Math.min(Math.abs(x + 24), Math.abs(x - 24)) < 5.0 && Math.abs(z) < 190;
             if (onRail) {
-              out.setRGB(0.58, 0.53, 0.49);
-            } else if (x < -60 && z > -25) {
-              out.setRGB(0.72, 0.7, 0.64);
-            } else if (y > 0.35 && z < -45) {
-              out.setRGB(0.81, 0.78, 0.75);
+              out.setRGB(0.56, 0.51, 0.47);
+            } else if (x < -72 && z > -55) {
+              out.setRGB(0.7, 0.68, 0.63);
             } else {
-              out.setRGB(0.76, 0.72, 0.68);
+              out.setRGB(0.74, 0.69, 0.64);
             }
           },
         };
       }
 
-      if (chapter.theme === 'cathedral') {
+      if (chapter.id === 'ch3') {
+        // Ch. III: Downtown & Cathedral Ward (500m)
         return {
           groundMatName: 'pbr_ash_earth',
           heightFn: (x, z) => {
-            // Grand terraced Gothic Basilica podium (+0.90m, smooth wide steps on all 4 sides)
+            // Flooded South Midtown Promenade basin (-0.42m beneath y=-0.16m water sheet)
+            const floodBlvd =
+              (1 - smoothstep(11.0, 15.5, Math.abs(x))) *
+              smoothstep(76, 92, z) *
+              (1 - smoothstep(204, 222, z));
+            let h = -0.42 * floodBlvd;
+            // Terraced Gothic Basilica podium (+0.85m)
             const naveX = 1 - smoothstep(20, 30, Math.abs(x));
             const naveZ = 1 - smoothstep(42, 54, Math.abs(z - 10));
-            let h = 0.9 * naveX * naveZ;
+            h += 0.85 * naveX * naveZ;
             // Twin Obsidian Spire Blast Craters at (-44, -6) and (+44, -6)
             const dW = Math.hypot(x + 44, z + 6);
-            h -= 2.0 * (1 - smoothstep(4, 15.5, dW));
-            h += 0.6 * Math.exp(-Math.pow((dW - 17) / 4.5, 2));
+            h -= 1.85 * (1 - smoothstep(4, 15.0, dW));
+            h += 0.52 * Math.exp(-Math.pow((dW - 16.5) / 4.2, 2));
             const dE = Math.hypot(x - 44, z + 6);
-            h -= 2.0 * (1 - smoothstep(4, 15.5, dE));
-            h += 0.6 * Math.exp(-Math.pow((dE - 17) / 4.5, 2));
-            // Gentle elevated Old University Precinct NE terrace (+0.65m)
-            const uniRise = smoothstep(82, 102, x) * smoothstep(-32, -52, z);
-            h += 0.65 * uniRise;
+            h -= 1.85 * (1 - smoothstep(4, 15.0, dE));
+            h += 0.52 * Math.exp(-Math.pow((dE - 16.5) / 4.2, 2));
+            // Old University NE terrace (+0.55m)
+            const uniRise = smoothstep(92, 114, x) * smoothstep(-38, -58, z);
+            h += 0.55 * uniRise;
             const edge = Math.max(Math.abs(x), Math.abs(z));
             h += smoothstep(half - 6, half + 26, edge) * 2.0;
             return h;
@@ -1464,71 +1925,59 @@ export class MapBuilder {
           colorFn: (x, z, y, out) => {
             const dW = Math.hypot(x + 44, z + 6);
             const dE = Math.hypot(x - 44, z + 6);
-            const crater = Math.max(1 - smoothstep(3, 18, dW), 1 - smoothstep(3, 18, dE));
+            const crater = Math.max(1 - smoothstep(3, 17, dW), 1 - smoothstep(3, 17, dE));
             if (crater > 0.1) {
-              out.setRGB(0.54 + crater * 0.16, 0.42 - crater * 0.14, 0.44 - crater * 0.16);
-            } else if (y > 0.5 && Math.abs(x) < 32 && Math.abs(z - 10) < 56) {
-              out.setRGB(0.84, 0.83, 0.86);
+              out.setRGB(0.52 + crater * 0.16, 0.4 - crater * 0.12, 0.43 - crater * 0.14);
+            } else if (y < -0.15) {
+              out.setRGB(0.52, 0.56, 0.62);
             } else {
-              out.setRGB(0.73, 0.71, 0.74);
+              out.setRGB(0.71, 0.69, 0.73);
             }
           },
         };
       }
 
-      // CHAPTER 4 FINALE (480m): THE CRADLE & QUARANTINE RING
-      // Deep -8.0m Tectonic Breach Crater centered at (0, 0) + 4 wide radial access roads
-      // + surrounding flat neighborhood terraces (Ashen Heights, Refinery, FOB Vanguard, Relay Ridge)!
+      // Ch. IV Finale (520m): Ground Zero — The Cradle (-8.0m Tectonic Breach Crater + Shattered Downtown Ring)
       return {
         groundMatName: 'pbr_ash_earth',
         heightFn: (x, z) => {
           const dist = Math.hypot(x, z);
-
-          // Deep tectonic bowl plunging cleanly to -8.0m across central crater floor (r < 26m)
           const bowlDepth = -8.0 * (1 - smoothstep(24, 68, dist));
-          // Sculpted volcanic crater rim peaking around r = 72..82m (+1.4m)
-          const rimLift = 1.4 * Math.exp(-Math.pow((dist - 76) / 14, 2));
-
+          const rimLift = 1.35 * Math.exp(-Math.pow((dist - 75) / 13, 2));
           let h = bowlDepth + rimLift;
 
-          // Carve 4 broad walkable radial access roads (N, S, E, W, width ~16m) gently down into the crater
+          // 4 broad walkable radial avenues (N, S, E, W, width ~16m) descending smoothly into the -8m crater
           const rampBand = Math.exp(-Math.pow((dist - 48) / 22, 2));
           const nsRoad = 1 - smoothstep(6.5, 14.5, Math.abs(x));
           const ewRoad = 1 - smoothstep(6.5, 14.5, Math.abs(z));
           const rampMask = Math.max(nsRoad, ewRoad) * rampBand * smoothstep(20, 32, dist);
           const smoothSlope = -8.0 * (1 - clamp((dist - 22) / 50, 0, 1));
-          h = h * (1 - rampMask * 0.82) + smoothSlope * (rampMask * 0.82);
+          h = h * (1 - rampMask * 0.84) + smoothSlope * (rampMask * 0.84);
 
-          // Surrounding neighborhood plateaus (broad flat pads beyond r > 94m so buildings sit dead-level!)
-          const outerMask = smoothstep(86, 108, dist);
-          // South Overlook Convoy ridge (+2.2m)
-          const southPlateau = smoothstep(148, 170, z) * (1 - smoothstep(56, 86, Math.abs(x)));
-          // Ashen Heights Suburb (SW: +1.1m)
-          const swPlateau = smoothstep(-98, -118, x) * smoothstep(18, 34, z);
-          // East Refinery Outskirts (SE: +0.65m)
-          const sePlateau = smoothstep(98, 118, x) * smoothstep(18, 34, z);
-          // FOB Vanguard Compound (NW: +1.6m)
-          const nwPlateau = smoothstep(-98, -118, x) * smoothstep(-28, -46, z);
-          // Northeast Relay Ridge (NE: +1.8m)
-          const nePlateau = smoothstep(98, 118, x) * smoothstep(-28, -46, z);
-          // North Quarantine Gate (+0.8m)
-          const northPlateau = smoothstep(-152, -172, z) * (1 - smoothstep(56, 86, Math.abs(x)));
+          // Level surrounding urban block plateaus beyond r > 86m so all 42 buildings sit dead-level
+          const outerMask = smoothstep(82, 102, dist);
+          const southPlateau = smoothstep(162, 184, z) * (1 - smoothstep(62, 92, Math.abs(x)));
+          const swPlateau = smoothstep(-104, -124, x) * smoothstep(22, 40, z);
+          const sePlateau = smoothstep(104, 124, x) * smoothstep(22, 40, z);
+          const nwPlateau = smoothstep(-104, -124, x) * smoothstep(-26, -44, z);
+          const nePlateau = smoothstep(104, 124, x) * smoothstep(-26, -44, z);
+          const northPlateau = smoothstep(-164, -184, z) * (1 - smoothstep(62, 92, Math.abs(x)));
 
           const outerHeight =
-            2.2 * southPlateau +
-            1.1 * swPlateau +
-            0.65 * sePlateau +
-            1.6 * nwPlateau +
-            1.8 * nePlateau +
-            0.8 * northPlateau;
+            1.8 * southPlateau +
+            0.9 * swPlateau +
+            0.6 * sePlateau +
+            1.4 * nwPlateau +
+            1.6 * nePlateau +
+            0.75 * northPlateau;
 
-          h = h * (1 - outerMask) + (h * 0.15 + outerHeight) * outerMask;
+          h = h * (1 - outerMask) + (h * 0.12 + outerHeight) * outerMask;
 
-          // Smooth level foundation pads for the West & East Crater Rim Command Bunkers
-          const rimPadW = 1 - smoothstep(11, 20, Math.hypot(x + 86, z + 22));
-          const rimPadE = 1 - smoothstep(11, 20, Math.hypot(x - 86, z + 22));
+          // Level foundation pads for West & East Crater Rim Forward Bunkers
+          const rimPadW = 1 - smoothstep(12, 21, Math.hypot(x + 88, z + 30));
+          const rimPadE = 1 - smoothstep(12, 21, Math.hypot(x - 88, z + 30));
           const rimPad = Math.max(rimPadW, rimPadE);
-          h = h * (1 - rimPad) + 0.95 * rimPad;
+          h = h * (1 - rimPad) + 0.85 * rimPad;
 
           const edge = Math.max(Math.abs(x), Math.abs(z));
           h += smoothstep(half - 6, half + 28, edge) * 2.4;
@@ -1536,15 +1985,15 @@ export class MapBuilder {
         },
         colorFn: (x, z, y, out) => {
           const dist = Math.hypot(x, z);
-          if (dist < 34) {
-            const heat = 1 - smoothstep(6, 32, dist);
-            out.setRGB(0.42 + heat * 0.38, 0.34 + heat * 0.05, 0.33 - heat * 0.12);
+          if (dist < 36) {
+            const heat = 1 - smoothstep(6, 34, dist);
+            out.setRGB(0.38 + heat * 0.34, 0.31 + heat * 0.04, 0.3 - heat * 0.11);
           } else if (dist < 84) {
-            out.setRGB(0.6, 0.55, 0.53);
-          } else if (y > 1.2) {
-            out.setRGB(0.76, 0.72, 0.7);
+            out.setRGB(0.58, 0.53, 0.51);
+          } else if (y > 1.1) {
+            out.setRGB(0.74, 0.7, 0.68);
           } else {
-            out.setRGB(0.66, 0.63, 0.61);
+            out.setRGB(0.65, 0.62, 0.6);
           }
         },
       };
@@ -1563,8 +2012,17 @@ export class MapBuilder {
     ownedGeometries.push(terrainGeo);
     root.add(terrainMesh);
 
+    const asphaltBuilder = new MergedQuadBuilder();
+    const sidewalkBuilder = new MergedQuadBuilder();
+    const decalBuilder = new MergedQuadBuilder();
+    const railBuilder = new MergedQuadBuilder();
+    const waterBuilder = new MergedQuadBuilder();
+    const fissureBuilder = new MergedQuadBuilder();
+    const catenaryBuilder = new CatenaryCableBuilder();
+    const roadNet = new RoadNetworkBuilder();
+
     // =========================================================================
-    // 2. COLLIDER, ARCHITECTURE, PROP & INTERACTIVE PLACEMENT HELPERS
+    // 2. COLLIDER, ARCHITECTURE, INTERSTITIAL & CONTEXTUAL CONTAINER HELPERS
     // =========================================================================
     const addBoxCollider = (
       cx: number,
@@ -1704,8 +2162,198 @@ export class MapBuilder {
       return true;
     };
 
+    const stampDrivewayApron = (
+      bx: number,
+      bz: number,
+      rotY: number,
+      lx0: number,
+      lx1: number,
+      lz0: number,
+      lz1: number,
+      color: [number, number, number] = [0.85, 0.86, 0.88]
+    ) => {
+      sidewalkBuilder.addLocalSlab(bx, bz, rotY, lx0, lx1, lz0, lz1, 0.055, 0.25, getHeightAt, color);
+    };
+
     // -------------------------------------------------------------------------
-    // NEW OPEN-WORLD NEIGHBORHOOD ENTERABLE BUILDINGS (Exact #48 Bounds!)
+    // THEMED HARDCORE SURVIVAL CONTEXTUAL LOOT TABLES (All 7 Archetypes!)
+    // -------------------------------------------------------------------------
+    const contextualLoot = (kind: ContainerArchetype): ItemStack[] => {
+      const items: ItemStack[] = [];
+      if (kind === 'medicine_cabinet') {
+        items.push({ itemId: 'antiseptic_cloth', qty: rng() < 0.35 ? 2 : 1 });
+        if (rng() < 0.34) items.push({ itemId: 'suture_kit', qty: 1 });
+        if (rng() < 0.28) items.push({ itemId: 'chem_cell', qty: 1 });
+        return items;
+      }
+      if (kind === 'pantry_rations') {
+        items.push({ itemId: 'canned_rations', qty: 1 });
+        if (rng() < 0.46) items.push({ itemId: 'water_filter', qty: 1 });
+        if (rng() < 0.32) items.push({ itemId: 'antiseptic_cloth', qty: 1 });
+        return items;
+      }
+      if (kind === 'vehicle_trunk') {
+        if (rng() < 0.65) items.push({ itemId: 'scrap_alloy', qty: 1 });
+        if (rng() < 0.55) items.push({ itemId: 'gunpowder_tin', qty: 1 });
+        if (rng() < 0.36) items.push({ itemId: 'chem_cell', qty: 1 });
+        if (rng() < 0.26) items.push({ itemId: 'ammo_tin', qty: 1 });
+        if (items.length === 0) items.push({ itemId: 'scrap_alloy', qty: 1 });
+        return items;
+      }
+      if (kind === 'workbench_toolbox') {
+        items.push({ itemId: 'scrap_alloy', qty: 1 });
+        if (rng() < 0.58) items.push({ itemId: 'copper_coil', qty: 1 });
+        if (rng() < 0.42) items.push({ itemId: 'gunpowder_tin', qty: 1 });
+        if (rng() < 0.18) items.push({ itemId: 'conduit_keycard', qty: 1 });
+        return items;
+      }
+      if (kind === 'civilian_duffel') {
+        if (rng() < 0.56) items.push({ itemId: 'antiseptic_cloth', qty: 1 });
+        if (rng() < 0.52) items.push({ itemId: 'canned_rations', qty: 1 });
+        if (rng() < 0.4) items.push({ itemId: 'water_filter', qty: 1 });
+        if (rng() < 0.22) items.push({ itemId: 'conduit_keycard', qty: 1 });
+        if (items.length === 0) items.push({ itemId: 'canned_rations', qty: 1 });
+        return items;
+      }
+      if (kind === 'police_locker') {
+        items.push({ itemId: 'ammo_tin', qty: 1 });
+        if (rng() < 0.55) items.push({ itemId: 'gunpowder_tin', qty: 1 });
+        if (rng() < 0.38) items.push({ itemId: 'armor_plate', qty: 1 });
+        if (rng() < 0.2) items.push({ itemId: 'conduit_keycard', qty: 1 });
+        return items;
+      }
+      // drop_team_case (high-tier military case)
+      items.push({ itemId: rng() < 0.65 ? 'armor_plate' : 'ammo_tin', qty: 1 });
+      items.push({ itemId: rng() < 0.6 ? 'suture_kit' : 'ammo_tin', qty: 1 });
+      items.push({ itemId: rng() < 0.5 ? 'copper_coil' : 'chem_cell', qty: 1 });
+      if (chapter.id !== 'prologue' && chapter.id !== 'ch1' && rng() < 0.24) {
+        items.push({ itemId: rng() < 0.55 ? 'harmonic_core' : 'stalker_lens', qty: 1 });
+      }
+      return items;
+    };
+
+    const placeContainer = (
+      id: string,
+      name: string,
+      x: number,
+      z: number,
+      containerKind: ContainerArchetype,
+      customItems?: ItemStack[],
+      opts?: {
+        isObjective?: boolean;
+        rarity?: MapLootCrate['rarity'];
+        logId?: string;
+        rotY?: number;
+        tintHex?: number;
+      }
+    ): MapLootCrate => {
+      const isObjective = Boolean(opts?.isObjective);
+      const effectiveKind: ContainerArchetype = isObjective ? 'drop_team_case' : containerKind;
+      const meta = CONTAINER_ARCHETYPE_META[effectiveKind];
+      const items = customItems ?? contextualLoot(effectiveKind);
+
+      const rarity: MapLootCrate['rarity'] =
+        opts?.rarity ??
+        (isObjective
+          ? 'objective'
+          : effectiveKind === 'medicine_cabinet'
+          ? 'medical'
+          : effectiveKind === 'police_locker' || effectiveKind === 'drop_team_case'
+          ? 'military'
+          : 'common');
+
+      const cr = new THREE.Group();
+      const pos = new THREE.Vector3(x, getHeightAt(x, z), z);
+      const rotY = opts?.rotY ?? rng() * Math.PI * 2;
+      cr.position.copy(pos);
+      cr.rotation.y = rotY;
+      root.add(cr);
+
+      let lidProxy: THREE.Object3D | null = null;
+      let ledMat: THREE.MeshStandardMaterial | undefined;
+
+      if (effectiveKind === 'drop_team_case') {
+        lidProxy = new THREE.Object3D();
+        lidProxy.name = 'Crate_Lid';
+        lidProxy.position.copy(crateTpl.lidPos);
+        cr.add(lidProxy);
+
+        ledMat = new THREE.MeshStandardMaterial({
+          color: isObjective ? 0x6af2ff : 0xffbe5c,
+          emissive: isObjective ? 0x28e6ff : 0xff9226,
+          emissiveIntensity: isObjective ? 3.8 : 2.5,
+        });
+        ownedMaterials.push(ledMat);
+
+        instancedLootProxies.push({
+          rootGroup: cr,
+          lidProxy,
+          ledProxyMat: ledMat,
+          lastRotX: Number.NaN,
+          lastEmissiveHex: -1,
+          lastEmissiveIntensity: -1,
+        });
+      }
+
+      const crate: MapLootCrate = {
+        id,
+        name,
+        pos,
+        items,
+        opened: false,
+        searched: false,
+        isObjective,
+        rarity,
+        containerKind: effectiveKind,
+        searchDuration: meta.searchSec,
+        searchNoiseDb: meta.noiseDb,
+        logId: opts?.logId,
+        mesh: cr,
+        lidMesh: lidProxy,
+        ledMat,
+      };
+      crates.push(crate);
+
+      const propKey = ARCHETYPE_PROP_KEY[effectiveKind];
+      if (propKey) {
+        deferredContextualProps.push({
+          crate,
+          propKey,
+          rotY,
+          tintHex: opts?.tintHex,
+        });
+      }
+
+      return crate;
+    };
+
+    const placeInteriorContainer = (
+      bx: number,
+      bz: number,
+      bRotY: number,
+      lx: number,
+      lz: number,
+      id: string,
+      name: string,
+      containerKind: ContainerArchetype,
+      customItems?: ItemStack[],
+      opts?: {
+        isObjective?: boolean;
+        rarity?: MapLootCrate['rarity'];
+        logId?: string;
+        localRotY?: number;
+        tintHex?: number;
+      }
+    ): MapLootCrate => {
+      const [wx, wz] = localToWorld(bx, bz, bRotY, lx, lz);
+      return placeContainer(id, name, wx, wz, containerKind, customItems, {
+        ...opts,
+        rotY: bRotY + (opts?.localRotY ?? 0),
+      });
+    };
+
+    // -------------------------------------------------------------------------
+    // ENTERABLE ARCHITECTURE & EXACT #90 INTERSTITIAL BUILDERS
     // -------------------------------------------------------------------------
 
     // 1. Suburban House (building_house_enterable: 10.55 x 7.60 x 9.68m, front porch +Z, rear exit -Z)
@@ -1714,40 +2362,46 @@ export class MapBuilder {
       z: number,
       rotY: number,
       label = 'Suburban House',
-      lootCategory: PoiCategory = 'salvage'
+      lootCategory: PoiCategory = 'salvage',
+      opts?: { drivewayLen?: number; withMailbox?: boolean; tintHex?: number }
     ) => {
       const y = getHeightAt(x, z);
-      batcher.add('building_house_enterable', x, y, z, rotY);
+      const tint = opts?.tintHex ?? HOUSE_BRICK_TINTS[Math.floor(rng() * HOUSE_BRICK_TINTS.length)];
+      batcher.add('building_house_enterable', x, y, z, rotY, 1, tint);
       reserveZone(x, z, 7.6);
 
-      // Front +Z wall (Z=[2.75, 3.20]): open doorway X=[-1.40, +1.40] (2.80m W x 2.80m H)
-      // Left front wall split around shattered window X=[-3.95, -2.15], Y=[0.98, 2.56]
       addLocalBox(x, y, z, rotY, -4.8, -3.95, 0, 3.4, 2.75, 3.2, false, false);
       addLocalBox(x, y, z, rotY, -3.95, -2.15, 0, 1.0, 2.75, 3.2, true, false);
       addLocalBox(x, y, z, rotY, -3.95, -2.15, 2.55, 3.4, 2.75, 3.2, false, true);
       addLocalBox(x, y, z, rotY, -2.15, -1.4, 0, 3.4, 2.75, 3.2, false, false);
-      // Right front wall & front door lintel
       addLocalBox(x, y, z, rotY, 1.4, 4.8, 0, 3.4, 2.75, 3.2, false, false);
       addLocalBox(x, y, z, rotY, -1.45, 1.45, 2.9, 3.4, 2.75, 3.2, false, true);
-      // Front porch posts (X=±4.55, ±1.65) + flanking low rails (3.02m clear center gap!)
       for (const px of [-4.55, -1.65, 1.65, 4.55]) {
         addLocalBox(x, y, z, rotY, px - 0.16, px + 0.16, 0, 3.1, 4.47, 4.77, false, false);
       }
       addLocalBox(x, y, z, rotY, -4.4, -1.8, 0, 0.98, 4.52, 4.78, true, false);
       addLocalBox(x, y, z, rotY, 1.8, 4.4, 0, 0.98, 4.52, 4.78, true, false);
-      // Rear -Z wall (Z=[-4.60, -4.15]): open backyard exit X=[-1.30, +1.30]
       addLocalBox(x, y, z, rotY, -4.8, -1.3, 0, 3.4, -4.6, -4.15, false, false);
       addLocalBox(x, y, z, rotY, 1.3, 4.8, 0, 3.4, -4.6, -4.15, false, false);
       addLocalBox(x, y, z, rotY, -1.35, 1.35, 2.85, 3.4, -4.6, -4.15, false, true);
-      // Solid side walls (-X, +X) & chimney
       addLocalBox(x, y, z, rotY, -4.8, -4.35, 0, 3.4, -4.6, 3.2, false, false);
       addLocalBox(x, y, z, rotY, 4.35, 4.8, 0, 3.4, -4.6, 3.2, false, false);
       addLocalBox(x, y, z, rotY, 4.8, 5.26, 0, 7.2, -1.72, -0.38, false, false);
-      // Interior L-shaped kitchen counter (lowCover)
       addLocalBox(x, y, z, rotY, 0.56, 4.35, 0, 1.1, -1.44, -0.72, true, false);
       addLocalBox(x, y, z, rotY, 0.6, 1.25, 0, 1.1, -2.45, -1.44, true, false);
-      // Solid ceiling slab & 2nd floor shelter (blocksOverhead: true)
       addLocalBox(x, y, z, rotY, -4.96, 4.96, 3.35, 7.6, -4.74, 3.34, false, true);
+
+      // Concrete front walkway + side driveway apron connecting house cleanly to street!
+      const dLen = opts?.drivewayLen ?? 9.5;
+      stampDrivewayApron(x, z, rotY, -1.6, 1.6, 4.6, 4.6 + dLen * 0.72);
+      stampDrivewayApron(x, z, rotY, 1.9, 5.1, 3.2, 4.6 + dLen);
+
+      if (opts?.withMailbox !== false) {
+        const [mx, mz] = localToWorld(x, z, rotY, -2.45, 4.4 + dLen * 0.68);
+        const my = getHeightAt(mx, mz);
+        batcher.add('suburban_mailbox_cluster', mx, my, mz, rotY);
+        addBoxCollider(mx, mz, 0.52, 0.56, my, my + 1.22, true, false);
+      }
 
       const swap = Math.abs(Math.sin(rotY)) > 0.7;
       buildings.push({
@@ -1763,7 +2417,172 @@ export class MapBuilder {
       addLocalShelter('sh_hs', label, x, y, z, rotY, -4.4, 4.4, -4.2, 2.8, 3.35);
     };
 
-    // 2. Triage Clinic (building_clinic_enterable: 13.80 x 8.60 x 11.20m, front lobby +Z, ambulance bay -X)
+    // 2. Corner Bodega / Diner / Neighborhood Grocery (Exact #90: 12.40 x 5.20 x 9.19m, +Z front & -X alley doors!)
+    const placeBodegaDiner = (
+      x: number,
+      z: number,
+      rotY: number,
+      label = 'Corner Diner & Bodega',
+      lootCategory: PoiCategory = 'salvage',
+      awningTintHex?: number
+    ) => {
+      const y = getHeightAt(x, z);
+      const tint = awningTintHex ?? BODEGA_AWNING_TINTS[Math.floor(rng() * BODEGA_AWNING_TINTS.length)];
+      batcher.add('building_bodega_diner', x, y, z, rotY, 1, tint);
+      reserveZone(x, z, 8.4);
+
+      // Front +Z Wall (Z=[3.15, 3.60]): Open +Z entrance X=[-1.60, +1.60] (3.20m W x 2.94m H)
+      addLocalBox(x, y, z, rotY, -6.0, -5.2, 0, 3.6, 3.15, 3.6, false, false);
+      addLocalBox(x, y, z, rotY, -5.2, -2.1, 0, 0.98, 3.15, 3.6, true, false);
+      addLocalBox(x, y, z, rotY, -2.1, -1.6, 0, 3.6, 3.15, 3.6, false, false);
+      addLocalBox(x, y, z, rotY, 1.6, 2.1, 0, 3.6, 3.15, 3.6, false, false);
+      addLocalBox(x, y, z, rotY, 2.1, 5.2, 0, 0.98, 3.15, 3.6, true, false);
+      addLocalBox(x, y, z, rotY, 5.2, 6.0, 0, 3.6, 3.15, 3.6, false, false);
+      addLocalBox(x, y, z, rotY, -5.25, 5.25, 3.02, 3.6, 3.15, 3.6, false, true);
+
+      // Left -X Wall (X=[-6.00, -5.55]): Open -X Alley Exit Z=[-1.30, +1.30] (2.60m W x 2.87m H)
+      addLocalBox(x, y, z, rotY, -6.0, -5.55, 0, 3.6, -4.5, -1.3, false, false);
+      addLocalBox(x, y, z, rotY, -6.0, -5.55, 0, 3.6, 1.3, 3.6, false, false);
+      addLocalBox(x, y, z, rotY, -6.0, -5.55, 2.95, 3.6, -1.35, 1.35, false, true);
+
+      // Solid Rear -Z & Right +X Walls
+      addLocalBox(x, y, z, rotY, -6.0, 6.0, 0, 3.6, -4.5, -4.05, false, false);
+      addLocalBox(x, y, z, rotY, 5.55, 6.0, 0, 3.6, -4.5, 3.6, false, false);
+
+      // Interior Bodega L-Counter & Diner Booth (lowCover: true)
+      addLocalBox(x, y, z, rotY, 1.2, 5.1, 0, 1.1, -2.65, -1.95, true, false);
+      addLocalBox(x, y, z, rotY, 1.2, 1.9, 0, 1.1, -1.95, -0.75, true, false);
+      addLocalBox(x, y, z, rotY, -5.15, -2.55, 0, 1.1, 1.45, 2.95, true, false);
+
+      // Solid Roof & Front Striped Awning (blocksOverhead: true)
+      addLocalBox(x, y, z, rotY, -6.2, 6.2, 3.6, 5.2, -4.6, 3.72, false, true);
+      addLocalBox(x, y, z, rotY, -5.85, 5.85, 3.12, 3.55, 3.6, 4.59, false, true);
+
+      stampDrivewayApron(x, z, rotY, -6.0, 6.0, 3.5, 8.8);
+
+      const swap = Math.abs(Math.sin(rotY)) > 0.7;
+      buildings.push({
+        x,
+        z,
+        w: swap ? 9.2 : 12.4,
+        d: swap ? 12.4 : 9.2,
+        rotY,
+        enterable: true,
+        lootCategory,
+        label,
+      });
+      addLocalShelter('sh_bod', label, x, y, z, rotY, -5.5, 5.5, -4.0, 3.1, 3.6);
+    };
+
+    // 3. 2-Story Roadside Motel / Worker Rowhouse Block (Exact #90: 18.00 x 6.80 x 8.60m, 2 ground suites!)
+    const placeMotelStrip = (
+      x: number,
+      z: number,
+      rotY: number,
+      label = 'Roadside Motel Strip',
+      lootCategory: PoiCategory = 'med',
+      tintHex?: number
+    ) => {
+      const y = getHeightAt(x, z);
+      const tint = tintHex ?? MOTEL_TINTS[Math.floor(rng() * MOTEL_TINTS.length)];
+      batcher.add('building_motel_strip', x, y, z, rotY, 1, tint);
+      reserveZone(x, z, 10.6);
+
+      // Front +Z Wall (Z=[1.75, 2.20]): Suite A Door [-4.50, -1.90] & Suite B Door [3.30, 5.90]
+      addLocalBox(x, y, z, rotY, -7.4, -4.5, 0, 3.25, 1.75, 2.2, false, false);
+      addLocalBox(x, y, z, rotY, -1.9, -1.45, 0, 3.25, 1.75, 2.2, false, false);
+      addLocalBox(x, y, z, rotY, -1.45, 0.48, 0, 0.96, 1.75, 2.2, true, false);
+      addLocalBox(x, y, z, rotY, 0.48, 0.92, 0, 3.25, 1.75, 2.2, false, false);
+      addLocalBox(x, y, z, rotY, 0.92, 2.85, 0, 0.96, 1.75, 2.2, true, false);
+      addLocalBox(x, y, z, rotY, 2.85, 3.3, 0, 3.25, 1.75, 2.2, false, false);
+      addLocalBox(x, y, z, rotY, 5.9, 8.8, 0, 3.25, 1.75, 2.2, false, false);
+      addLocalBox(x, y, z, rotY, -7.4, 8.8, 2.9, 3.25, 1.75, 2.2, false, true);
+
+      // Solid Side, Party & Rear Walls
+      addLocalBox(x, y, z, rotY, -7.4, -6.95, 0, 3.25, -4.2, 2.2, false, false);
+      addLocalBox(x, y, z, rotY, 0.48, 0.92, 0, 3.25, -4.2, 2.2, false, false);
+      addLocalBox(x, y, z, rotY, 8.35, 8.8, 0, 3.25, -4.2, 2.2, false, false);
+      addLocalBox(x, y, z, rotY, -7.4, 8.8, 0, 3.25, -4.2, -3.75, false, false);
+
+      // Interior Beds, Desks & Rear Bathroom Alcove Dividers
+      addLocalBox(x, y, z, rotY, -6.65, -4.82, 0, 0.88, -1.84, 0.35, true, false);
+      addLocalBox(x, y, z, rotY, 6.22, 8.05, 0, 0.88, -1.84, 0.35, true, false);
+      addLocalBox(x, y, z, rotY, -0.82, 0.42, 0, 0.92, -1.35, 0.35, true, false);
+      addLocalBox(x, y, z, rotY, 0.98, 2.22, 0, 0.92, -1.35, 0.35, true, false);
+      addLocalBox(x, y, z, rotY, -3.25, -2.9, 0, 3.25, -3.75, -2.15, false, false);
+      addLocalBox(x, y, z, rotY, 4.3, 4.65, 0, 3.25, -3.75, -2.15, false, false);
+
+      // Exterior -X Stair & 3 Breezeway Columns
+      addLocalBox(x, y, z, rotY, -9.0, -7.45, 0, 3.58, -1.2, 3.85, false, false);
+      for (const cx of [-7.2, 0.7, 8.6]) {
+        addLocalBox(x, y, z, rotY, cx - 0.18, cx + 0.18, 0, 3.25, 3.88, 4.22, false, false);
+      }
+
+      // 2nd-Floor Walkway & Roof (blocksOverhead: true)
+      addLocalBox(x, y, z, rotY, -9.0, 9.0, 3.25, 6.8, -4.3, 4.3, false, true);
+
+      stampDrivewayApron(x, z, rotY, -7.4, 8.8, 2.1, 10.2);
+
+      const swap = Math.abs(Math.sin(rotY)) > 0.7;
+      buildings.push({
+        x,
+        z,
+        w: swap ? 8.6 : 18.0,
+        d: swap ? 18.0 : 8.6,
+        rotY,
+        enterable: true,
+        lootCategory,
+        label,
+      });
+      addLocalShelter('sh_mot', label, x, y, z, rotY, -7.0, 8.4, -3.8, 4.1, 3.25);
+    };
+
+    // 4. FEMA Disaster Triage Tent (Exact #90: 9.60 x 3.90 x 6.40m, straight-through +-Z end flaps!)
+    const placeFemaTriageTent = (
+      x: number,
+      z: number,
+      rotY: number,
+      label = 'FEMA Triage Tent',
+      lootCategory: PoiCategory = 'med',
+      fabricTintHex?: number
+    ) => {
+      const y = getHeightAt(x, z);
+      const tint = fabricTintHex ?? FEMA_TENT_TINTS[Math.floor(rng() * FEMA_TENT_TINTS.length)];
+      batcher.add('fema_triage_tent', x, y, z, rotY, 1, tint);
+      reserveZone(x, z, 6.2);
+
+      for (const ez of [-3.08, 3.08]) {
+        addLocalBox(x, y, z, rotY, -4.56, -1.7, 0, 2.46, ez - 0.08, ez + 0.08, false, false);
+        addLocalBox(x, y, z, rotY, 1.7, 4.56, 0, 2.46, ez - 0.08, ez + 0.08, false, false);
+        addLocalBox(x, y, z, rotY, -1.75, 1.75, 2.72, 3.5, ez - 0.08, ez + 0.08, false, true);
+      }
+      addLocalBox(x, y, z, rotY, -4.6, -4.42, 0, 2.46, -3.14, 3.14, false, false);
+      addLocalBox(x, y, z, rotY, 4.42, 4.6, 0, 2.46, -3.14, 3.14, false, false);
+
+      // Interior Cots & Supply Table (lowCover: true, wide 4.3m central aisle X=[-2.15, 2.15]!)
+      addLocalBox(x, y, z, rotY, -4.12, -2.18, 0, 0.88, -2.26, -0.38, true, false);
+      addLocalBox(x, y, z, rotY, -4.12, -2.18, 0, 0.88, 0.38, 2.26, true, false);
+      addLocalBox(x, y, z, rotY, 2.15, 4.15, 0, 0.98, -2.2, 0.1, true, false);
+      addLocalBox(x, y, z, rotY, 2.15, 4.15, 0, 0.88, 0.48, 2.32, true, false);
+
+      // Overhead Canopy Shelter (blocksOverhead: true)
+      addLocalBox(x, y, z, rotY, -4.65, 4.65, 2.46, 3.9, -3.2, 3.2, false, true);
+
+      const swap = Math.abs(Math.sin(rotY)) > 0.7;
+      buildings.push({
+        x,
+        z,
+        w: swap ? 6.4 : 9.6,
+        d: swap ? 9.6 : 6.4,
+        rotY,
+        enterable: true,
+        lootCategory,
+        label,
+      });
+      addLocalShelter('sh_tnt', label, x, y, z, rotY, -4.3, 4.3, -3.0, 3.0, 2.5);
+    };
+
+    // 5. Triage Clinic / Hospital Wing (building_clinic_enterable: 13.80 x 8.60 x 11.20m)
     const placeClinic = (
       x: number,
       z: number,
@@ -1775,7 +2594,6 @@ export class MapBuilder {
       batcher.add('building_clinic_enterable', x, y, z, rotY);
       reserveZone(x, z, 9.2);
 
-      // Front +Z wall (Z=[4.50, 5.00]): open double-glass lobby X=[-1.90, +1.90] (3.80m W x 3.14m H)
       addLocalBox(x, y, z, rotY, -6.4, -5.6, 0, 3.55, 4.5, 5.0, false, false);
       addLocalBox(x, y, z, rotY, -5.6, -2.5, 0, 1.02, 4.5, 5.0, true, false);
       addLocalBox(x, y, z, rotY, -2.5, -1.9, 0, 3.55, 4.5, 5.0, false, false);
@@ -1783,20 +2601,18 @@ export class MapBuilder {
       addLocalBox(x, y, z, rotY, 2.5, 5.6, 0, 1.02, 4.5, 5.0, true, false);
       addLocalBox(x, y, z, rotY, 5.6, 6.4, 0, 3.55, 4.5, 5.0, false, false);
       addLocalBox(x, y, z, rotY, -5.65, 5.65, 3.22, 3.55, 4.5, 5.0, false, true);
-      // Left -X wall (X=[-6.40, -5.90]): open side ambulance bay Z=[-1.40, +1.40]
       addLocalBox(x, y, z, rotY, -6.4, -5.9, 0, 3.55, -5.0, -1.4, false, false);
       addLocalBox(x, y, z, rotY, -6.4, -5.9, 0, 3.55, 1.4, 5.0, false, false);
       addLocalBox(x, y, z, rotY, -6.4, -5.9, 3.22, 3.55, -1.45, 1.45, false, true);
-      // Solid Rear -Z & Right +X walls
       addLocalBox(x, y, z, rotY, -6.4, 6.4, 0, 3.55, -5.0, -4.5, false, false);
       addLocalBox(x, y, z, rotY, 5.9, 6.4, 0, 3.55, -5.0, 5.0, false, false);
-      // Interior reception desk (lowCover) & 2 exam bay partitions
       addLocalBox(x, y, z, rotY, -1.65, 1.65, 0, 1.12, 0.18, 0.92, true, false);
       addLocalBox(x, y, z, rotY, 0.95, 1.6, 0, 1.12, -0.4, 0.18, true, false);
       addLocalBox(x, y, z, rotY, -3.2, -2.5, 0, 3.55, -4.5, -3.1, false, false);
       addLocalBox(x, y, z, rotY, 2.5, 3.2, 0, 3.55, -4.5, -3.1, false, false);
-      // Solid ceiling slab & 2nd floor shelter (blocksOverhead: true)
       addLocalBox(x, y, z, rotY, -6.62, 6.62, 3.55, 8.6, -5.18, 5.18, false, true);
+
+      stampDrivewayApron(x, z, rotY, -6.2, 6.2, 4.9, 10.2);
 
       const swap = Math.abs(Math.sin(rotY)) > 0.7;
       buildings.push({
@@ -1812,7 +2628,7 @@ export class MapBuilder {
       addLocalShelter('sh_cl', label, x, y, z, rotY, -6.0, 6.0, -4.6, 4.6, 3.55);
     };
 
-    // 3. Gas Station & Convenience Store (building_gas_station: 16.40 x 6.40 x 13.40m)
+    // 6. Gas Station & Convenience Store (building_gas_station: 16.40 x 6.40 x 13.40m)
     const placeGasStation = (
       x: number,
       z: number,
@@ -1824,7 +2640,6 @@ export class MapBuilder {
       batcher.add('building_gas_station', x, y, z, rotY);
       reserveZone(x, z, 11.0);
 
-      // Front Half (+Z): Drive-Under Canopy roof shelter (blocksOverhead: true) + 2 pump islands + 4 columns
       addLocalBox(x, y, z, rotY, -8.2, 8.2, 4.54, 5.65, -0.3, 6.7, false, true);
       addLocalBox(x, y, z, rotY, -4.45, -3.15, 0, 1.35, 1.2, 5.2, true, false);
       addLocalBox(x, y, z, rotY, 3.15, 4.45, 0, 1.35, 1.2, 5.2, true, false);
@@ -1833,8 +2648,6 @@ export class MapBuilder {
           addLocalBox(x, y, z, rotY, cx - 0.36, cx + 0.36, 0, 4.54, cz - 0.36, cz + 0.36, false, false);
         }
       }
-      // Rear Half (-Z): Enterable Convenience Store Kiosk (X=[-5.50, +5.50], Z=[-6.70, -1.20])
-      // Front entrance X=[-1.60, +1.60] (3.20m W x 3.05m H)
       addLocalBox(x, y, z, rotY, -5.5, -4.95, 0, 3.5, -1.6, -1.2, false, false);
       addLocalBox(x, y, z, rotY, -4.95, -2.05, 0, 1.0, -1.6, -1.2, true, false);
       addLocalBox(x, y, z, rotY, -2.05, -1.6, 0, 3.5, -1.6, -1.2, false, false);
@@ -1842,16 +2655,15 @@ export class MapBuilder {
       addLocalBox(x, y, z, rotY, 2.05, 4.95, 0, 1.0, -1.6, -1.2, true, false);
       addLocalBox(x, y, z, rotY, 4.95, 5.5, 0, 3.5, -1.6, -1.2, false, false);
       addLocalBox(x, y, z, rotY, -5.0, 5.0, 3.05, 3.5, -1.6, -1.2, false, true);
-      // Solid Left, Right, Rear kiosk walls
       addLocalBox(x, y, z, rotY, -5.5, -5.1, 0, 3.5, -6.7, -1.2, false, false);
       addLocalBox(x, y, z, rotY, 5.1, 5.5, 0, 3.5, -6.7, -1.2, false, false);
       addLocalBox(x, y, z, rotY, -5.5, 5.5, 0, 3.5, -6.7, -6.3, false, false);
-      // Interior checkout counter, right shelf & exterior ice chest (lowCover)
       addLocalBox(x, y, z, rotY, -4.15, -1.15, 0, 1.12, -4.52, -3.74, true, false);
       addLocalBox(x, y, z, rotY, 2.4, 4.7, 0, 1.2, -4.48, -3.86, true, false);
       addLocalBox(x, y, z, rotY, 5.5, 6.22, 0, 1.12, -3.5, -1.65, true, false);
-      // Kiosk overhead shelter (blocksOverhead: true)
       addLocalBox(x, y, z, rotY, -5.72, 5.72, 3.48, 4.3, -6.7, -1.02, false, true);
+
+      stampDrivewayApron(x, z, rotY, -8.2, 8.2, -1.2, 10.6, [0.82, 0.83, 0.85]);
 
       const swap = Math.abs(Math.sin(rotY)) > 0.7;
       buildings.push({
@@ -1868,7 +2680,7 @@ export class MapBuilder {
       addLocalShelter('sh_gas_k', `${label} Kiosk`, x, y, z, rotY, -5.2, 5.2, -6.4, -1.4, 3.48);
     };
 
-    // 4. Auto Garage (building_garage_enterable: 11.61 x 5.63 x 9.40m, twin +Z bays, +X side exit)
+    // 7. Auto Garage (building_garage_enterable: 11.61 x 5.63 x 9.40m)
     const placeGarage = (
       x: number,
       z: number,
@@ -1880,23 +2692,20 @@ export class MapBuilder {
       batcher.add('building_garage_enterable', x, y, z, rotY);
       reserveZone(x, z, 8.2);
 
-      // Front +Z wall (Z=[3.95, 4.40]): Twin 3.60m open bays [-4.20, -0.60] & [+0.60, +4.20]
       addLocalBox(x, y, z, rotY, -5.5, -4.2, 0, 4.15, 3.95, 4.4, false, false);
       addLocalBox(x, y, z, rotY, -0.6, 0.6, 0, 4.15, 3.95, 4.4, false, false);
       addLocalBox(x, y, z, rotY, 4.2, 5.5, 0, 4.15, 3.95, 4.4, false, false);
       addLocalBox(x, y, z, rotY, -4.25, 4.25, 3.15, 4.15, 3.95, 4.4, false, true);
-      // Right +X wall (X=[5.05, 5.50]): open 2.40m side exit Z=[-1.20, +1.20]
       addLocalBox(x, y, z, rotY, 5.05, 5.5, 0, 4.15, -4.4, -1.2, false, false);
       addLocalBox(x, y, z, rotY, 5.05, 5.5, 0, 4.15, 1.2, 4.4, false, false);
       addLocalBox(x, y, z, rotY, 5.05, 5.5, 2.85, 4.15, -1.25, 1.25, false, true);
-      // Solid Left -X & Rear -Z walls
       addLocalBox(x, y, z, rotY, -5.5, -5.05, 0, 4.15, -4.4, 4.4, false, false);
       addLocalBox(x, y, z, rotY, -5.5, 5.5, 0, 4.15, -4.4, -3.95, false, false);
-      // Interior workbench (-X) & freestanding steel parts rack (lowCover)
       addLocalBox(x, y, z, rotY, -5.0, -4.15, 0, 1.05, -3.4, 0.6, true, false);
       addLocalBox(x, y, z, rotY, -0.4, 2.2, 0, 1.15, -2.0, -1.25, true, false);
-      // Pitched corrugated roof shelter (blocksOverhead: true)
       addLocalBox(x, y, z, rotY, -5.8, 5.8, 4.15, 5.63, -4.7, 4.7, false, true);
+
+      stampDrivewayApron(x, z, rotY, -5.2, 5.2, 4.2, 11.2, [0.83, 0.84, 0.86]);
 
       const swap = Math.abs(Math.sin(rotY)) > 0.7;
       buildings.push({
@@ -1912,39 +2721,7 @@ export class MapBuilder {
       addLocalShelter('sh_gar', label, x, y, z, rotY, -5.2, 5.2, -4.1, 4.1, 4.15);
     };
 
-    // 5. Suburban Yard Fence Segment (yard_fence_segment: 6.00 x 1.85 x 0.35m)
-    const placeYardFence = (x: number, z: number, rotY: number) => {
-      const y = getHeightAt(x, z);
-      batcher.add('yard_fence_segment', x, y, z, rotY);
-      addLocalBox(x, y, z, rotY, -3.0, 3.0, 0, 1.85, -0.18, 0.18, false, false);
-    };
-
-    const placeFenceRun = (
-      x0: number,
-      z0: number,
-      count: number,
-      rotY: number,
-      skipSet?: Set<number>
-    ) => {
-      const step = 6.0;
-      const dx = Math.cos(rotY) * step;
-      const dz = -Math.sin(rotY) * step;
-      for (let i = 0; i < count; i++) {
-        if (skipSet?.has(i)) continue;
-        placeYardFence(x0 + dx * i, z0 + dz * i, rotY);
-      }
-    };
-
-    // 6. Overhead Road Sign Gantry (road_sign_gantry: 16.00 x 8.20 x 1.80m, clear drive span 14.4m W x 6.2m H)
-    const placeRoadSignGantry = (x: number, z: number, rotY = 0) => {
-      const y = getHeightAt(x, z);
-      batcher.add('road_sign_gantry', x, y, z, rotY);
-      addLocalBox(x, y, z, rotY, -8.0, -7.2, 0, 7.55, -0.9, 0.9, false, false);
-      addLocalBox(x, y, z, rotY, 7.2, 8.0, 0, 7.55, -0.9, 0.9, false, false);
-      addLocalBox(x, y, z, rotY, -8.0, 8.0, 6.2, 8.2, -0.9, 0.9, false, true);
-    };
-
-    // Existing Enterable Storefront (14x10m)
+    // 8. Enterable Storefront (14x10m)
     const placeStorefrontEnterable = (
       x: number,
       z: number,
@@ -1972,28 +2749,23 @@ export class MapBuilder {
       addLocalBox(x, y, z, rotY, 1.4, 5.0, 0, 1.15, -2.6, -1.8, true, false);
       addLocalBox(x, y, z, rotY, -7.15, 7.15, 3.55, 14.2, -5.15, 5.15, false, true);
 
+      stampDrivewayApron(x, z, rotY, -6.8, 6.8, 4.9, 9.6);
+
       const swap = Math.abs(Math.sin(rotY)) > 0.7;
-      const bw = swap ? 10.2 : 14.2;
-      const bd = swap ? 14.2 : 10.2;
-      buildings.push({ x, z, w: bw, d: bd, rotY, enterable: true, lootCategory, label });
+      buildings.push({
+        x,
+        z,
+        w: swap ? 10.2 : 14.2,
+        d: swap ? 14.2 : 10.2,
+        rotY,
+        enterable: true,
+        lootCategory,
+        label,
+      });
       addLocalShelter('sh_sf', label, x, y, z, rotY, -6.4, 6.4, -4.5, 4.5, 3.65);
     };
 
-    const placeApartmentShell = (x: number, z: number, rotY: number, scaleY = 1.0) => {
-      const y = getHeightAt(x, z);
-      batcher.add('building_apartment_shell', x, y, z, rotY, [1, scaleY, 1]);
-      reserveZone(x, z, 9.5);
-
-      addLocalBox(x, y, z, rotY, -7.0, 7.0, 0, 22 * scaleY, -6.0, 3.0, false, true);
-      for (const cx of [-6.4, -2.15, 2.15, 6.4]) {
-        addLocalBox(x, y, z, rotY, cx - 0.5, cx + 0.5, 0, 4.2 * scaleY, 5.0, 6.0, false, false);
-      }
-      addLocalBox(x, y, z, rotY, -7.1, 7.1, 3.95 * scaleY, 22 * scaleY, 3.0, 6.15, false, true);
-
-      const swap = Math.abs(Math.sin(rotY)) > 0.7;
-      buildings.push({ x, z, w: swap ? 12.4 : 14.4, d: swap ? 14.4 : 12.4, rotY, enterable: false });
-    };
-
+    // 9. Enterable Industrial Warehouse (20x14m)
     const placeWarehouseEnterable = (
       x: number,
       z: number,
@@ -2018,19 +2790,292 @@ export class MapBuilder {
       addLocalBox(x, y, z, rotY, -7.4, -5.8, 0, 1.18, 1.7, 3.9, true, false);
       addLocalBox(x, y, z, rotY, -10.2, 10.2, 5.8, 9.1, -7.2, 7.2, false, true);
 
+      stampDrivewayApron(x, z, rotY, -6.5, 6.5, 6.8, 12.0, [0.8, 0.81, 0.83]);
+
       const swap = Math.abs(Math.sin(rotY)) > 0.7;
-      const bw = swap ? 14.4 : 20.4;
-      const bd = swap ? 20.4 : 14.4;
-      buildings.push({ x, z, w: bw, d: bd, rotY, enterable: true, lootCategory, label });
+      buildings.push({
+        x,
+        z,
+        w: swap ? 14.4 : 20.4,
+        d: swap ? 20.4 : 14.4,
+        rotY,
+        enterable: true,
+        lootCategory,
+        label,
+      });
       addLocalShelter('sh_wh', label, x, y, z, rotY, -9.5, 9.5, -6.5, 6.5, 5.8);
     };
 
-    const placeOverpassSegment = (
+    const placeApartmentShell = (x: number, z: number, rotY: number, scaleY = 1.0, tintHex?: number) => {
+      const y = getHeightAt(x, z);
+      batcher.add('building_apartment_shell', x, y, z, rotY, [1, scaleY, 1], tintHex);
+      reserveZone(x, z, 9.5);
+
+      addLocalBox(x, y, z, rotY, -7.0, 7.0, 0, 22 * scaleY, -6.0, 3.0, false, true);
+      for (const cx of [-6.4, -2.15, 2.15, 6.4]) {
+        addLocalBox(x, y, z, rotY, cx - 0.5, cx + 0.5, 0, 4.2 * scaleY, 5.0, 6.0, false, false);
+      }
+      addLocalBox(x, y, z, rotY, -7.1, 7.1, 3.95 * scaleY, 22 * scaleY, 3.0, 6.15, false, true);
+
+      const swap = Math.abs(Math.sin(rotY)) > 0.7;
+      buildings.push({ x, z, w: swap ? 12.4 : 14.4, d: swap ? 14.4 : 12.4, rotY, enterable: false });
+    };
+
+    // -------------------------------------------------------------------------
+    // EXACT #90 INTERSTITIAL STREET, UTILITY WIRE, VEHICLE & YARD HELPERS
+    // -------------------------------------------------------------------------
+
+    // Utility Power Pole Chain + Procedural Sagging Catenary Overhead Powerlines (0 Extra Draw Calls!)
+    const placeUtilityPoleChain = (points: Array<[number, number]>, sagMeters = 0.82) => {
+      if (points.length === 0) return;
+      const anchorsUpper: Array<[number, number, number]> = [
+        [-1.05, 9.14, 0.18],
+        [1.05, 9.14, 0.18],
+      ];
+      const anchorsLower: Array<[number, number, number]> = [
+        [-1.05, 8.04, 0.19],
+        [1.05, 8.04, 0.19],
+      ];
+      const allAnchors = [...anchorsUpper, ...anchorsLower];
+
+      const poleWorldAnchors: Array<Array<[number, number, number]>> = [];
+      for (let i = 0; i < points.length; i++) {
+        const [px, pz] = points[i];
+        const py = getHeightAt(px, pz);
+        let dx = 0;
+        let dz = 1;
+        if (i < points.length - 1) {
+          dx = points[i + 1][0] - px;
+          dz = points[i + 1][1] - pz;
+        } else if (i > 0) {
+          dx = px - points[i - 1][0];
+          dz = pz - points[i - 1][1];
+        }
+        const rotY = Math.atan2(dx, dz);
+        batcher.add('utility_power_pole', px, py, pz, rotY);
+        addBoxCollider(px, pz, 0.46, 0.46, py, py + 9.6, false, false);
+
+        const worldPts: Array<[number, number, number]> = [];
+        for (const [ax, ay, az] of allAnchors) {
+          const [wx, wz] = localToWorld(px, pz, rotY, ax, az);
+          worldPts.push([wx, py + ay, wz]);
+        }
+        poleWorldAnchors.push(worldPts);
+      }
+
+      for (let i = 0; i < poleWorldAnchors.length - 1; i++) {
+        const aList = poleWorldAnchors[i];
+        const bList = poleWorldAnchors[i + 1];
+        for (let w = 0; w < aList.length; w++) {
+          const a = aList[w];
+          const b = bList[w];
+          catenaryBuilder.addSpan(a[0], a[1], a[2], b[0], b[1], b[2], sagMeters + (w >= 2 ? 0.12 : 0));
+        }
+      }
+    };
+
+    const placeCheckpointBooth = (x: number, z: number, rotY = 0) => {
+      const y = getHeightAt(x, z);
+      batcher.add('fema_checkpoint_booth', x, y, z, rotY);
+      reserveZone(x, z, 2.4);
+      addLocalBox(x, y, z, rotY, -1.6, 0.32, 0, 2.9, -1.3, 1.3, false, true, true);
+    };
+
+    const placeBusStopShelter = (x: number, z: number, rotY = 0) => {
+      const y = getHeightAt(x, z);
+      batcher.add('bus_stop_shelter', x, y, z, rotY);
+      reserveZone(x, z, 2.6);
+      addLocalBox(x, y, z, rotY, -2.1, 2.1, 0, 2.5, -0.93, -0.76, false, false);
+      addLocalBox(x, y, z, rotY, -2.1, -1.92, 0, 2.5, -0.93, 0.85, false, false);
+      addLocalBox(x, y, z, rotY, 1.92, 2.1, 0, 2.5, -0.93, 0.85, false, false);
+      addLocalBox(x, y, z, rotY, -1.55, 1.55, 0, 0.88, -0.72, -0.22, true, false);
+      addLocalBox(x, y, z, rotY, -2.12, 2.12, 2.46, 2.66, -0.95, 0.95, false, true);
+      addLocalShelter('sh_bus', 'Transit Shelter', x, y, z, rotY, -1.9, 1.9, -0.8, 0.85, 2.46);
+    };
+
+    const placePickupTruck = (
       x: number,
       z: number,
       rotY: number,
-      collapsedRamp = false
+      opts?: {
+        burning?: boolean;
+        tintHex?: number;
+        trunkId?: string;
+        trunkName?: string;
+        trunkItems?: ItemStack[];
+        logId?: string;
+      }
     ) => {
+      const y = getHeightAt(x, z);
+      const tint = opts?.tintHex ?? PICKUP_TINTS[Math.floor(rng() * PICKUP_TINTS.length)];
+      batcher.add('vehicle_pickup_truck', x, y, z, rotY, 1, tint);
+      reserveZone(x, z, 3.2);
+      addLocalBox(x, y, z, rotY, -1.06, 1.06, 0, 1.48, -2.58, 2.56, true, false, true);
+      if (opts?.burning) {
+        fireSites.push({ pos: new THREE.Vector3(x, y + 1.0, z), scale: 1.25, kind: 'vehicle' });
+      }
+      if (opts?.trunkId) {
+        // Tuck visual duffel/gear in the open -Z flatbed & place searchable trunk node right behind tailgate!
+        const [bx, bz] = localToWorld(x, z, rotY, 0, -1.55);
+        batcher.add('prop_civilian_duffel', bx, y + 0.58, bz, rotY + 0.2);
+        const [tx, tz] = localToWorld(x, z, rotY, 0, -3.55);
+        placeContainer(
+          opts.trunkId,
+          opts.trunkName ?? 'Pickup Cargo Tailgate',
+          tx,
+          tz,
+          'vehicle_trunk',
+          opts.trunkItems,
+          { rotY: rotY + Math.PI, logId: opts.logId }
+        );
+      }
+    };
+
+    const placeDeliveryVan = (
+      x: number,
+      z: number,
+      rotY: number,
+      opts?: {
+        burning?: boolean;
+        isAmbulance?: boolean;
+        tintHex?: number;
+        trunkId?: string;
+        trunkName?: string;
+        trunkItems?: ItemStack[];
+      }
+    ) => {
+      const y = getHeightAt(x, z);
+      const tint =
+        opts?.tintHex ??
+        (opts?.isAmbulance ? 0xe8edf0 : VAN_TINTS[Math.floor(rng() * VAN_TINTS.length)]);
+      batcher.add('vehicle_delivery_van', x, y, z, rotY, 1, tint);
+      reserveZone(x, z, 3.5);
+      addLocalBox(x, y, z, rotY, -1.16, 1.16, 0, 2.52, -2.9, 2.9, false, false, true);
+      if (opts?.burning) {
+        fireSites.push({ pos: new THREE.Vector3(x, y + 1.35, z), scale: 1.4, kind: 'vehicle' });
+      }
+      if (opts?.trunkId) {
+        const [tx, tz] = localToWorld(x, z, rotY, 0, -3.88);
+        placeContainer(
+          opts.trunkId,
+          opts.trunkName ?? (opts.isAmbulance ? 'Ambulance Rear Bay' : 'Service Van Cargo Doors'),
+          tx,
+          tz,
+          'vehicle_trunk',
+          opts.trunkItems,
+          { rotY: rotY + Math.PI }
+        );
+      }
+    };
+
+    const placeCar = (
+      x: number,
+      z: number,
+      rotY: number,
+      burning = false,
+      trunkOpts?: { id: string; name: string; items?: ItemStack[] }
+    ) => {
+      const y = getHeightAt(x, z);
+      const tint = CAR_TINTS[Math.floor(rng() * CAR_TINTS.length)];
+      batcher.add('ruined_car', x, y, z, rotY, 1, tint);
+      reserveZone(x, z, 3.0);
+      addLocalBox(x, y, z, rotY, -1.02, 1.02, 0, 1.42, -2.25, 2.25, true, false, true);
+      if (burning) {
+        fireSites.push({ pos: new THREE.Vector3(x, y + 0.95, z), scale: 1.25, kind: 'vehicle' });
+      }
+      if (trunkOpts) {
+        const [tx, tz] = localToWorld(x, z, rotY, 0, -3.22);
+        placeContainer(trunkOpts.id, trunkOpts.name, tx, tz, 'vehicle_trunk', trunkOpts.items, {
+          rotY: rotY + Math.PI,
+        });
+      }
+    };
+
+    const placeBus = (x: number, z: number, rotY: number, burning = false, isSchoolBus = false) => {
+      const y = getHeightAt(x, z);
+      const tint = isSchoolBus ? 0xc48b28 : rng() < 0.5 ? 0x3b4d5e : 0x5c5342;
+      batcher.add('abandoned_bus', x, y, z, rotY, 1, tint);
+      reserveZone(x, z, 6.2);
+      addLocalBox(x, y, z, rotY, -1.35, 1.35, 0, 3.15, -5.85, 5.85, false, false, true);
+      if (burning) {
+        fireSites.push({ pos: new THREE.Vector3(x, y + 1.5, z), scale: 1.55, kind: 'vehicle' });
+      }
+    };
+
+    const placeDumpster = (x: number, z: number, rotY: number, tintHex?: number) => {
+      const y = getHeightAt(x, z);
+      const tint = tintHex ?? DUMPSTER_TINTS[Math.floor(rng() * DUMPSTER_TINTS.length)];
+      batcher.add('dumpster_alley_bin', x, y, z, rotY, 1, tint);
+      reserveZone(x, z, 1.6);
+      addLocalBox(x, y, z, rotY, -1.05, 1.05, 0, 1.4, -0.78, 0.77, true, false, true);
+    };
+
+    const placeFireHydrant = (x: number, z: number, rotY = 0) => {
+      const y = getHeightAt(x, z);
+      batcher.add('fire_hydrant', x, y, z, rotY, 1, 0xa63329);
+      addBoxCollider(x, z, 0.45, 0.45, y, y + 0.86, true, false);
+    };
+
+    const placeStreetSign = (x: number, z: number, rotY = 0) => {
+      const y = getHeightAt(x, z);
+      batcher.add('street_sign_post', x, y, z, rotY, 1, 0x35684b);
+      addBoxCollider(x, z, 0.35, 0.35, y, y + 2.85, false, false);
+    };
+
+    const placeTrafficPole = (x: number, z: number, rotY: number) => {
+      const y = getHeightAt(x, z);
+      batcher.add('traffic_pole', x, y, z, rotY);
+      addBoxCollider(x, z, 0.54, 0.54, y, y + 6.7, false, false);
+    };
+
+    const placeCornerHydrantAndSign = (ix: number, iz: number, signX = 1, signZ = 1, roadHalf = 7.5) => {
+      const hx = ix + signX * (roadHalf + 1.15);
+      const hz = iz + signZ * (roadHalf + 1.15);
+      const sx = ix - signX * (roadHalf + 1.15);
+      const sz = iz + signZ * (roadHalf + 1.15);
+      if (isSpaceFree(hx, hz, 0.9)) placeFireHydrant(hx, hz, 0);
+      if (isSpaceFree(sx, sz, 0.9)) placeStreetSign(sx, sz, 0.25);
+      if (roadHalf >= 8.5) {
+        const tx = ix + signX * (roadHalf + 1.35);
+        const tz = iz - signZ * (roadHalf + 1.35);
+        if (isSpaceFree(tx, tz, 1.0)) {
+          placeTrafficPole(tx, tz, signX > 0 ? Math.PI : 0);
+        }
+      }
+    };
+
+    const placeFallenTree = (x: number, z: number, rotY: number, scale = 1.0) => {
+      const y = getHeightAt(x, z);
+      batcher.add('fallen_tree_trunk', x, y - 0.04, z, rotY, scale);
+      reserveZone(x, z, 3.6 * scale);
+      addLocalBox(x, y, z, rotY, -3.3 * scale, 3.3 * scale, 0, 1.18 * scale, -0.82 * scale, 0.82 * scale, true, false, true);
+    };
+
+    const placeYardFence = (x: number, z: number, rotY: number) => {
+      const y = getHeightAt(x, z);
+      batcher.add('yard_fence_segment', x, y, z, rotY);
+      addLocalBox(x, y, z, rotY, -3.0, 3.0, 0, 1.85, -0.18, 0.18, false, false);
+    };
+
+    const placeFenceRun = (x0: number, z0: number, count: number, rotY: number, skipSet?: Set<number>) => {
+      const step = 6.0;
+      const dx = Math.cos(rotY) * step;
+      const dz = -Math.sin(rotY) * step;
+      for (let i = 0; i < count; i++) {
+        if (skipSet?.has(i)) continue;
+        placeYardFence(x0 + dx * i, z0 + dz * i, rotY);
+      }
+    };
+
+    const placeRoadSignGantry = (x: number, z: number, rotY = 0) => {
+      const y = getHeightAt(x, z);
+      batcher.add('road_sign_gantry', x, y, z, rotY);
+      addLocalBox(x, y, z, rotY, -8.0, -7.2, 0, 7.55, -0.9, 0.9, false, false);
+      addLocalBox(x, y, z, rotY, 7.2, 8.0, 0, 7.55, -0.9, 0.9, false, false);
+      addLocalBox(x, y, z, rotY, -8.0, 8.0, 6.2, 8.2, -0.9, 0.9, false, true);
+    };
+
+    const placeOverpassSegment = (x: number, z: number, rotY: number, collapsedRamp = false) => {
       const y = getHeightAt(x, z);
       if (!collapsedRamp) {
         batcher.add('overpass_deck_segment', x, y, z, rotY);
@@ -2091,30 +3136,7 @@ export class MapBuilder {
       });
     };
 
-    // Instanced / Batched Props
-    const placeCar = (x: number, z: number, rotY: number, burning = false) => {
-      const y = getHeightAt(x, z);
-      const tint = CAR_TINTS[Math.floor(rng() * CAR_TINTS.length)];
-      batcher.add('ruined_car', x, y, z, rotY, 1, tint);
-      reserveZone(x, z, 3.0);
-      addLocalBox(x, y, z, rotY, -1.02, 1.02, 0, 1.42, -2.25, 2.25, true, false, true);
-      if (burning) {
-        fireSites.push({ pos: new THREE.Vector3(x, y + 0.95, z), scale: 1.25, kind: 'vehicle' });
-      }
-    };
-
-    const placeBus = (x: number, z: number, rotY: number, burning = false) => {
-      const y = getHeightAt(x, z);
-      const tint = rng() < 0.5 ? 0x3b4d5e : 0x5c5342;
-      batcher.add('abandoned_bus', x, y, z, rotY, 1, tint);
-      reserveZone(x, z, 6.2);
-      addLocalBox(x, y, z, rotY, -1.35, 1.35, 0, 3.15, -5.85, 5.85, false, false, true);
-      if (burning) {
-        fireSites.push({ pos: new THREE.Vector3(x, y + 1.5, z), scale: 1.55, kind: 'vehicle' });
-      }
-    };
-
-    const placeContainer = (x: number, z: number, rotY: number, stacked = false, tintIdx?: number) => {
+    const placeContainerBox = (x: number, z: number, rotY: number, stacked = false, tintIdx?: number) => {
       const y = getHeightAt(x, z);
       const tint = CONTAINER_TINTS[tintIdx ?? Math.floor(rng() * CONTAINER_TINTS.length)];
       batcher.add('shipping_container', x, y, z, rotY, 1, tint);
@@ -2174,14 +3196,8 @@ export class MapBuilder {
 
     const placeStreetlight = (x: number, z: number, rotY: number, bent = false) => {
       const y = getHeightAt(x, z);
-      batcher.add('streetlight_pole', x, y, z, rotY, 1, undefined, bent ? 0.24 : 0, bent ? 0.15 : 0);
-      addBoxCollider(x, z, 0.55, 0.55, y, y + 8.4, false, false);
-    };
-
-    const placeTrafficPole = (x: number, z: number, rotY: number) => {
-      const y = getHeightAt(x, z);
-      batcher.add('traffic_pole', x, y, z, rotY);
-      addBoxCollider(x, z, 0.58, 0.58, y, y + 6.7, false, false);
+      batcher.add('streetlight_pole', x, y, z, rotY, 1, undefined, bent ? 0.22 : 0, bent ? 0.14 : 0);
+      addBoxCollider(x, z, 0.52, 0.52, y, y + 8.4, false, false);
     };
 
     const placeBurnBarrel = (x: number, z: number) => {
@@ -2202,108 +3218,15 @@ export class MapBuilder {
     const placeDeadTree = (x: number, z: number, scale = 1.0) => {
       const y = getHeightAt(x, z);
       batcher.add('dead_tree', x, y - 0.05, z, rng() * Math.PI * 2, scale);
-      addBoxCollider(x, z, 0.75 * scale, 0.75 * scale, y, y + 6.0 * scale, false, false);
+      addBoxCollider(x, z, 0.72 * scale, 0.72 * scale, y, y + 6.0 * scale, false, false);
     };
 
-    // Instanced Crate & Vault Builder (ZERO per-crate Meshes — ALL bodies merge into static world,
-    // ALL lids render in 1 InstancedMesh, ALL LEDs render in 1 InstancedMesh = 2 draw calls TOTAL!)
-    const placeCrate = (
-      id: string,
-      name: string,
-      x: number,
-      z: number,
-      items: ItemStack[],
-      opts?: {
-        isObjective?: boolean;
-        rarity?: MapLootCrate['rarity'];
-        logId?: string;
-        rotY?: number;
-      }
-    ): MapLootCrate => {
-      const isObjective = Boolean(opts?.isObjective);
-      const rarity: MapLootCrate['rarity'] =
-        opts?.rarity ?? (isObjective ? 'objective' : 'common');
-
-      const cr = new THREE.Group();
-      const pos = new THREE.Vector3(x, getHeightAt(x, z), z);
-      cr.position.copy(pos);
-      cr.rotation.y = opts?.rotY ?? rng() * Math.PI * 2;
-      root.add(cr);
-
-      const lidProxy = new THREE.Object3D();
-      lidProxy.name = 'Crate_Lid';
-      lidProxy.position.copy(crateTpl.lidPos);
-      cr.add(lidProxy);
-
-      // Lightweight proxy material (never bound to a rendered Mesh -> 0 WebGL shader compiles!)
-      // Read by crateLedInst.onBeforeRender so RaidManager's ledMat mutations sync automatically.
-      const ledMat = new THREE.MeshStandardMaterial({
-        color: isObjective
-          ? 0x6af2ff
-          : rarity === 'medical'
-          ? 0x7bffb8
-          : rarity === 'military'
-          ? 0xffbe5c
-          : 0xffb347,
-        emissive: isObjective
-          ? 0x28e6ff
-          : rarity === 'medical'
-          ? 0x2ef28a
-          : rarity === 'military'
-          ? 0xff9226
-          : 0xff7b1c,
-        emissiveIntensity: isObjective ? 4.5 : rarity === 'common' ? 2.7 : 3.2,
-      });
-      ownedMaterials.push(ledMat);
-
-      instancedLootProxies.push({
-        rootGroup: cr,
-        lidProxy,
-        ledProxyMat: ledMat,
-        lastRotX: Number.NaN,
-        lastEmissiveHex: -1,
-        lastEmissiveIntensity: -1,
-      });
-
-      const crate: MapLootCrate = {
-        id,
-        name,
-        pos,
-        items,
-        opened: false,
-        searched: false,
-        isObjective,
-        rarity,
-        logId: opts?.logId,
-        mesh: cr,
-        lidMesh: lidProxy,
-        ledMat,
-      };
-      crates.push(crate);
-      return crate;
-    };
-
-    const placeInteriorCrate = (
-      bx: number,
-      bz: number,
-      bRotY: number,
-      lx: number,
-      lz: number,
-      id: string,
-      name: string,
-      items: ItemStack[],
-      opts?: {
-        isObjective?: boolean;
-        rarity?: MapLootCrate['rarity'];
-        logId?: string;
-        localRotY?: number;
-      }
-    ): MapLootCrate => {
-      const [wx, wz] = localToWorld(bx, bz, bRotY, lx, lz);
-      return placeCrate(id, name, wx, wz, items, {
-        ...opts,
-        rotY: bRotY + (opts?.localRotY ?? 0),
-      });
+    const placeRuinedBuilding = (x: number, z: number, rotY: number, scale = 1.0) => {
+      const y = getHeightAt(x, z);
+      batcher.add('ruined_building', x, y, z, rotY, scale);
+      reserveZone(x, z, 6.2 * scale);
+      addBoxCollider(x, z, 9.2 * scale, 8.6 * scale, y, y + 7.5 * scale, false, true);
+      buildings.push({ x, z, w: 9.4 * scale, d: 8.8 * scale, rotY, enterable: false });
     };
 
     const placeTerminal = (
@@ -2320,17 +3243,15 @@ export class MapBuilder {
       tm.rotation.y = rotY;
       root.add(tm);
 
-      // Lightweight proxy materials (never bound to a rendered Mesh -> 0 WebGL shader compiles!)
-      // Synced by termScreenInst / termLedInst onBeforeRender when RaidManager hacks the terminal.
       const screenMat = new THREE.MeshStandardMaterial({
         color: 0x56f0ff,
         emissive: 0x1ed8ff,
-        emissiveIntensity: 3.2,
+        emissiveIntensity: 2.8,
       });
       const ledMat = new THREE.MeshStandardMaterial({
         color: 0xffb347,
         emissive: 0xff7b1c,
-        emissiveIntensity: 2.7,
+        emissiveIntensity: 2.3,
       });
       ownedMaterials.push(screenMat, ledMat);
 
@@ -2389,7 +3310,7 @@ export class MapBuilder {
       const ledMat = new THREE.MeshStandardMaterial({
         color: 0xff5a45,
         emissive: 0xff2b1c,
-        emissiveIntensity: 4.2,
+        emissiveIntensity: 3.4,
       });
       ownedMaterials.push(ledMat);
 
@@ -2421,6 +3342,7 @@ export class MapBuilder {
       return vault;
     };
 
+    // Grounded Rugged Vanguard Signal Black-Box Transponder (replaces floating geometric orbs!)
     const placeStoryLogNode = (
       logId: string,
       name: string,
@@ -2430,16 +3352,17 @@ export class MapBuilder {
       const grp = new THREE.Group();
       const pos = new THREE.Vector3(x, getHeightAt(x, z), z);
       grp.position.copy(pos);
+      grp.rotation.y = rng() * Math.PI * 2;
       root.add(grp);
 
       const ledMat = new THREE.MeshStandardMaterial({
-        color: 0x62f2ff,
-        emissive: 0x22dcff,
-        emissiveIntensity: 3.8,
+        color: 0xffba52,
+        emissive: 0xff8224,
+        emissiveIntensity: 2.35,
       });
       ownedMaterials.push(ledMat);
 
-      instancedLogOrbProxies.push({
+      instancedLogBeaconProxies.push({
         rootGroup: grp,
         ledProxyMat: ledMat,
         lastEmissiveHex: -1,
@@ -2538,34 +3461,6 @@ export class MapBuilder {
       });
     };
 
-    const randomLoot = (tier: 'common' | 'military' | 'medical'): ItemStack[] => {
-      if (tier === 'medical') {
-        const items: ItemStack[] = [{ itemId: 'suture_kit', qty: 1 }];
-        if (rng() < 0.72) items.push({ itemId: 'water_filter', qty: 1 });
-        if (chapter.id !== 'prologue' && rng() < 0.25) items.push({ itemId: 'conduit_keycard', qty: 1 });
-        return items;
-      }
-      if (tier === 'military') {
-        const items: ItemStack[] = [
-          { itemId: 'ammo_tin', qty: 1 },
-          { itemId: rng() < 0.65 ? 'armor_plate' : 'scrap_alloy', qty: 1 },
-        ];
-        if (chapter.id !== 'prologue' && rng() < 0.22) items.push({ itemId: 'conduit_keycard', qty: 1 });
-        return items;
-      }
-      const pool = ['scrap_alloy', 'water_filter', 'ammo_tin', 'suture_kit', 'armor_plate'];
-      const picks: ItemStack[] = [];
-      const count = 2 + Math.floor(rng() * 2);
-      for (let i = 0; i < count; i++) {
-        const id = pool[Math.floor(rng() * (chapter.id === 'prologue' ? 3 : pool.length))];
-        picks.push({ itemId: id, qty: 1 });
-      }
-      if (chapter.id !== 'prologue' && rng() < 0.18) {
-        picks.push({ itemId: 'harmonic_core', qty: 1 });
-      }
-      return picks;
-    };
-
     // =========================================================================
     // 3. QUARANTINE WALL PERIMETER (Batched quarantine_wall_segment.glb)
     // =========================================================================
@@ -2581,13 +3476,8 @@ export class MapBuilder {
       batcher.add('quarantine_wall_segment', perimeterOffset, getHeightAt(perimeterOffset, offset), offset, -Math.PI / 2);
     }
 
-    const decalBuilder = new MergedQuadBuilder();
-    const sidewalkBuilder = new MergedQuadBuilder();
-    const railBuilder = new MergedQuadBuilder();
-    const waterBuilder = new MergedQuadBuilder();
-
     // =========================================================================
-    // 4. ALL 5 MASSIVE MULTI-NEIGHBORHOOD OPEN-WORLD CHAPTERS (320m - 480m!)
+    // 4. ALL 5 DENSE OUTSKIRTS-TO-DOWNTOWN SANDBOXES (380m -> 520m, ZERO GAPS!)
     // =========================================================================
     let playerSpawn = new THREE.Vector3(0, 0, half - 36);
     let objectivePos = new THREE.Vector3(0, 0, 0);
@@ -2604,1139 +3494,1029 @@ export class MapBuilder {
     }> = [];
     let patrolEdges: Array<[string, string]> = [];
 
-    if (chapter.theme === 'overpass') {
+    if (chapter.id === 'prologue') {
       // =======================================================================
-      // PROLOGUE (320m) — SECTOR 04: HIGHWAY VIADUCT, CEDAR SUBURBS & CLINIC STRIP
-      // POIs: pro_south_entry(0,120), pro_cedar_suburb(-88,36), pro_strip_clinic(88,24),
-      //       pro_viaduct(0,-8), pro_north_toll(-6,-102), pro_metro_hatch(84,-108)
+      // PROLOGUE (380m, half=190m) — DAY 47: OAKRIDGE SUBURBS
+      // Exact #87 POIs: pro_south_entry(0,142), pro_cedar_suburb(-106,42),
+      //   pro_strip_clinic(106,32), pro_viaduct(0,-10), pro_north_toll(-12,-124),
+      //   pro_metro_hatch(102,-128)
       // =======================================================================
-      playerSpawn = new THREE.Vector3(0, getHeightAt(0, 124), 124);
-      reserveZone(0, 124, 9.0);
-      objectivePos = new THREE.Vector3(-4.5, getHeightAt(-4.5, -2), -2);
+      playerSpawn = new THREE.Vector3(0, getHeightAt(0, 152), 152);
+      reserveZone(0, 152, 9.5);
+      objectivePos = new THREE.Vector3(-6, getHeightAt(-6, -12), -12);
 
-      // Multi-Neighborhood Road Network
-      roads.push({ x: 0, z: 0, w: 24, d: 292, kind: 'highway' });
-      roads.push({ x: -64, z: 10, w: 14, d: 224, kind: 'street' });
-      roads.push({ x: -114, z: 10, w: 12, d: 196, kind: 'street' });
-      roads.push({ x: 64, z: 10, w: 14, d: 224, kind: 'street' });
-      roads.push({ x: 114, z: 10, w: 12, d: 196, kind: 'street' });
-      roads.push({ x: 0, z: 80, w: 256, d: 14, kind: 'street' });
-      roads.push({ x: 0, z: -60, w: 256, d: 14, kind: 'street' });
-      roads.push({ x: 0, z: -110, w: 244, d: 14, kind: 'street' });
+      // Complete Real 3D Asphalt Street & Sidewalk Network + South Cul-de-Sac Court!
+      roadNet.addNS(0, -168, 136, 16, 'highway', true, 2.6);
+      roadNet.addNS(-76, -158, 134, 13, 'street', true, 2.2);
+      roadNet.addNS(-138, -150, 134, 12, 'street', true, 2.0);
+      roadNet.addNS(76, -158, 134, 13, 'street', true, 2.2);
+      roadNet.addNS(138, -150, 134, 12, 'street', true, 2.0);
+      roadNet.addEW(96, -162, 162, 13, 'street', true, 2.2);
+      roadNet.addEW(24, -162, 162, 13, 'street', true, 2.2);
+      roadNet.addEW(-52, -162, 162, 13, 'street', true, 2.2);
+      roadNet.addEW(-124, -168, 168, 16, 'highway', true, 2.4);
 
-      // Highway Markings & Crosswalks
-      decalBuilder.addTerrainStrip(0, -142, 0, 142, 0.72, 0.0, 0.25, 0.28, 0.035, getHeightAt, 48);
-      decalBuilder.addTerrainStrip(-5.6, -142, -5.6, 142, 0.45, 0.25, 0.5, 0.16, 0.035, getHeightAt, 40);
-      decalBuilder.addTerrainStrip(5.6, -142, 5.6, 142, 0.45, 0.25, 0.5, 0.16, 0.035, getHeightAt, 40);
-      decalBuilder.addTerrainStrip(-11.2, -142, -11.2, 142, 0.48, 0.5, 0.75, 0.22, 0.035, getHeightAt, 40);
-      decalBuilder.addTerrainStrip(11.2, -142, 11.2, 142, 0.48, 0.5, 0.75, 0.22, 0.035, getHeightAt, 40);
-      decalBuilder.addTerrainStrip(-114, 80, 114, 80, 0.55, 0.0, 0.25, 0.24, 0.035, getHeightAt, 32);
-      decalBuilder.addTerrainStrip(-114, -60, 114, -60, 0.55, 0.0, 0.25, 0.24, 0.035, getHeightAt, 32);
-      decalBuilder.addTerrainStrip(-10, 96, 10, 96, 3.2, 0.75, 1.0, 0.1, 0.04, getHeightAt, 6, [0.5, 1.0]);
-      decalBuilder.addTerrainStrip(-10, -86, 10, -86, 2.4, 0.75, 1.0, 0.1, 0.04, getHeightAt, 6, [0.0, 0.25]);
+      // Paved Oakridge Cul-de-Sac South Court at (0, 148)
+      roads.push({ x: 0, z: 148, w: 34, d: 28, kind: 'plaza' });
+      asphaltBuilder.addWorldAsphaltRect(-17, 17, 136, 162, 0.036, 0.22, getHeightAt);
+      sidewalkBuilder.addSlab(0, 164.5, 36, 3.2, 0.145, 0.24, getHeightAt);
 
-      // Raised Highway Sidewalks & Suburb Curbs
-      sidewalkBuilder.addSlab(-14.2, 0, 3.8, 280, 0.18, 0.25, getHeightAt);
-      sidewalkBuilder.addSlab(14.2, 0, 3.8, 280, 0.18, 0.25, getHeightAt);
-      sidewalkBuilder.addSlab(-64, 18, 2.4, 120, 0.14, 0.25, getHeightAt);
-      sidewalkBuilder.addSlab(64, 18, 2.4, 120, 0.14, 0.25, getHeightAt);
+      // Utility Pole Chains & Sagging Overhead Powerlines along Maple, Route 9, Oakridge Way & Timberline
+      placeUtilityPoleChain([
+        [-11.2, 132], [-11.2, 92], [-11.2, 54], [-11.2, 16], [-11.2, -22], [-11.2, -62], [-11.2, -98], [-11.2, -134],
+      ]);
+      placeUtilityPoleChain([
+        [-85.0, 124], [-85.0, 86], [-85.0, 48], [-85.0, 10], [-85.0, -28], [-85.0, -68], [-85.0, -106],
+      ]);
+      placeUtilityPoleChain([
+        [85.0, 124], [85.0, 86], [85.0, 48], [85.0, 10], [85.0, -28], [85.0, -68], [85.0, -106],
+      ]);
+      placeUtilityPoleChain([
+        [-148, -135], [-110, -135], [-72, -135], [-34, -135], [4, -135], [42, -135], [80, -135], [118, -135],
+      ]);
 
-      // Central Highway Collapsed Viaduct + Overhead Sign Gantries
-      placeRoadSignGantry(0, 94, 0);
-      placeOverpassSegment(0, 34, Math.PI / 2, false);
-      placeOverpassSegment(0, -4, Math.PI / 2, true);
-      placeOverpassSegment(0, -40, Math.PI / 2, false);
-      placeRoadSignGantry(0, -76, 0);
+      // --- 1. OAKRIDGE CUL-DE-SAC SOUTH (4 Enterable Family Homes + Driveways + Mailboxes!) ---
+      placeHouse(-34, 148, Math.PI / 2, 'Oakridge Cul-de-Sac #1', 'salvage', { drivewayLen: 10 });
+      placeInteriorContainer(-34, 148, Math.PI / 2, 2.8, -3.1, 'pro_cul_1', 'Cul-de-Sac Kitchen Pantry', 'pantry_rations');
+      placeHouse(34, 148, -Math.PI / 2, 'Oakridge Cul-de-Sac #2', 'salvage', { drivewayLen: 10 });
+      placeInteriorContainer(34, 148, -Math.PI / 2, -3.1, -2.8, 'pro_cul_2', 'Cul-de-Sac Bathroom Cabinet', 'medicine_cabinet');
+      placeHouse(-106, 126, Math.PI, 'South Maple Residence #101', 'salvage', { drivewayLen: 11 });
+      placeInteriorContainer(-106, 126, Math.PI, -3.0, -2.6, 'pro_cul_3', 'Hallway Evacuation Duffel', 'civilian_duffel');
+      placeHouse(106, 126, Math.PI, 'South Birch Residence #102', 'salvage', { drivewayLen: 11 });
+      placeInteriorContainer(106, 126, Math.PI, 2.8, -3.1, 'pro_cul_4', 'Birch Home Pantry Rack', 'pantry_rations');
 
-      // --- WEST NEIGHBORHOOD: CEDAR ROW SUBURB (8 Enterable Buildings!) ---
-      const cedarHouses: Array<[number, number, number, string]> = [
-        [-44, 58, -Math.PI / 2, 'Cedar Row #102'],
-        [-44, 24, -Math.PI / 2, 'Cedar Row #104'],
-        [-44, -12, -Math.PI / 2, 'Cedar Row #106'],
-        [-86, 58, Math.PI / 2, 'Cedar Row #103'],
-        [-86, 24, Math.PI / 2, 'Cedar Row #105'],
-        [-86, -12, Math.PI / 2, 'Cedar Row #107'],
-        [-134, 36, Math.PI / 2, 'Elm Lane Corner House'],
+      // --- 2. MAPLE & CEDAR RESIDENTIAL ROW (West, 9 Enterables: 8 Two-Story Homes + 1 Suburban Garage) ---
+      const mapleHouses: Array<[number, number, number, string, ContainerArchetype]> = [
+        [-46, 62, -Math.PI / 2, 'Maple Row #202', 'pantry_rations'],
+        [-46, -14, -Math.PI / 2, 'Maple Row #204', 'medicine_cabinet'],
+        [-106, 62, Math.PI / 2, 'Maple Row #203', 'medicine_cabinet'],
+        [-106, -14, Math.PI / 2, 'Maple Row #205', 'pantry_rations'],
+        [-164, 62, Math.PI / 2, 'Cedar Lane #301', 'civilian_duffel'],
+        [-164, -14, Math.PI / 2, 'Cedar Lane #303', 'pantry_rations'],
+        [-106, -88, 0, 'North Cedar Cottage #307', 'medicine_cabinet'],
+        [-164, -88, Math.PI / 2, 'Timberline Corner House #309', 'civilian_duffel'],
       ];
-      cedarHouses.forEach(([hx, hz, hr, hName], idx) => {
-        placeHouse(hx, hz, hr, hName, 'salvage');
-        placeInteriorCrate(
+      mapleHouses.forEach(([hx, hz, hr, hName, kind], idx) => {
+        placeHouse(hx, hz, hr, hName, 'salvage', { drivewayLen: 10.5 });
+        const custom =
+          idx === 2
+            ? [
+                { itemId: 'antiseptic_cloth', qty: 2 },
+                { itemId: 'conduit_keycard', qty: 1 },
+              ]
+            : undefined;
+        placeInteriorContainer(
           hx,
           hz,
           hr,
-          -2.4,
-          -2.0,
-          `pro_cedar_${idx}`,
-          `${hName} Stash`,
-          idx === 4
-            ? [{ itemId: 'conduit_keycard', qty: 1 }, { itemId: 'suture_kit', qty: 1 }]
-            : randomLoot(idx % 3 === 0 ? 'medical' : 'common'),
-          { rarity: idx % 3 === 0 ? 'medical' : 'common' }
+          kind === 'pantry_rations' ? 2.8 : -3.0,
+          -2.9,
+          `pro_maple_${idx}`,
+          `${hName} ${CONTAINER_ARCHETYPE_META[kind].label}`,
+          kind,
+          custom
         );
       });
-      placeGarage(-86, -42, 0, 'Cedar Row Workshop', 'armory');
-      placeInteriorCrate(-86, -42, 0, -2.4, -2.4, 'pro_cedar_gar', 'Workshop Tool Locker', randomLoot('military'), {
-        rarity: 'military',
+      placeGarage(-46, -88, -Math.PI / 2, 'Maple Lawn & Auto Workshop', 'salvage');
+      placeInteriorContainer(-46, -88, -Math.PI / 2, -2.4, -2.5, 'pro_maple_gar', 'Maple Garage Workbench', 'workbench_toolbox');
+
+      // Fenced Suburban Backyards & Fallen Storm Oaks across Maple/Cedar Lawns
+      placeFenceRun(-34, 44, 2, Math.PI / 2);
+      placeFenceRun(-118, 44, 2, Math.PI / 2);
+      placeFenceRun(-118, -32, 2, Math.PI / 2);
+      placeFenceRun(-154, 78, 2, 0);
+      placeFallenTree(-122, 44, 0.35, 1.0);
+      placeFallenTree(-56, 124, -0.42, 0.95);
+
+      // --- 3. ROUTE 9 GAS & SCHOOL BUS STOP (Center, 1 Enterable Service Station + Bus Shelter + School Bus!) ---
+      placeGasStation(-30, -14, Math.PI / 2, 'Route 9 Service Station', 'salvage');
+      placeInteriorContainer(-30, -14, Math.PI / 2, 0.4, -5.1, 'pro_r9_kiosk', 'Route 9 Kiosk Pantry', 'pantry_rations');
+      placeBusStopShelter(13.5, -14, -Math.PI / 2);
+      placeContainer('pro_bus_duffel', 'Commuter Bus-Stop Duffel', 12.8, -14, 'civilian_duffel', undefined, { rotY: -Math.PI / 2 });
+      placeBus(4.8, -2, 0.14, false, true); // Stalled yellow school bus on Route 9 curb lane!
+      placeBusStopShelter(-13.5, 62, Math.PI / 2);
+
+      // Vanguard Two Scout Wreck & Primary Objective Black-Box #01!
+      placePickupTruck(-5.5, -18, 0.38, {
+        burning: true,
+        tintHex: 0x3b4a3e,
+        trunkId: 'pro_scout_trunk',
+        trunkName: 'Vanguard Scout Tailgate',
       });
-
-      // Fenced Suburban Backyards & Alleys (open gates for flanking!)
-      placeFenceRun(-34, 42, 2, Math.PI / 2);
-      placeFenceRun(-34, 6, 2, Math.PI / 2);
-      placeFenceRun(-96, 42, 2, Math.PI / 2);
-      placeFenceRun(-96, 6, 2, Math.PI / 2);
-      placeFenceRun(-124, 58, 3, 0, new Set([1]));
-      placeFenceRun(-124, 14, 3, 0, new Set([1]));
-
-      // --- EAST NEIGHBORHOOD: HIGHWAY STRIP & TRIAGE CLINIC (6 Enterable Buildings!) ---
-      placeClinic(94, 24, -Math.PI / 2, 'Highway Triage Clinic', 'med');
-      placeInteriorCrate(
-        94,
-        24,
-        -Math.PI / 2,
-        0.0,
-        -3.2,
-        'pro_clinic_med',
-        'Triage Trauma Cabinet',
-        [
-          { itemId: 'suture_kit', qty: 2 },
-          { itemId: 'water_filter', qty: 1 },
-        ],
-        { rarity: 'medical', logId: 'log_01' }
-      );
-      placeInteriorCrate(94, 24, -Math.PI / 2, -4.4, -3.2, 'pro_clinic_aid', 'Exam Room Supply Case', randomLoot('medical'), {
-        rarity: 'medical',
-      });
-
-      placeGasStation(42, 50, Math.PI / 2, 'Route 4 Service Station', 'salvage');
-      placeInteriorCrate(42, 50, Math.PI / 2, 0.3, -5.2, 'pro_gas_kiosk', 'Fuel Kiosk Register Box', randomLoot('common'), {
-        rarity: 'common',
-      });
-
-      placeStorefrontEnterable(94, 58, -Math.PI / 2, 'Roadside Pharmacy', 'med');
-      placeInteriorCrate(94, 58, -Math.PI / 2, -2.2, -2.2, 'pro_pharm', 'Pharmacy Counter Case', randomLoot('medical'), {
-        rarity: 'medical',
-      });
-
-      placeStorefrontEnterable(94, -12, -Math.PI / 2, 'Strip Hardware Mart', 'salvage');
-      placeInteriorCrate(94, -12, -Math.PI / 2, -2.2, -2.2, 'pro_hw', 'Hardware Salvage Crate', randomLoot('common'), {
-        rarity: 'common',
-      });
-
-      placeGarage(42, 6, Math.PI / 2, 'Highway Auto Garage', 'armory');
-      placeInteriorCrate(42, 6, Math.PI / 2, -2.4, -2.4, 'pro_east_gar', 'Mechanic Parts Cache', randomLoot('military'), {
-        rarity: 'military',
-      });
-
-      placeHouse(134, 24, -Math.PI / 2, 'Clinic Caretaker House', 'med');
-      placeInteriorCrate(134, 24, -Math.PI / 2, -2.4, -2.0, 'pro_care_hs', 'Caretaker Emergency Bag', randomLoot('medical'), {
-        rarity: 'medical',
-      });
-
-      // --- NORTH TOLL CHECKPOINT & SUBURB CONDUIT (3 Enterable Buildings!) ---
-      placeWarehouseEnterable(-42, -92, Math.PI / 2, 'North Toll Maintenance Depot', 'armory');
-      placeInteriorCrate(-42, -92, Math.PI / 2, -4.5, -3.2, 'pro_toll_mil', 'Toll Armory Case', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeGarage(42, -92, -Math.PI / 2, 'Metro Tool Bay', 'armory');
-      placeInteriorCrate(42, -92, -Math.PI / 2, -2.4, -2.4, 'pro_metro_bay', 'Transit Maintenance Case', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeHouse(-114, -84, 0, 'West Conduit Watchhouse', 'salvage');
-      placeInteriorCrate(-114, -84, 0, -2.4, -2.0, 'pro_watch_hs', 'Watchhouse Stash', randomLoot('common'), {
-        rarity: 'common',
-      });
-
-      // Outer Perimeter Apartment Shells framing the metropolitan horizon
-      placeApartmentShell(-138, -130, 0, 0.95);
-      placeApartmentShell(138, -130, 0, 1.0);
-      placeApartmentShell(-138, 126, Math.PI, 0.9);
-      placeApartmentShell(138, 126, Math.PI, 1.05);
-      placeApartmentShell(-140, -34, Math.PI / 2, 0.92);
-      placeApartmentShell(140, -34, -Math.PI / 2, 0.98);
-
-      // Highway Convoy Pileup, Sandbag QZ Blockade, North Toll Checkpoint & Suburb Parked Cars
-      placeSandbagBunker(-5.5, 102, 0);
-      placeSandbagBunker(5.5, 102, 0);
-      placeBarricade(-10.5, 104, 0.15);
-      placeBarricade(10.5, 104, -0.15);
-      placeBurnBarrel(-9.0, 108);
-      placeBurnBarrel(9.0, 100);
-
-      placeBus(4.0, 52, 0.25, true);
-      placeBus(-4.2, -28, -0.22, false);
-      placeCar(-7.2, 86, 0.2, false);
-      placeCar(7.4, 70, -0.28, false);
-      placeCar(-7.8, 22, 0.16, true);
-      placeCar(8.0, 12, -0.35, false);
-      placeCar(-7.4, -18, -0.2, false);
-      placeCar(7.2, -50, 0.3, true);
-      // Suburban & Strip parked cars
-      placeCar(-54, 48, 0.05, false);
-      placeCar(-74, 12, -0.1, false);
-      placeCar(-104, 42, 0.12, false);
-      placeCar(54, 34, -0.08, false);
-      placeCar(76, 18, 0.14, true);
-      placeCar(74, -24, -0.2, false);
-      placeCar(-20, -104, 0.35, false);
-      placeCar(22, -100, -0.3, true);
-
-      placeBarricade(-4.5, 62, 0.1);
-      placeBarricade(4.5, 18, -0.15);
-      placeBarricade(-10, -96, 0.12);
-      placeBarricade(10, -96, -0.12);
-      placeSandbagBunker(-14, -106, 0);
-      placeSandbagBunker(14, -106, 0);
-      placeOpenContainer(-22, -118, 0, 1);
-      placeOpenContainer(22, -118, Math.PI, 0);
-      placeContainer(30, -124, Math.PI / 2, false, 2);
-
-      for (const lz of [-124, -84, -44, -4, 36, 76, 116]) {
-        placeStreetlight(-13.4, lz, Math.PI / 2, lz === -4);
-        placeStreetlight(13.4, lz, -Math.PI / 2, lz === 36);
-      }
-      placeTrafficPole(-13, 86, 0);
-      placeTrafficPole(13, 86, Math.PI);
-      placeTrafficPole(-13, -54, 0);
-      placeTrafficPole(13, -54, Math.PI);
-
-      for (const [bx, bz] of [
-        [-64, 72],
-        [64, 72],
-        [-18, -104],
-        [18, -104],
-        [78, -104],
-        [-108, -112],
-      ]) {
-        placeBurnBarrel(bx, bz);
-      }
-
-      for (const [tx, tz] of [
-        [-54, 72], [-74, 40], [-102, 2], [-128, 60], [-126, -12],
-        [52, 72], [122, 48], [122, -2], [28, 22], [28, -28],
-        [-28, -50], [28, -74], [-72, -122], [116, -84],
-      ]) {
-        placeDeadTree(tx, tz, 0.92 + rng() * 0.25);
-      }
-      for (let i = 0; i < 24; i++) {
-        const rx = (rng() - 0.5) * 260;
-        const rz = (rng() - 0.5) * 260;
-        if (isSpaceFree(rx, rz, 3.5)) placeRubble(rx, rz, 0.9 + rng() * 0.35, false);
-      }
-
-      // Objective + Exterior Crates (total 22 crates: 16 indoors + 6 exterior!)
-      placeCrate(
+      placeContainer(
         'obj_bb',
-        'Vanguard Two Fallen Pack',
-        -4.5,
-        -2,
+        'Vanguard Two Drop-Team Case',
+        -6.2,
+        -11.5,
+        'drop_team_case',
         [
           { itemId: 'blackbox_01', qty: 1 },
-          { itemId: 'scrap_alloy', qty: 2 },
+          { itemId: 'antiseptic_cloth', qty: 2 },
           { itemId: 'ammo_tin', qty: 1 },
         ],
-        { isObjective: true, rarity: 'objective', logId: 'log_02', rotY: 0.4 }
+        { isObjective: true, rarity: 'objective', rotY: 0.4 }
       );
-      placeCrate('pro_qz_mil', 'South QZ Checkpoint Munitions', 9.5, 98, randomLoot('military'), { rarity: 'military' });
-      placeCrate('pro_ditch_salv', 'Highway Ditch Salvage Crate', 26, 16, randomLoot('common'), { rarity: 'common' });
-      placeCrate('pro_toll_cont_w', 'North Toll Container Cache', -22, -118, randomLoot('military'), { rarity: 'military' });
-      placeCrate('pro_toll_cont_e', 'East Siding Supply Box', 22, -118, randomLoot('common'), { rarity: 'common' });
-      placeCrate('pro_backyard', 'Cedar Backyard Stash', -102, 24, randomLoot('common'), { rarity: 'common' });
 
-      // 1 Field Terminal + 1 Locked Vault (inside North Toll Maintenance Depot!)
-      placeTerminal('term_pro', 'Viaduct Telemetry Terminal', -20, 44, Math.PI / 2, {
+      // --- 4. OAKRIDGE PHARMACY & CORNER DINER + SE SUBURBAN BLOCK (7 Enterables — ZERO SE Gap!) ---
+      placeClinic(106, 56, -Math.PI / 2, 'Oakridge Neighborhood Pharmacy', 'med');
+      placeInteriorContainer(
+        106,
+        56,
+        -Math.PI / 2,
+        -4.4,
+        -2.2,
+        'pro_pharm_cab1',
+        'Oakridge Pharmacy Dispensary',
+        'medicine_cabinet',
+        [
+          { itemId: 'antiseptic_cloth', qty: 2 },
+          { itemId: 'suture_kit', qty: 1 },
+          { itemId: 'chem_cell', qty: 1 },
+        ]
+      );
+      placeInteriorContainer(106, 56, -Math.PI / 2, 4.4, -2.2, 'pro_pharm_cab2', 'Prescription Aid Cabinet', 'medicine_cabinet');
+
+      placeBodegaDiner(46, 56, -Math.PI / 2, 'Oakridge Corner Diner', 'salvage', 0xb84336);
+      placeInteriorContainer(46, 56, -Math.PI / 2, -3.2, -2.8, 'pro_diner_pan', 'Corner Diner Kitchen Rack', 'pantry_rations');
+      placeDumpster(46, 66, 0);
+
+      placeBodegaDiner(106, -14, -Math.PI / 2, 'Birch St. Grocery & Deli', 'salvage', 0x2e6448);
+      placeInteriorContainer(106, -14, -Math.PI / 2, -3.2, -2.8, 'pro_deli_pan', 'Birch Deli Stock Shelf', 'pantry_rations');
+      placeDumpster(116, -14, Math.PI / 2);
+
+      placeHouse(164, 56, -Math.PI / 2, 'Birch Avenue Home #402', 'salvage', { drivewayLen: 10 });
+      placeInteriorContainer(164, 56, -Math.PI / 2, -3.0, -2.8, 'pro_birch_1', 'Birch Bathroom Cabinet', 'medicine_cabinet');
+      placeHouse(164, -14, -Math.PI / 2, 'Birch Avenue Home #404', 'salvage', { drivewayLen: 10 });
+      placeInteriorContainer(164, -14, -Math.PI / 2, 2.8, -3.0, 'pro_birch_2', 'Birch Kitchen Pantry', 'pantry_rations');
+
+      // SE Interstitial Block (eliminates v3's 96m SE quadrant gap!)
+      placeMotelStrip(108, -86, 0, 'Oakridge Garden Townhomes', 'salvage');
+      placeInteriorContainer(108, -86, 0, -1.45, -2.95, 'pro_se_mot_a', 'Townhome A Medicine Cabinet', 'medicine_cabinet');
+      placeInteriorContainer(108, -86, 0, 4.3, -0.6, 'pro_se_mot_b', 'Townhome B Evac Duffel', 'civilian_duffel');
+      placeGarage(46, -86, Math.PI / 2, 'Station 14 Culvert Service Bay', 'armory');
+      placeInteriorContainer(46, -86, Math.PI / 2, -2.4, -2.5, 'pro_se_gar', 'Culvert Service Workbench', 'workbench_toolbox');
+      placeDumpster(122, -92, 0);
+      placeFallenTree(156, -78, 0.6, 1.0);
+
+      // --- 5. NORTH TIMBERLINE SUBSTATION & FEMA ROADBLOCK (3 Enterables -> Total = 24 Enterables!) ---
+      placeWarehouseEnterable(-24, -156, 0, 'Timberline Power Substation', 'armory');
+      placeInteriorContainer(
+        -24,
+        -156,
+        0,
+        -5.2,
+        -3.4,
+        'pro_sub_tb',
+        'Substation Lineman Workbench',
+        'workbench_toolbox',
+        [
+          { itemId: 'copper_coil', qty: 1 },
+          { itemId: 'scrap_alloy', qty: 2 },
+          { itemId: 'chem_cell', qty: 1 },
+        ]
+      );
+      placeGarage(-96, -156, 0, 'Timberline Line-Crew Garage', 'armory');
+      placeInteriorContainer(-96, -156, 0, -2.4, -2.5, 'pro_sub_gar', 'Line-Crew Tool Chest', 'workbench_toolbox');
+      placeFemaTriageTent(42, -154, 0, 'FEMA North Quarantine Tent', 'med');
+      placeInteriorContainer(42, -154, 0, 0.95, -1.0, 'pro_fema_med', 'Quarantine Triage Cabinet', 'medicine_cabinet');
+
+      placeCheckpointBooth(-5.2, -108, 0);
+      placeContainer('pro_cp_lock', 'FEMA Roadblock Armory Locker', -6.2, -105, 'police_locker', undefined, { rotY: 0 });
+      placeContainer('pro_qz_lock', 'South Evac Cruiser Locker', 11.5, 112, 'police_locker', undefined, { rotY: -Math.PI / 2 });
+      placeContainer('pro_hatch_case', 'Station 14 Vanguard Drop Case', 90, -142, 'drop_team_case');
+
+      // Suburban Driveway & Curbside Vehicles with Searchable Vehicle Trunks (Total = 34 Containers!)
+      placePickupTruck(-68, 42, 0.05, { trunkId: 'pro_trk_1', trunkName: 'Maple Driveway Pickup Bed' });
+      placeDeliveryVan(68, 40, -0.05, { isAmbulance: true, trunkId: 'pro_trk_2', trunkName: 'Pharmacy Ambulance Rear' });
+      placeCar(-130, 8, 0.08, false, { id: 'pro_trk_3', name: 'Cedar Sedan Trunk' });
+      placePickupTruck(130, -34, -0.1, { trunkId: 'pro_trk_4', trunkName: 'Birch Utility Pickup Bed' });
+      placeDeliveryVan(-16, -142, 1.52, { trunkId: 'pro_trk_5', trunkName: 'Substation Service Van' });
+      placeCar(6.2, 72, -0.18, false, { id: 'pro_trk_6', name: 'Route 9 Stranded Sedan Trunk' });
+      placeCar(-6.5, 42, 0.14, false);
+      placeCar(6.5, -72, 0.22, true);
+
+      // Street-Corner Hydrants, Street Signs, Sandbags, Barricades, Streetlights & Suburban Oaks
+      for (const ix of [-76, 0, 76]) {
+        for (const iz of [96, 24, -52, -124]) {
+          placeCornerHydrantAndSign(ix, iz, ix >= 0 ? 1 : -1, 1, 7.5);
+        }
+      }
+      placeSandbagBunker(-6.5, 112, 0);
+      placeSandbagBunker(6.5, 112, 0);
+      placeBarricade(-5.5, -134, 0.12);
+      placeBarricade(5.5, -134, -0.12);
+      for (const lz of [-144, -92, -32, 14, 62, 114]) {
+        placeStreetlight(-10.2, lz, Math.PI / 2, lz === -32);
+        placeStreetlight(10.2, lz, -Math.PI / 2, lz === 62);
+      }
+      for (const [bx, bz] of [[-9, 116], [68, 86], [-68, -64], [14, -134], [92, -118]]) {
+        placeBurnBarrel(bx, bz);
+      }
+      for (const [tx, tz] of [
+        [-22, 126], [22, 126], [-62, 82], [-122, 82], [-156, 28], [-156, -40],
+        [62, 82], [124, 82], [156, 24], [24, 42], [-24, -68], [24, -76], [-124, -144], [128, -144],
+      ]) {
+        placeDeadTree(tx, tz, 0.95 + rng() * 0.25);
+      }
+      for (let i = 0; i < 20; i++) {
+        const rx = (rng() - 0.5) * 320;
+        const rz = (rng() - 0.5) * 320;
+        if (isSpaceFree(rx, rz, 3.8)) placeRubble(rx, rz, 0.85 + rng() * 0.3, false);
+      }
+
+      // 1 Field Terminal (at Oakridge Pharmacy for pro_opt_terminal!) + 1 Locked Armory Vault
+      const [tpX, tpZ] = localToWorld(106, 56, -Math.PI / 2, 0.0, 3.2);
+      placeTerminal('term_pro', 'Oakridge Pharmacy Field Terminal', tpX, tpZ, -Math.PI / 2, {
         unlocksVaultId: 'vault_pro',
         hackDuration: 3.2,
       });
-      const [vpx, vpz] = localToWorld(-42, -92, Math.PI / 2, 3.0, 2.2);
+      const [vpX, vpZ] = localToWorld(-24, -156, 0, 5.2, -3.0);
       placeVault(
         'vault_pro',
-        'North Toll Armory Vault',
-        vpx,
-        vpz,
+        'Timberline Substation Armory Vault',
+        vpX,
+        vpZ,
         [
           { itemId: 'armor_plate', qty: 2 },
           { itemId: 'ammo_tin', qty: 1 },
-          { itemId: 'scrap_alloy', qty: 2 },
+          { itemId: 'copper_coil', qty: 1 },
         ],
-        { linkedTerminalId: 'term_pro', breachDuration: 3.8, rotY: Math.PI / 2 }
+        { linkedTerminalId: 'term_pro', breachDuration: 3.8 }
       );
 
-      // 2 Story Log Nodes matching storyLogs.ts district hints!
-      const [l1x, l1z] = localToWorld(94, 24, -Math.PI / 2, 3.8, 2.2);
-      placeStoryLogNode('log_01', 'NORAD Relay Recorder [log_01]', l1x, l1z);
-      placeStoryLogNode('log_02', 'Vanguard Acoustic Tape [log_02]', 5.5, -6);
+      // 2 Vanguard Signal Black-Box Transponders matching storyLogs.ts hints!
+      placeStoryLogNode('log_01', 'Oakridge Pharmacist Recorder [log_01]', 92, 46);
+      placeStoryLogNode('log_02', 'Vanguard Acoustic Black-Box [log_02]', 8.5, -12);
 
-      // 2 Extraction Points (Metro Hatch 14 + West Suburb Conduit)
-      placeExtract('ext_overpass', 'Metro Hatch 14', 84, -108, 0, false, true);
-      placeExtract('ext_pro_west', 'West Suburb Conduit', -114, -124, Math.PI / 2, true, true);
+      // 2 Extraction Points (Exact #87 Station 14 Outer Hatch at (102, -128) + West Maple Conduit!)
+      placeExtract('ext_overpass', 'Station 14 Outer Hatch', 102, -138, 0, false, true);
+      placeExtract('ext_pro_west', 'West Maple Storm Conduit', -154, -138, Math.PI / 2, true, true);
 
-      // Distress Cache Spots (6 distinct neighborhood pockets)
-      addDistressSpot(-114, 52, 'pro_cedar_suburb');
-      addDistressSpot(-64, -26, 'pro_cedar_suburb');
-      addDistressSpot(114, 52, 'pro_strip_clinic');
-      addDistressSpot(114, -30, 'pro_strip_clinic');
-      addDistressSpot(-18, -76, 'pro_north_toll');
-      addDistressSpot(64, -76, 'pro_metro_hatch');
+      // 6 Distress Cache Spots
+      addDistressSpot(-138, 46, 'pro_cedar_suburb');
+      addDistressSpot(-76, -34, 'pro_cedar_suburb');
+      addDistressSpot(138, 42, 'pro_strip_clinic');
+      addDistressSpot(138, -72, 'pro_strip_clinic');
+      addDistressSpot(-42, -124, 'pro_north_toll');
+      addDistressSpot(76, -110, 'pro_metro_hatch');
 
-      // Spawns: 1H / 2S / 4AR / 0IC — calm south insertion (Harvester > 220m north!)
+      // Spawns: Calm South Cul-de-Sac (0, 152) -> Harvester 276m north on Timberline Arterial!
       harvesterSpawns.push([
-        new THREE.Vector3(0, getHeightAt(0, -110), -110),
-        new THREE.Vector3(-64, getHeightAt(-64, -110), -110),
-        new THREE.Vector3(-64, getHeightAt(-64, -60), -60),
-        new THREE.Vector3(64, getHeightAt(64, -60), -60),
+        new THREE.Vector3(0, getHeightAt(0, -124), -124),
+        new THREE.Vector3(-76, getHeightAt(-76, -124), -124),
+        new THREE.Vector3(-76, getHeightAt(-76, -52), -52),
+        new THREE.Vector3(76, getHeightAt(76, -52), -52),
       ]);
       stalkerSpawns.push(
-        new THREE.Vector3(-64, getHeightAt(-64, -60), -60),
-        new THREE.Vector3(64, getHeightAt(64, -60), -60)
+        new THREE.Vector3(-76, getHeightAt(-76, -52), -52),
+        new THREE.Vector3(76, getHeightAt(76, -52), -52)
       );
       rivalSpawns.push(
-        { pos: new THREE.Vector3(-64, getHeightAt(-64, 40), 40), faction: 'ash_runner' },
-        { pos: new THREE.Vector3(64, getHeightAt(64, 40), 40), faction: 'ash_runner' },
-        { pos: new THREE.Vector3(-114, getHeightAt(-114, -16), -16), faction: 'ash_runner' },
-        { pos: new THREE.Vector3(114, getHeightAt(114, -16), -16), faction: 'ash_runner' }
+        { pos: new THREE.Vector3(-76, getHeightAt(-76, 24), 24), faction: 'ash_runner' },
+        { pos: new THREE.Vector3(76, getHeightAt(76, 24), 24), faction: 'ash_runner' },
+        { pos: new THREE.Vector3(-138, getHeightAt(-138, -52), -52), faction: 'ash_runner' },
+        { pos: new THREE.Vector3(138, getHeightAt(138, -52), -52), faction: 'ash_runner' }
       );
       supplyDropLandingZones.push(
-        new THREE.Vector3(-64, getHeightAt(-64, 80), 80),
-        new THREE.Vector3(64, getHeightAt(64, -60), -60)
+        new THREE.Vector3(-76, getHeightAt(-76, 96), 96),
+        new THREE.Vector3(76, getHeightAt(76, -52), -52)
       );
 
-      // 17-Node Connected Street/Highway Patrol Graph (100% orthogonal street corridors)
-      patrolNodesSpec = [
-        { id: 'pro_s_hw', x: 0, z: 80, isIntersection: true, districtId: 'pro_south_entry' },
-        { id: 'pro_s_w1', x: -64, z: 80, isIntersection: true, districtId: 'pro_cedar_suburb' },
-        { id: 'pro_s_w2', x: -114, z: 80, districtId: 'pro_cedar_suburb' },
-        { id: 'pro_s_e1', x: 64, z: 80, isIntersection: true, districtId: 'pro_strip_clinic' },
-        { id: 'pro_s_e2', x: 114, z: 80, districtId: 'pro_strip_clinic' },
-        { id: 'pro_m_w2', x: -114, z: 12, districtId: 'pro_cedar_suburb' },
-        { id: 'pro_m_w1', x: -64, z: 12, isPlaza: true, districtId: 'pro_cedar_suburb' },
-        { id: 'pro_m_hw', x: 0, z: 16, districtId: 'pro_viaduct' },
-        { id: 'pro_m_e1', x: 64, z: 12, isPlaza: true, districtId: 'pro_strip_clinic' },
-        { id: 'pro_m_e2', x: 114, z: 12, districtId: 'pro_strip_clinic' },
-        { id: 'pro_n_w2', x: -114, z: -60, districtId: 'pro_cedar_suburb' },
-        { id: 'pro_n_w1', x: -64, z: -60, isIntersection: true, districtId: 'pro_north_toll' },
-        { id: 'pro_n_hw', x: 0, z: -60, isIntersection: true, districtId: 'pro_viaduct' },
-        { id: 'pro_n_e1', x: 64, z: -60, isIntersection: true, districtId: 'pro_strip_clinic' },
-        { id: 'pro_n_e2', x: 114, z: -60, districtId: 'pro_metro_hatch' },
-        { id: 'pro_t_hw', x: 0, z: -110, isPlaza: true, districtId: 'pro_north_toll' },
-        { id: 'pro_t_e1', x: 64, z: -110, isIntersection: true, districtId: 'pro_metro_hatch' },
-      ];
-      patrolEdges = [
-        ['pro_s_w2', 'pro_s_w1'], ['pro_s_w1', 'pro_s_hw'], ['pro_s_hw', 'pro_s_e1'], ['pro_s_e1', 'pro_s_e2'],
-        ['pro_s_w2', 'pro_m_w2'], ['pro_s_w1', 'pro_m_w1'], ['pro_s_hw', 'pro_m_hw'], ['pro_s_e1', 'pro_m_e1'], ['pro_s_e2', 'pro_m_e2'],
-        ['pro_m_w2', 'pro_n_w2'], ['pro_m_w1', 'pro_n_w1'], ['pro_m_hw', 'pro_n_hw'], ['pro_m_e1', 'pro_n_e1'], ['pro_m_e2', 'pro_n_e2'],
-        ['pro_n_w2', 'pro_n_w1'], ['pro_n_w1', 'pro_n_hw'], ['pro_n_hw', 'pro_n_e1'], ['pro_n_e1', 'pro_n_e2'],
-        ['pro_n_hw', 'pro_t_hw'], ['pro_n_w1', 'pro_t_hw'], ['pro_t_hw', 'pro_t_e1'], ['pro_n_e1', 'pro_t_e1'],
-      ];
-    } else if (chapter.theme === 'avenue') {
+      // 20-Node Connected 5x4 Suburban Street Patrol Graph (100% clear centerlines!)
+      const pxs = [-138, -76, 0, 76, 138];
+      const pzs = [96, 24, -52, -124];
+      const proDist = (ix: number, iz: number): string => {
+        if (iz === 0) return ix === 2 ? 'pro_south_entry' : ix < 2 ? 'pro_cedar_suburb' : 'pro_strip_clinic';
+        if (iz === 1) return ix === 2 ? 'pro_viaduct' : ix < 2 ? 'pro_cedar_suburb' : 'pro_strip_clinic';
+        if (iz === 2) return ix === 2 ? 'pro_viaduct' : ix < 2 ? 'pro_cedar_suburb' : 'pro_strip_clinic';
+        return ix >= 3 ? 'pro_metro_hatch' : 'pro_north_toll';
+      };
+      for (let iz = 0; iz < pzs.length; iz++) {
+        for (let ix = 0; ix < pxs.length; ix++) {
+          const id = `pro_n_${ix}_${iz}`;
+          patrolNodesSpec.push({
+            id,
+            x: pxs[ix],
+            z: pzs[iz],
+            isIntersection: ix >= 1 && ix <= 3,
+            isPlaza: ix === 2 && (iz === 0 || iz === 3),
+            districtId: proDist(ix, iz),
+          });
+          if (ix > 0) patrolEdges.push([`pro_n_${ix - 1}_${iz}`, id]);
+          if (iz > 0) patrolEdges.push([`pro_n_${ix}_${iz - 1}`, id]);
+        }
+      }
+    } else if (chapter.id === 'ch1') {
       // =======================================================================
-      // CHAPTER I (420m) — THE DROWNED DISTRICT
-      // POIs: ch1_south_promenade(0,162), ch1_st_jude(-124,54), ch1_mercer_quarter(124,58),
-      //       ch1_drowned_ave(0,4), ch1_precinct(126,-96), ch1_harbor_depot(-116,-104), ch1_north_metro(-8,-168)
+      // CHAPTER I (460m, half=230m) — GREENWAY PERIMETER & COMMUTER VIADUCT
+      // Exact #87 POIs: ch1_south_promenade(0,178), ch1_st_jude(-138,62),
+      //   ch1_mercer_quarter(138,64), ch1_drowned_ave(0,6), ch1_precinct(138,-108),
+      //   ch1_harbor_depot(-132,-114), ch1_north_metro(-10,-184)
       // =======================================================================
-      playerSpawn = new THREE.Vector3(0, getHeightAt(0, 166), 166);
-      reserveZone(0, 166, 9.5);
-      objectivePos = new THREE.Vector3(-42, getHeightAt(-42, 14), 14);
+      playerSpawn = new THREE.Vector3(0, getHeightAt(0, 192), 192);
+      reserveZone(0, 192, 9.5);
+      objectivePos = new THREE.Vector3(-22, getHeightAt(-22, 16), 16);
 
-      // Multi-Neighborhood Street Grid
-      roads.push({ x: 0, z: 0, w: 30, d: 384, kind: 'highway' });
-      roads.push({ x: -92, z: 0, w: 16, d: 320, kind: 'street' });
-      roads.push({ x: -156, z: 0, w: 14, d: 296, kind: 'street' });
-      roads.push({ x: 92, z: 0, w: 16, d: 320, kind: 'street' });
-      roads.push({ x: 156, z: 0, w: 14, d: 296, kind: 'street' });
-      roads.push({ x: 0, z: 126, w: 348, d: 16, kind: 'street' });
-      roads.push({ x: 0, z: 0, w: 348, d: 16, kind: 'street' });
-      roads.push({ x: 0, z: -126, w: 348, d: 16, kind: 'street' });
+      // Complete 3D Asphalt Freeway, Slip-Roads & Perimeter Street Grid
+      roadNet.addNS(0, -206, 206, 26, 'highway', true, 3.4);
+      roadNet.addNS(-96, -196, 196, 15, 'street', true, 2.4);
+      roadNet.addNS(-184, -190, 190, 13, 'street', true, 2.0);
+      roadNet.addNS(96, -196, 196, 15, 'street', true, 2.4);
+      roadNet.addNS(184, -190, 190, 13, 'street', true, 2.0);
+      roadNet.addEW(146, -196, 196, 15, 'street', true, 2.4);
+      roadNet.addEW(64, -196, 196, 15, 'street', true, 2.4);
+      roadNet.addEW(-18, -196, 196, 15, 'street', true, 2.4);
+      roadNet.addEW(-104, -196, 196, 15, 'street', true, 2.4);
+      roadNet.addEW(-178, -196, 196, 15, 'street', true, 2.4);
 
-      // Flooded Central Boulevard & West Canal Water Sheet (merged into 1 draw call!)
-      waterZones.push({ x: 0, z: 0, w: 28, d: 256 });
-      waterZones.push({ x: -156, z: -15, w: 14, d: 220 });
-      waterBuilder.addFlatRect(0, 0, 29, 260, -0.18, 0.08);
-      waterBuilder.addFlatRect(-156, -15, 13, 224, -0.2, 0.08);
+      waterZones.push({ x: 0, z: -10, w: 24, d: 236 });
+      waterZones.push({ x: -168, z: -20, w: 12, d: 248 });
+      waterBuilder.addFlatRect(0, -10, 24, 240, -0.18, 0.08);
+      waterBuilder.addFlatRect(-168, -20, 12, 250, -0.2, 0.08);
 
-      // Road Markings Atlas + Overhead Sign Gantries
-      decalBuilder.addTerrainStrip(0, -184, 0, 184, 0.75, 0.0, 0.25, 0.25, 0.04, getHeightAt, 52);
-      decalBuilder.addTerrainStrip(-7.5, -184, -7.5, 184, 0.45, 0.25, 0.5, 0.16, 0.04, getHeightAt, 44);
-      decalBuilder.addTerrainStrip(7.5, -184, 7.5, 184, 0.45, 0.25, 0.5, 0.16, 0.04, getHeightAt, 44);
-      decalBuilder.addTerrainStrip(-156, 126, 156, 126, 0.6, 0.0, 0.25, 0.24, 0.04, getHeightAt, 36);
-      decalBuilder.addTerrainStrip(-156, 0, 156, 0, 0.6, 0.0, 0.25, 0.24, 0.04, getHeightAt, 36);
-      decalBuilder.addTerrainStrip(-156, -126, 156, -126, 0.6, 0.0, 0.25, 0.24, 0.04, getHeightAt, 36);
-      decalBuilder.addTerrainStrip(-12, 114, 12, 114, 3.4, 0.75, 1.0, 0.1, 0.04, getHeightAt, 6, [0.5, 1.0]);
-      decalBuilder.addTerrainStrip(-12, -114, 12, -114, 3.4, 0.75, 1.0, 0.1, 0.04, getHeightAt, 6, [0.5, 1.0]);
+      // Collapsed Commuter Viaduct Spans + Overhead Freeway Sign Gantries
+      placeRoadSignGantry(0, 126, 0);
+      placeOverpassSegment(0, 46, Math.PI / 2, false);
+      placeOverpassSegment(0, 6, Math.PI / 2, true); // Collapsed walkable viaduct span!
+      placeOverpassSegment(0, -34, Math.PI / 2, false);
+      placeRoadSignGantry(0, -126, 0);
+      placeRoadSignGantry(-96, 22, 0);
+      placeRoadSignGantry(96, 22, 0);
 
-      sidewalkBuilder.addSlab(-20.0, 0, 8.0, 364, 0.18, 0.25, getHeightAt);
-      sidewalkBuilder.addSlab(20.0, 0, 8.0, 364, 0.18, 0.25, getHeightAt);
+      // Overhead Powerlines along Perimeter Corridors
+      placeUtilityPoleChain([
+        [-106, 174], [-106, 136], [-106, 98], [-106, 60], [-106, 22], [-106, -16], [-106, -54], [-106, -92], [-106, -130], [-106, -166],
+      ]);
+      placeUtilityPoleChain([
+        [106, 174], [106, 136], [106, 98], [106, 60], [106, 22], [106, -16], [106, -54], [106, -92], [106, -130], [106, -166],
+      ]);
 
-      placeRoadSignGantry(0, 112, 0);
-      placeOverpassSegment(0, -24, 0, false);
-      placeRoadSignGantry(0, -112, 0);
-      placeRoadSignGantry(-92, 0, Math.PI / 2);
-      placeRoadSignGantry(92, 0, Math.PI / 2);
+      // --- 1. STARLIGHT MOTEL & STRIP MALL (West, 9 Enterables) ---
+      placeMotelStrip(-138, 94, 0, 'Starlight Motel North Wing', 'med');
+      placeInteriorContainer(-138, 94, 0, -1.45, -2.95, 'ch1_mot_1a', 'Room 101 Medicine Cabinet', 'medicine_cabinet');
+      placeInteriorContainer(-138, 94, 0, 4.3, -0.6, 'ch1_mot_1b', 'Room 102 Guest Duffel', 'civilian_duffel');
 
-      // --- 1. ST. JUDE MEDICAL ROW (West, 7 Enterable Buildings) ---
-      placeClinic(-124, 72, 0, 'St. Jude Urgent Care', 'med');
-      placeInteriorCrate(-124, 72, 0, 0.0, -3.2, 'ch1_med_1', 'Urgent Care Trauma Locker', randomLoot('medical'), {
-        rarity: 'medical',
-      });
-      placeInteriorCrate(-124, 72, 0, -4.4, -3.2, 'ch1_med_2', 'St. Jude Triage Box', [
-        { itemId: 'suture_kit', qty: 2 },
-        { itemId: 'water_filter', qty: 1 },
-      ], { rarity: 'medical', logId: 'log_03' });
-
-      placeClinic(-124, 34, Math.PI, 'St. Jude Surgical Wing', 'med');
-      placeInteriorCrate(-124, 34, Math.PI, 0.0, -3.2, 'ch1_med_3', 'Surgical Supply Case', randomLoot('medical'), {
-        rarity: 'medical',
-      });
-
-      placeStorefrontEnterable(-62, 86, -Math.PI / 2, 'Canal Pharmacy', 'med');
-      placeInteriorCrate(-62, 86, -Math.PI / 2, -2.2, -2.2, 'ch1_pharm_1', 'Pharmacy Stock Crate', randomLoot('medical'), {
-        rarity: 'medical',
-      });
-      placeStorefrontEnterable(-62, 42, -Math.PI / 2, 'Midtown Apothecary', 'med');
-      placeInteriorCrate(-62, 42, -Math.PI / 2, -2.2, -2.2, 'ch1_pharm_2', 'Apothecary Med Case', randomLoot('medical'), {
-        rarity: 'medical',
-      });
-      placeStorefrontEnterable(-180, 56, Math.PI / 2, 'West Triage Annex', 'med');
-      placeInteriorCrate(-180, 56, Math.PI / 2, -2.2, -2.2, 'ch1_pharm_3', 'Canal Triage Case', randomLoot('medical'), {
-        rarity: 'medical',
-      });
-
-      placeHouse(-124, 102, 0, 'Doctors Row Residence', 'med');
-      placeInteriorCrate(-124, 102, 0, -2.4, -2.0, 'ch1_doc_hs', 'Physician Home Kit', [
+      placeMotelStrip(-138, 32, Math.PI, 'Starlight Motel South Wing', 'med');
+      placeInteriorContainer(-138, 32, Math.PI, -1.45, -2.95, 'ch1_mot_2a', 'Room 104 Bathroom Cabinet', 'medicine_cabinet');
+      placeInteriorContainer(-138, 32, Math.PI, 4.3, -0.6, 'ch1_mot_2b', 'Room 105 Evac Duffel', 'civilian_duffel', [
         { itemId: 'conduit_keycard', qty: 1 },
-        { itemId: 'suture_kit', qty: 1 },
-      ], { rarity: 'medical' });
-      placeHouse(-62, 108, -Math.PI / 2, 'Promenade Corner House', 'salvage');
-      placeInteriorCrate(-62, 108, -Math.PI / 2, -2.4, -2.0, 'ch1_prom_hs', 'Corner House Stash', randomLoot('common'));
+        { itemId: 'antiseptic_cloth', qty: 2 },
+      ]);
 
-      // --- 2. MERCER RESIDENTIAL QUARTER (East, 11 Enterable Buildings) ---
-      const mercerHouses: Array<[number, number, number, string]> = [
-        [62, 96, Math.PI / 2, 'Mercer Townhouse #12'],
-        [62, 62, Math.PI / 2, 'Mercer Townhouse #14'],
-        [62, 28, Math.PI / 2, 'Mercer Townhouse #16'],
-        [124, 96, -Math.PI / 2, 'Mercer Townhouse #21'],
-        [124, 62, -Math.PI / 2, 'Mercer Townhouse #23'],
-        [124, 28, -Math.PI / 2, 'Mercer Townhouse #25'],
-        [182, 86, -Math.PI / 2, 'East Alley House #31'],
-        [182, 46, -Math.PI / 2, 'East Alley House #33'],
-      ];
-      mercerHouses.forEach(([hx, hz, hr, hName], idx) => {
-        placeHouse(hx, hz, hr, hName, 'salvage');
-        placeInteriorCrate(
-          hx,
-          hz,
-          hr,
-          -2.4,
-          -2.0,
-          `ch1_mercer_${idx}`,
-          `${hName} Cache`,
-          idx === 3
-            ? [{ itemId: 'conduit_keycard', qty: 1 }, { itemId: 'ammo_tin', qty: 1 }]
-            : randomLoot(idx % 4 === 0 ? 'medical' : 'common'),
-          { rarity: idx % 4 === 0 ? 'medical' : 'common' }
-        );
-      });
-      placeGarage(124, 152, 0, 'Mercer Auto Bay', 'armory');
-      placeInteriorCrate(124, 152, 0, -2.4, -2.4, 'ch1_mgar_1', 'Mercer Garage Locker', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeGarage(182, 16, -Math.PI / 2, 'East Alley Garage', 'salvage');
-      placeInteriorCrate(182, 16, -Math.PI / 2, -2.4, -2.4, 'ch1_mgar_2', 'Alley Mechanic Crate', randomLoot('common'));
-      placeStorefrontEnterable(62, -26, Math.PI / 2, 'Mercer Corner Market', 'salvage');
-      placeInteriorCrate(62, -26, Math.PI / 2, -2.2, -2.2, 'ch1_mkt', 'Corner Market Pantry', randomLoot('common'));
+      placeClinic(-58, 96, -Math.PI / 2, 'Greenway Strip Urgent Care', 'med');
+      placeInteriorContainer(-58, 96, -Math.PI / 2, -4.4, -2.2, 'ch1_strip_cl', 'Urgent Care Trauma Cabinet', 'medicine_cabinet');
+      placeBodegaDiner(-58, 32, -Math.PI / 2, 'Starlight All-Night Diner', 'salvage', 0x34597a);
+      placeInteriorContainer(-58, 32, -Math.PI / 2, -3.2, -2.8, 'ch1_strip_din', 'Diner Walk-In Pantry', 'pantry_rations');
+      placeDumpster(-58, 43, 0);
 
-      // Mercer Suburban Yard Fences
-      placeFenceRun(50, 78, 3, Math.PI / 2, new Set([1]));
-      placeFenceRun(134, 78, 3, Math.PI / 2, new Set([1]));
-      placeFenceRun(134, 44, 3, Math.PI / 2, new Set([1]));
-      placeFenceRun(170, 66, 2, 0);
+      placeStorefrontEnterable(-210, 88, Math.PI / 2, 'Perimeter Discount Pharmacy', 'med');
+      placeInteriorContainer(-210, 88, Math.PI / 2, -4.6, -2.4, 'ch1_w_pharm', 'Pharmacy Stock Cabinet', 'medicine_cabinet');
+      placeHouse(-138, 174, Math.PI, 'Suburban Collar Home W1', 'salvage');
+      placeInteriorContainer(-138, 174, Math.PI, 2.8, -3.0, 'ch1_sh_w1', 'Collar Home Pantry', 'pantry_rations');
+      placeHouse(-58, 174, Math.PI, 'Slip-Road Bungalow W2', 'salvage');
+      placeInteriorContainer(-58, 174, Math.PI, -3.0, -2.8, 'ch1_sh_w2', 'Bungalow Medicine Cabinet', 'medicine_cabinet');
 
-      // --- 3. 4TH PRECINCT & GAS DEPOT (NE, 5 Enterable Buildings) ---
-      placeGasStation(124, -62, 0, '4th Precinct Fuel Depot', 'salvage');
-      placeInteriorCrate(124, -62, 0, 0.3, -5.2, 'ch1_gas', 'Depot Kiosk Stash', randomLoot('common'));
-      placeWarehouseEnterable(126, -100, Math.PI, '4th Precinct Armory Hall', 'armory');
-      placeInteriorCrate(126, -100, Math.PI, -4.5, -3.0, 'ch1_prec_mil', 'Precinct Riot Locker', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeStorefrontEnterable(62, -64, Math.PI / 2, 'Precinct Evidence Annex', 'armory');
-      placeInteriorCrate(62, -64, Math.PI / 2, -2.2, -2.2, 'ch1_evid', 'Evidence Room Case', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeStorefrontEnterable(62, -102, Math.PI / 2, 'Municipal Dispatch Shop', 'salvage');
-      placeInteriorCrate(62, -102, Math.PI / 2, -2.2, -2.2, 'ch1_disp', 'Dispatch Equipment Crate', randomLoot('common'));
-      placeGarage(182, -96, -Math.PI / 2, 'Patrol Motor Pool', 'armory');
-      placeInteriorCrate(182, -96, -Math.PI / 2, -2.4, -2.4, 'ch1_mpool', 'Patrol Trunk Armory', randomLoot('military'), {
-        rarity: 'military',
-      });
+      // --- 2. GREENWAY AUTO & SERVICE ROW (East, 9 Enterables) ---
+      placeGasStation(138, 96, Math.PI, 'Greenway Travel Plaza Fuel', 'salvage');
+      placeInteriorContainer(138, 96, Math.PI, 0.4, -5.1, 'ch1_auto_gas', 'Travel Plaza Kiosk Rack', 'pantry_rations');
+      placeGarage(58, 96, Math.PI / 2, 'Greenway Muffler & Tire', 'salvage');
+      placeInteriorContainer(58, 96, Math.PI / 2, -2.4, -2.5, 'ch1_auto_g1', 'Tire Bay Workbench', 'workbench_toolbox');
+      placeGarage(138, 32, 0, 'Perimeter Diesel & Transmission', 'armory');
+      placeInteriorContainer(138, 32, 0, -2.4, -2.5, 'ch1_auto_g2', 'Diesel Shop Tool Chest', 'workbench_toolbox');
+      placeBodegaDiner(58, 32, Math.PI / 2, 'Overpass Pit-Stop Diner', 'salvage', 0x9e6b2e);
+      placeInteriorContainer(58, 32, Math.PI / 2, -3.2, -2.8, 'ch1_auto_din', 'Pit-Stop Pantry Shelf', 'pantry_rations');
+      placeDumpster(58, 21, 0);
+      placeStorefrontEnterable(210, 96, -Math.PI / 2, 'Auto Parts Wholesale', 'salvage');
+      placeInteriorContainer(210, 96, -Math.PI / 2, -4.6, -2.4, 'ch1_auto_pts', 'Parts Counter Workbench', 'workbench_toolbox');
+      placeGarage(210, 32, -Math.PI / 2, 'East Tow-Yard Garage', 'salvage');
+      placeInteriorContainer(210, 32, -Math.PI / 2, -2.4, -2.5, 'ch1_auto_g3', 'Tow-Yard Tool Bench', 'workbench_toolbox');
+      placeHouse(58, 174, Math.PI, 'Slip-Road Residence E1', 'salvage');
+      placeInteriorContainer(58, 174, Math.PI, 2.8, -3.0, 'ch1_sh_e1', 'Slip-Road Kitchen Shelf', 'pantry_rations');
+      placeHouse(138, 174, Math.PI, 'Suburban Collar Home E2', 'salvage');
+      placeInteriorContainer(138, 174, Math.PI, -3.0, -2.8, 'ch1_sh_e2', 'Collar Home Duffel', 'civilian_duffel');
 
-      // --- 4. HARBORFRONT WAREHOUSE & NW (5 Enterable Buildings) ---
-      placeWarehouseEnterable(-124, -64, 0, 'Harbor Freight Shed A', 'salvage');
-      placeInteriorCrate(-124, -64, 0, 4.0, 2.2, 'ch1_harb_a', 'Dockside Cargo Crate', randomLoot('common'));
-      placeWarehouseEnterable(-124, -102, Math.PI, 'Harbor Freight Shed B', 'armory');
-      placeInteriorCrate(-124, -102, Math.PI, 4.0, 2.2, 'ch1_harb_b', 'Harbor Contraband Case', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeStorefrontEnterable(-62, -56, -Math.PI / 2, 'Dockside Customs Office', 'salvage');
-      placeInteriorCrate(-62, -56, -Math.PI / 2, -2.2, -2.2, 'ch1_cust', 'Customs Seizure Box', randomLoot('common'));
-      placeStorefrontEnterable(-62, -98, -Math.PI / 2, 'Scrubber Control Annex', 'objective');
-      placeInteriorCrate(-62, -98, -Math.PI / 2, -2.2, -2.2, 'ch1_scrub_aux', 'Municipal Relay Parts', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeGarage(-182, -88, Math.PI / 2, 'Pier Maintenance Garage', 'salvage');
-      placeInteriorCrate(-182, -88, Math.PI / 2, -2.4, -2.4, 'ch1_pier_gar', 'Pier Tool Locker', randomLoot('common'));
+      // --- 3. MID-MAP VIADUCT CONNECTOR BLOCKS (5 Enterables — Eliminates v3's 84m Mid-Map Gap!) ---
+      placeBodegaDiner(-46, -54, Math.PI / 2, 'Viaduct Relay Annex W', 'objective', 0x7a3b48);
+      placeGarage(46, -54, -Math.PI / 2, 'Viaduct Municipal Maint. E', 'objective');
+      placeHouse(-138, -56, 0, 'Canal Keeper Cottage', 'salvage');
+      placeInteriorContainer(-138, -56, 0, 2.8, -3.0, 'ch1_mid_w1', 'Canal Cottage Pantry', 'pantry_rations');
+      placeMotelStrip(138, -56, 0, 'Greenway Motor Lodge', 'salvage');
+      placeInteriorContainer(138, -56, 0, -1.45, -2.95, 'ch1_mid_e1', 'Motor Lodge Bath Cabinet', 'medicine_cabinet');
+      placeStorefrontEnterable(210, -54, -Math.PI / 2, 'Commuter Transit Office', 'salvage');
+      placeInteriorContainer(210, -54, -Math.PI / 2, -4.6, -2.4, 'ch1_mid_e2', 'Transit Locker', 'police_locker');
+      placeBodegaDiner(-42, 122, Math.PI / 2, 'Slip-Road Commuter Bodega', 'salvage', 0xb84336);
+      placeInteriorContainer(-42, 122, Math.PI / 2, -3.2, -2.8, 'ch1_slip_bod', 'Commuter Bodega Pantry', 'pantry_rations');
+      placeFemaTriageTent(42, 122, -Math.PI / 2, 'Slip-Road FEMA Screening Tent', 'med');
+      placeInteriorContainer(42, 122, -Math.PI / 2, 0.95, -1.0, 'ch1_slip_fema', 'Screening Tent Med Cabinet', 'medicine_cabinet');
+      placeMotelStrip(-210, 24, Math.PI / 2, 'Canal Workers Motor Court', 'salvage');
+      placeInteriorContainer(-210, 24, Math.PI / 2, 4.3, -0.6, 'ch1_can_mot', 'Canal Worker Duffel', 'civilian_duffel');
 
-      // --- 5. DROWNED CENTRAL AVENUE ARCADE (2 Enterable Buildings — Objective Relays!) ---
-      placeStorefrontEnterable(-42, 14, Math.PI / 2, 'Flooded Arcade West', 'objective');
-      placeStorefrontEnterable(42, -26, -Math.PI / 2, 'Civic Relay Office', 'objective');
-
-      // Objective Crates (2 Atmos Scrubber Relays inside Central Avenue buildings!)
-      placeInteriorCrate(
-        -42,
-        14,
-        Math.PI / 2,
-        -2.0,
-        -2.2,
+      // Primary Objectives: 2 Atmos Scrubber Relays right at the Collapsed Commuter Viaduct!
+      placeDeliveryVan(-9.5, 16, 0.15, { tintHex: 0x3b5064 });
+      placeContainer(
         'relay_1',
-        'Municipal Scrubber Vault A',
+        'Municipal Viaduct Scrubber Rig A',
+        -12.5,
+        10.5,
+        'drop_team_case',
         [
           { itemId: 'scrubber_relay', qty: 1 },
           { itemId: 'scrap_alloy', qty: 2 },
         ],
-        { isObjective: true, rarity: 'objective', logId: 'log_03' }
+        { isObjective: true, rarity: 'objective' }
       );
-      placeInteriorCrate(
-        42,
-        -26,
-        -Math.PI / 2,
-        -2.0,
-        -2.2,
+      placeDeliveryVan(9.5, -10, -0.2, { tintHex: 0x3b5064 });
+      placeContainer(
         'relay_2',
-        'Municipal Scrubber Vault B',
+        'Municipal Viaduct Scrubber Rig B',
+        12.5,
+        -16.0,
+        'drop_team_case',
         [
           { itemId: 'scrubber_relay', qty: 1 },
           { itemId: 'armor_plate', qty: 1 },
         ],
-        { isObjective: true, rarity: 'objective', logId: 'log_04' }
+        { isObjective: true, rarity: 'objective' }
       );
 
-      // Exterior Crates (total = 34 crates: 29 indoors + 5 exterior!)
-      placeCrate('ch1_ext_convoy', 'Flooded Bus Supply Case', -9, 32, randomLoot('common'));
-      placeCrate('ch1_ext_prom', 'South Canal Staging Crate', 18, 144, randomLoot('military'), { rarity: 'military' });
-      placeCrate('ch1_ext_amb', 'St. Jude Ambulance Crate', -106, 54, randomLoot('medical'), { rarity: 'medical' });
-      placeCrate('ch1_ext_prec', '4th Precinct Barricade Box', 102, -82, randomLoot('military'), { rarity: 'military' });
-      placeCrate('ch1_ext_harb', 'Harbor Dock Container Cache', -102, -148, randomLoot('common'));
+      // --- 4. FEMA HIGHWAY TRIAGE CAMP (NE, 6 Enterables: 3 Triage Tents + Clinic + Armory + Guard Post) ---
+      placeFemaTriageTent(124, -126, 0, 'FEMA Triage Ward Alpha', 'med', 0x6e785c);
+      placeInteriorContainer(124, -126, 0, 0.95, -1.0, 'ch1_fema_t1', 'Ward Alpha Med Cabinet', 'medicine_cabinet');
+      placeFemaTriageTent(154, -126, 0, 'FEMA Triage Ward Bravo', 'med', 0x7d7660);
+      placeInteriorContainer(154, -126, 0, -0.95, 1.0, 'ch1_fema_t2', 'Ward Bravo Evac Duffel', 'civilian_duffel');
+      placeFemaTriageTent(124, -154, Math.PI, 'FEMA Trauma Tent Charlie', 'med', 0x5f6d5e);
+      placeInteriorContainer(124, -154, Math.PI, 0.95, -1.0, 'ch1_fema_t3', 'Trauma Tent Med Cabinet', 'medicine_cabinet');
 
-      // Outer City Skyline Apartment Shells
-      for (const [ax, az, ar, sy] of [
-        [-184, 152, 0, 1.0], [184, 152, 0, 1.05], [-184, -156, Math.PI, 1.08], [184, -156, Math.PI, 0.96],
-        [-64, 168, Math.PI, 0.92], [64, 168, Math.PI, 0.95], [-64, -168, 0, 1.0], [64, -168, 0, 1.04],
-        [-184, 108, Math.PI / 2, 0.9], [184, -142, -Math.PI / 2, 0.98],
-      ]) {
-        placeApartmentShell(ax, az, ar, sy);
+      placeWarehouseEnterable(156, -156, 0, 'FEMA Sector 4 Armory Hall', 'armory');
+      placeInteriorContainer(156, -156, 0, -5.2, -3.4, 'ch1_fema_lck1', 'FEMA Riot Gear Locker', 'police_locker');
+      placeClinic(210, -138, -Math.PI / 2, 'FEMA Quarantine Clinic', 'med');
+      placeInteriorContainer(210, -138, -Math.PI / 2, 4.4, -2.2, 'ch1_fema_cl', 'Quarantine Surgical Cabinet', 'medicine_cabinet');
+      placeStorefrontEnterable(58, -142, Math.PI / 2, 'Highway Checkpoint Guardhouse', 'armory');
+      placeInteriorContainer(58, -142, Math.PI / 2, -4.6, -2.4, 'ch1_fema_lck2', 'Checkpoint Armory Locker', 'police_locker');
+
+      placeCheckpointBooth(86, -94, -Math.PI / 2);
+      placeCheckpointBooth(-12, -162, 0);
+
+      // --- 5. OUTER CANAL PUMPING DEPOT (NW, 4 Enterables -> Total = 33 Enterables!) ---
+      placeWarehouseEnterable(-132, -134, 0, 'Outer Canal Pumphouse A', 'salvage');
+      placeInteriorContainer(-132, -134, 0, 5.2, 2.5, 'ch1_can_tb1', 'Pumphouse Pipe Workbench', 'workbench_toolbox');
+      placeWarehouseEnterable(-132, -204, 0, 'Outer Canal Pumphouse B', 'salvage');
+      placeInteriorContainer(-132, -204, 0, -5.2, -2.5, 'ch1_can_case', 'Vanguard Canal Drop Case', 'drop_team_case');
+      placeStorefrontEnterable(-58, -142, -Math.PI / 2, 'Floodgate Telemetry Office', 'salvage');
+      placeInteriorContainer(-58, -142, -Math.PI / 2, -4.6, -2.4, 'ch1_can_pan', 'Telemetry Crew Rations', 'pantry_rations');
+      placeGarage(-212, -138, Math.PI / 2, 'Canal Dredge Garage', 'salvage');
+      placeInteriorContainer(-212, -138, Math.PI / 2, -2.4, -2.5, 'ch1_can_tb2', 'Dredge Mechanic Toolbox', 'workbench_toolbox');
+
+      // Framing Horizon Shells at Outer Perimeter Corners
+      for (const [ax, az, ar] of [[-212, 198, 0], [212, 198, 0], [-212, -204, Math.PI], [212, -204, Math.PI]]) {
+        placeApartmentShell(ax, az, ar, 0.88);
       }
 
-      // Vehicles, Buses, Sandbags, Barricades, Streetlights, Burn Barrels, Trees
-      placeBus(-5, 42, 0.18, true);
-      placeBus(6, -42, -0.22, false);
-      placeBus(-92, 62, 0.14, false);
-      placeBus(92, -38, -0.18, true);
-      for (const [cx, cz, cr, burn] of [
-        [-9, 98, 0.2, false], [9, 76, -0.28, true], [8, 16, 0.12, false],
-        [-8, -8, -0.24, false], [-9, -66, 0.3, true], [9, -86, -0.18, false],
-        [-78, 126, 1.48, false], [78, 126, 1.62, false], [-108, 42, 0.25, false],
-        [108, 76, -0.3, false], [142, 42, 0.15, true], [-142, -42, -0.2, false],
-        [142, -42, 0.22, false], [-78, -126, 1.5, true], [78, -126, 1.6, false],
-        [44, 142, -0.35, false], [-44, 142, 0.32, false], [108, -144, 0.2, false],
-      ] as [number, number, number, boolean][]) {
-        placeCar(cx, cz, cr, burn);
-      }
+      // Bus Stop Shelters, Abandoned Convoy Pickups, Ambulances & Sedans (Total = 42 Containers!)
+      placeBusStopShelter(-16.2, 118, Math.PI / 2);
+      placeBusStopShelter(16.2, 34, -Math.PI / 2);
+      placeBusStopShelter(-16.2, -74, Math.PI / 2);
+      placeContainer('ch1_slip_duf', 'Slip-Road Evacuee Duffel', -15.4, 118, 'civilian_duffel');
 
-      placeSandbagBunker(-18, 146, 0);
-      placeSandbagBunker(18, 146, 0);
-      placeSandbagBunker(104, -76, -Math.PI / 2);
-      placeSandbagBunker(-104, -84, Math.PI / 2);
-      for (const [bx, bz, br] of [
-        [-12, 138, 0], [12, 138, 0], [-14, 58, Math.PI / 2], [14, 58, Math.PI / 2],
-        [-14, -58, Math.PI / 2], [14, -58, Math.PI / 2], [104, -92, 0], [-104, 52, 0],
-        [-28, -148, 0.2], [28, -148, -0.2],
-      ]) {
-        placeBarricade(bx, bz, br);
-      }
-      placeOpenContainer(-102, -148, 0, 0);
-      placeContainer(-92, -152, Math.PI / 2, true, 1);
+      placePickupTruck(-8.5, 162, 0.12, { trunkId: 'ch1_trk_1', trunkName: 'Slip-Road Pickup Bed' });
+      placePickupTruck(-122, 62, 1.55, { trunkId: 'ch1_trk_2', trunkName: 'Starlight Guest Pickup' });
+      placeDeliveryVan(108, -124, 0.05, { isAmbulance: true, trunkId: 'ch1_trk_3', trunkName: 'FEMA Triage Ambulance' });
+      placeDeliveryVan(-112, -128, -0.08, { trunkId: 'ch1_trk_4', trunkName: 'Canal Utility Step-Van' });
+      placePickupTruck(156, 62, -1.52, { trunkId: 'ch1_trk_5', trunkName: 'Auto Row Tow Pickup' });
+      placeCar(8.5, 152, -0.22, false, { id: 'ch1_trk_6', name: 'Gridlocked Sedan Trunk' });
+      placeCar(-8.8, 76, 0.18, true);
+      placeCar(9.0, -68, -0.25, true);
+      placeBus(7.5, 102, 0.18, true);
+      placeBus(-7.5, -86, -0.15, false);
 
-      for (const lz of [-160, -108, -56, -12, 40, 92, 144]) {
-        placeStreetlight(-17.0, lz, Math.PI / 2, lz === -56);
-        placeStreetlight(17.0, lz, -Math.PI / 2, lz === 40);
+      // Street Furniture: Corner Hydrants & Signs, Barricades, Streetlights, Fallen Trees
+      for (const ix of [-96, 0, 96]) {
+        for (const iz of [146, 64, -18, -104]) {
+          placeCornerHydrantAndSign(ix, iz, 1, 1, ix === 0 ? 14 : 8.5);
+        }
       }
-      for (const [tx, tz] of [[-16, 118], [16, 118], [-16, -8], [16, -8], [-16, -118], [16, -118]]) {
-        placeTrafficPole(tx, tz, tx < 0 ? 0 : Math.PI);
+      placeFallenTree(-156, 134, 0.4, 1.0);
+      placeFallenTree(162, 132, -0.35, 1.0);
+      placeSandbagBunker(-10, 174, 0);
+      placeSandbagBunker(10, 174, 0);
+      placeSandbagBunker(110, -112, -Math.PI / 2);
+      for (const lz of [-184, -132, -78, -28, 28, 82, 134, 180]) {
+        placeStreetlight(-14.8, lz, Math.PI / 2, lz === -28);
+        placeStreetlight(14.8, lz, -Math.PI / 2, lz === 82);
       }
-      for (const [bx, bz] of [
-        [-22, 148], [22, 148], [-106, 62], [106, 62], [108, -86], [-108, -86], [-16, -162], [16, -162],
-      ]) {
+      for (const [bx, bz] of [[-14, 178], [112, -118], [-116, -118], [-72, 48], [72, 48]]) {
         placeBurnBarrel(bx, bz);
       }
       for (const [tx, tz] of [
-        [-142, 86], [-142, 22], [142, 112], [142, 12], [142, -26],
-        [-42, 72], [42, 72], [-42, -72], [42, -72], [-142, -142], [142, -142],
+        [-162, 162], [162, 162], [-34, 118], [34, 118], [-162, -74], [168, -82], [-36, -156], [36, -156],
       ]) {
-        placeDeadTree(tx, tz, 0.9 + rng() * 0.28);
+        placeDeadTree(tx, tz, 0.95 + rng() * 0.25);
       }
-      for (let i = 0; i < 30; i++) {
-        const rx = (rng() - 0.5) * 350;
-        const rz = (rng() - 0.5) * 350;
-        if (isSpaceFree(rx, rz, 3.6)) placeRubble(rx, rz, 0.9 + rng() * 0.4, false);
+      for (let i = 0; i < 26; i++) {
+        const rx = (rng() - 0.5) * 390;
+        const rz = (rng() - 0.5) * 390;
+        if (isSpaceFree(rx, rz, 4.0)) placeRubble(rx, rz, 0.9 + rng() * 0.35, false);
       }
 
-      // 2 Field Terminals & 2 Locked Vaults
-      const [t1x, t1z] = localToWorld(-124, -64, 0, -4.5, -2.5);
-      placeTerminal('term_ch1_harbor', 'Harborfront Telemetry Terminal', t1x, t1z, 0, {
-        unlocksVaultId: 'vault_ch1_precinct',
+      // 2 Terminals & 2 Vaults matching ch1_opt_terminal & ch1_opt_vault!
+      const [tcX, tcZ] = localToWorld(-132, -134, 0, -5.0, -2.5);
+      placeTerminal('term_ch1_canal', 'Outer Canal Depot Field Terminal', tcX, tcZ, 0, {
+        unlocksVaultId: 'vault_ch1_fema',
         hackDuration: 3.6,
       });
-      const [t2x, t2z] = localToWorld(-124, 72, 0, 4.2, -2.8);
-      placeTerminal('term_ch1_med', 'St. Jude Security Console', t2x, t2z, 0, {
-        unlocksVaultId: 'vault_ch1_harbor',
+      const [tmX, tmZ] = localToWorld(-58, 96, -Math.PI / 2, 4.2, -2.4);
+      placeTerminal('term_ch1_motel', 'Starlight Strip Security Terminal', tmX, tmZ, -Math.PI / 2, {
+        unlocksVaultId: 'vault_ch1_canal',
         hackDuration: 3.4,
       });
 
-      const [v1x, v1z] = localToWorld(126, -100, Math.PI, 4.5, -2.5);
+      const [vfX, vfZ] = localToWorld(156, -156, 0, 5.2, -2.8);
       placeVault(
-        'vault_ch1_precinct',
-        '4th Precinct Armory Vault',
-        v1x,
-        v1z,
+        'vault_ch1_fema',
+        'FEMA Checkpoint Armory Vault',
+        vfX,
+        vfZ,
         [
           { itemId: 'armor_plate', qty: 2 },
           { itemId: 'ammo_tin', qty: 2 },
           { itemId: 'harmonic_core', qty: 1 },
         ],
-        { linkedTerminalId: 'term_ch1_harbor', requiresKeycard: true, breachDuration: 4.5, rotY: Math.PI }
+        { linkedTerminalId: 'term_ch1_canal', requiresKeycard: true, breachDuration: 4.4 }
       );
-      const [v2x, v2z] = localToWorld(-124, -102, Math.PI, -4.5, -2.5);
+      const [vcX, vcZ] = localToWorld(-132, -204, 0, 5.2, -2.5);
       placeVault(
-        'vault_ch1_harbor',
-        'Harborfront Manifest Vault',
-        v2x,
-        v2z,
+        'vault_ch1_canal',
+        'Canal Depot Emergency Safe',
+        vcX,
+        vcZ,
         [
           { itemId: 'suture_kit', qty: 2 },
-          { itemId: 'armor_plate', qty: 1 },
-          { itemId: 'scrap_alloy', qty: 3 },
+          { itemId: 'copper_coil', qty: 2 },
+          { itemId: 'chem_cell', qty: 2 },
         ],
-        { linkedTerminalId: 'term_ch1_med', requiresKeycard: false, breachDuration: 4.2, rotY: Math.PI }
+        { linkedTerminalId: 'term_ch1_motel', requiresKeycard: false, breachDuration: 4.2 }
       );
 
-      // 2 Story Logs matching storyLogs.ts
-      placeStoryLogNode('log_03', 'Scavenger Arcade Log [log_03]', -112, 54);
-      placeStoryLogNode('log_04', 'Station 14 Atmospheric Log [log_04]', 18, 12);
+      // 2 Signal Black-Box Logs matching storyLogs.ts hints!
+      placeStoryLogNode('log_03', 'FEMA Sector 4 Black-Box [log_03]', 138, -116);
+      placeStoryLogNode('log_04', 'Viaduct Fallout Recorder [log_04]', 6, 12);
 
-      // 3 Extraction Points (North Metro Conduit + West Canal Hatch + East Alley Conduit)
-      placeExtract('ext_ch1_north', 'Flooded Metro Conduit', -8, -168, 0, false, true);
-      placeExtract('ext_ch1_west', 'West Canal Hatch', -182, -22, Math.PI / 2, true, true);
-      placeExtract('ext_ch1_east', 'East Alley Conduit', 182, -26, -Math.PI / 2, true, true);
+      // 3 Extraction Points (Exact #87 Perimeter Underpass Conduit at (-10, -184) + West/East Conduits)
+      placeExtract('ext_ch1_north', 'Perimeter Underpass Conduit', -10, -196, 0, false, true);
+      placeExtract('ext_ch1_west', 'Outer Canal Storm Hatch', -208, -18, Math.PI / 2, true, true);
+      placeExtract('ext_ch1_east', 'Greenway Service Conduit', 208, -18, -Math.PI / 2, true, true);
 
-      // 8 Distress Cache Spots across all 7 districts
-      addDistressSpot(-156, 86, 'ch1_st_jude');
-      addDistressSpot(-92, 32, 'ch1_st_jude');
-      addDistressSpot(156, 108, 'ch1_mercer_quarter');
-      addDistressSpot(92, 32, 'ch1_mercer_quarter');
-      addDistressSpot(0, -64, 'ch1_drowned_ave');
-      addDistressSpot(156, -64, 'ch1_precinct');
-      addDistressSpot(-156, -126, 'ch1_harbor_depot');
-      addDistressSpot(44, -164, 'ch1_north_metro');
+      // 7 Distress Cache Spots
+      addDistressSpot(-156, 64, 'ch1_st_jude');
+      addDistressSpot(156, 64, 'ch1_mercer_quarter');
+      addDistressSpot(-32, -18, 'ch1_drowned_ave');
+      addDistressSpot(138, -104, 'ch1_precinct');
+      addDistressSpot(-132, -104, 'ch1_harbor_depot');
+      addDistressSpot(42, -178, 'ch1_north_metro');
+      addDistressSpot(-42, 146, 'ch1_south_promenade');
 
-      // Spawns: 1H / 4S / 8AR / 0IC — all pairwise >= 44m, player >= 75m!
+      // Spawns: 1H / 4S / 8AR / 0IC
       harvesterSpawns.push([
-        new THREE.Vector3(0, getHeightAt(0, -64), -64),
-        new THREE.Vector3(-92, getHeightAt(-92, -64), -64),
-        new THREE.Vector3(-92, getHeightAt(-92, 0), 0),
-        new THREE.Vector3(92, getHeightAt(92, 0), 0),
+        new THREE.Vector3(0, getHeightAt(0, -104), -104),
+        new THREE.Vector3(-96, getHeightAt(-96, -104), -104),
+        new THREE.Vector3(-96, getHeightAt(-96, -18), -18),
+        new THREE.Vector3(96, getHeightAt(96, -18), -18),
       ]);
       stalkerSpawns.push(
-        new THREE.Vector3(-92, getHeightAt(-92, 0), 0),
-        new THREE.Vector3(92, getHeightAt(92, 0), 0),
-        new THREE.Vector3(-92, getHeightAt(-92, -126), -126),
-        new THREE.Vector3(92, getHeightAt(92, -126), -126)
+        new THREE.Vector3(-96, getHeightAt(-96, -18), -18),
+        new THREE.Vector3(96, getHeightAt(96, -18), -18),
+        new THREE.Vector3(-96, getHeightAt(-96, -178), -178),
+        new THREE.Vector3(96, getHeightAt(96, -178), -178)
       );
       rivalSpawns.push(
-        { pos: new THREE.Vector3(-92, getHeightAt(-92, 126), 126), faction: 'ash_runner' },
-        { pos: new THREE.Vector3(92, getHeightAt(92, 126), 126), faction: 'ash_runner' },
-        { pos: new THREE.Vector3(-156, getHeightAt(-156, 62), 62), faction: 'ash_runner' },
-        { pos: new THREE.Vector3(156, getHeightAt(156, 62), 62), faction: 'ash_runner' },
-        { pos: new THREE.Vector3(-156, getHeightAt(-156, -64), -64), faction: 'ash_runner' },
-        { pos: new THREE.Vector3(156, getHeightAt(156, -64), -64), faction: 'ash_runner' },
-        { pos: new THREE.Vector3(-42, getHeightAt(-42, -126), -126), faction: 'ash_runner' },
-        { pos: new THREE.Vector3(42, getHeightAt(42, -126), -126), faction: 'ash_runner' }
+        { pos: new THREE.Vector3(-96, getHeightAt(-96, 146), 146), faction: 'ash_runner' },
+        { pos: new THREE.Vector3(96, getHeightAt(96, 146), 146), faction: 'ash_runner' },
+        { pos: new THREE.Vector3(-184, getHeightAt(-184, 64), 64), faction: 'ash_runner' },
+        { pos: new THREE.Vector3(184, getHeightAt(184, 64), 64), faction: 'ash_runner' },
+        { pos: new THREE.Vector3(-184, getHeightAt(-184, -104), -104), faction: 'ash_runner' },
+        { pos: new THREE.Vector3(184, getHeightAt(184, -104), -104), faction: 'ash_runner' },
+        { pos: new THREE.Vector3(-44, getHeightAt(-44, -178), -178), faction: 'ash_runner' },
+        { pos: new THREE.Vector3(44, getHeightAt(44, -178), -178), faction: 'ash_runner' }
       );
       supplyDropLandingZones.push(
-        new THREE.Vector3(0, getHeightAt(0, 62), 62),
-        new THREE.Vector3(92, getHeightAt(92, -64), -64),
-        new THREE.Vector3(-92, getHeightAt(-92, 62), 62)
+        new THREE.Vector3(-96, getHeightAt(-96, 64), 64),
+        new THREE.Vector3(96, getHeightAt(96, 64), 64),
+        new THREE.Vector3(96, getHeightAt(96, -104), -104)
       );
 
-      // 20-Node Connected 5x4 Street & Avenue Patrol Graph
-      const xs = [-156, -92, 0, 92, 156];
-      const zs = [126, 0, -64, -126];
-      const distName = (ix: number, iz: number): string => {
+      // 25-Node Connected 5x5 Street & Viaduct Patrol Graph (skipping Viaduct collapsed ramp edge on x=0!)
+      const c1xs = [-184, -96, 0, 96, 184];
+      const c1zs = [146, 64, -18, -104, -178];
+      const c1Dist = (ix: number, iz: number): string => {
         if (iz === 0) return ix === 2 ? 'ch1_south_promenade' : ix < 2 ? 'ch1_st_jude' : 'ch1_mercer_quarter';
         if (iz === 1) return ix === 2 ? 'ch1_drowned_ave' : ix < 2 ? 'ch1_st_jude' : 'ch1_mercer_quarter';
-        if (iz === 2) return ix === 2 ? 'ch1_drowned_ave' : ix < 2 ? 'ch1_harbor_depot' : 'ch1_precinct';
+        if (iz === 2) return ix === 2 ? 'ch1_drowned_ave' : ix < 2 ? 'ch1_st_jude' : 'ch1_mercer_quarter';
+        if (iz === 3) return ix === 2 ? 'ch1_drowned_ave' : ix < 2 ? 'ch1_harbor_depot' : 'ch1_precinct';
         return ix === 2 ? 'ch1_north_metro' : ix < 2 ? 'ch1_harbor_depot' : 'ch1_precinct';
       };
-      for (let iz = 0; iz < zs.length; iz++) {
-        for (let ix = 0; ix < xs.length; ix++) {
+      for (let iz = 0; iz < c1zs.length; iz++) {
+        for (let ix = 0; ix < c1xs.length; ix++) {
           const id = `ch1_n_${ix}_${iz}`;
           patrolNodesSpec.push({
             id,
-            x: xs[ix],
-            z: zs[iz],
-            isIntersection: ix === 1 || ix === 2 || ix === 3,
-            isPlaza: ix === 2 && (iz === 1 || iz === 3),
-            districtId: distName(ix, iz),
+            x: c1xs[ix],
+            z: c1zs[iz],
+            isIntersection: ix >= 1 && ix <= 3,
+            isPlaza: ix === 2 && (iz === 0 || iz === 4),
+            districtId: c1Dist(ix, iz),
           });
-          if (ix > 0 && iz !== 2) patrolEdges.push([`ch1_n_${ix - 1}_${iz}`, id]);
-          if (iz > 0) patrolEdges.push([`ch1_n_${ix}_${iz - 1}`, id]);
+          if (ix > 0) patrolEdges.push([`ch1_n_${ix - 1}_${iz}`, id]);
+          // Route central x=0 N-S traffic around the collapsed viaduct span between z=64 (iz=1) and z=-18 (iz=2)
+          if (iz > 0 && !(ix === 2 && iz === 2)) {
+            patrolEdges.push([`ch1_n_${ix}_${iz - 1}`, id]);
+          }
         }
       }
-    } else if (chapter.theme === 'depot') {
+    } else if (chapter.id === 'ch2') {
       // =======================================================================
-      // CHAPTER II (440m) — RUSTYARD & MILLTOWN
-      // POIs: ch2_south_gate(0,174), ch2_milltown(-138,48), ch2_container_yard(0,6),
-      //       ch2_scrap_basin(142,42), ch2_foundry(-86,-128), ch2_signal_tower(126,-116), ch2_rail_conduit(8,-178)
+      // CHAPTER II (480m, half=240m) — IRONWORKS & MILLTOWN FREIGHT
+      // Exact #87 POIs: ch2_south_gate(0,188), ch2_milltown(-152,54),
+      //   ch2_container_yard(0,6), ch2_scrap_basin(154,46), ch2_foundry(-96,-138),
+      //   ch2_signal_tower(138,-126), ch2_rail_conduit(10,-192)
       // =======================================================================
-      playerSpawn = new THREE.Vector3(0, getHeightAt(0, 178), 178);
-      reserveZone(0, 178, 9.5);
-      objectivePos = new THREE.Vector3(-68, getHeightAt(-68, -118), -118);
+      playerSpawn = new THREE.Vector3(0, getHeightAt(0, 202), 202);
+      reserveZone(0, 202, 9.5);
+      objectivePos = new THREE.Vector3(0, getHeightAt(0, 12), 12);
 
-      // Rail Yard & Surrounding Neighborhood Road Grid
-      roads.push({ x: -24, z: -10, w: 8, d: 336, kind: 'rail' });
-      roads.push({ x: 24, z: -10, w: 8, d: 336, kind: 'rail' });
-      roads.push({ x: 0, z: 0, w: 14, d: 384, kind: 'street' });
-      roads.push({ x: -102, z: 0, w: 16, d: 344, kind: 'street' });
-      roads.push({ x: -162, z: 0, w: 14, d: 312, kind: 'street' });
-      roads.push({ x: 102, z: 0, w: 16, d: 344, kind: 'street' });
-      roads.push({ x: 162, z: 0, w: 14, d: 312, kind: 'street' });
-      roads.push({ x: 0, z: 136, w: 368, d: 16, kind: 'street' });
-      roads.push({ x: 0, z: 64, w: 368, d: 14, kind: 'street' });
-      roads.push({ x: 0, z: -16, w: 368, d: 14, kind: 'street' });
-      roads.push({ x: 0, z: -86, w: 368, d: 16, kind: 'street' });
-      roads.push({ x: 0, z: -154, w: 368, d: 16, kind: 'street' });
+      // Complete 3D Asphalt Industrial Haul Roads, Milltown Streets & Twin Sunken Rail Beds
+      roads.push({ x: -24, z: -8, w: 8, d: 360, kind: 'rail' });
+      roads.push({ x: 24, z: -8, w: 8, d: 360, kind: 'rail' });
+      roadNet.addNS(0, -206, 206, 14, 'street', false, 0);
+      roadNet.addNS(-58, -192, 184, 12, 'street', true, 1.8); // Eliminates v3 rail-to-block dirt strip!
+      roadNet.addNS(58, -192, 184, 12, 'street', true, 1.8);
+      roadNet.addNS(-116, -202, 198, 15, 'street', true, 2.4);
+      roadNet.addNS(-184, -196, 192, 13, 'street', true, 2.0);
+      roadNet.addNS(116, -202, 198, 15, 'street', true, 2.4);
+      roadNet.addNS(184, -196, 192, 13, 'street', true, 2.0);
+      roadNet.addEW(152, -204, 204, 15, 'street', true, 2.4);
+      roadNet.addEW(74, -204, 204, 14, 'street', true, 2.2);
+      roadNet.addEW(-14, -204, 204, 14, 'street', true, 2.2);
+      roadNet.addEW(-96, -204, 204, 15, 'street', true, 2.4);
+      roadNet.addEW(-172, -204, 204, 15, 'street', true, 2.4);
 
-      // Twin Merged Steel Railroad Tracks & Timber Sleepers (0 extra draw calls — merges into pbr_rusted_metal!)
       for (const railX of [-24, 24]) {
-        railBuilder.addTerrainStrip(railX - 0.85, -172, railX - 0.85, 148, 0.18, 0, 1, 0.5, 0.08, getHeightAt, 48);
-        railBuilder.addTerrainStrip(railX + 0.85, -172, railX + 0.85, 148, 0.18, 0, 1, 0.5, 0.08, getHeightAt, 48);
-        for (let rz = -170; rz <= 146; rz += 2.2) {
+        railBuilder.addTerrainStrip(railX - 0.85, -184, railX - 0.85, 168, 0.18, 0, 1, 0.5, 0.08, getHeightAt, 52);
+        railBuilder.addTerrainStrip(railX + 0.85, -184, railX + 0.85, 168, 0.18, 0, 1, 0.5, 0.08, getHeightAt, 52);
+        for (let rz = -182; rz <= 166; rz += 2.4) {
           railBuilder.addTerrainStrip(railX - 1.38, rz, railX + 1.38, rz, 0.24, 0, 1, 1, 0.04, getHeightAt, 1);
         }
       }
-      decalBuilder.addTerrainStrip(-162, 136, 162, 136, 0.55, 0.0, 0.25, 0.24, 0.04, getHeightAt, 32);
-      decalBuilder.addTerrainStrip(-162, -86, 162, -86, 0.55, 0.0, 0.25, 0.24, 0.04, getHeightAt, 32);
-      placeRoadSignGantry(0, 128, 0);
-      placeRoadSignGantry(0, -148, 0);
 
-      // 3 Towering Freight Gantry Cranes straddling the twin rail beds!
+      placeRoadSignGantry(0, 140, 0);
+      placeRoadSignGantry(0, -160, 0);
       placeGantryCrane(-24, 54, 0);
-      placeGantryCrane(24, 4, 0);
+      placeGantryCrane(24, 6, 0);
       placeGantryCrane(-24, -46, 0);
 
-      // --- 1. MILLWORKERS' HOUSING (West, 11 Enterable Buildings) ---
-      const millHouses: Array<[number, number, number, string]> = [
-        [-74, 108, -Math.PI / 2, 'Mill Row #1'],
-        [-74, 82, -Math.PI / 2, 'Mill Row #3'],
-        [-74, 34, -Math.PI / 2, 'Mill Row #5'],
-        [-74, 6, -Math.PI / 2, 'Mill Row #7'],
-        [-132, 108, Math.PI / 2, 'Mill Row #2'],
-        [-132, 82, Math.PI / 2, 'Mill Row #4'],
-        [-132, 34, Math.PI / 2, 'Mill Row #6'],
-        [-132, 6, Math.PI / 2, 'Mill Row #8'],
-        [-192, 48, Math.PI / 2, 'West Mill Foreman House'],
+      // Overhead Powerlines across Milltown & High-Voltage Relay Substation
+      placeUtilityPoleChain([
+        [-126, 178], [-126, 140], [-126, 102], [-126, 64], [-126, 26], [-126, -12], [-126, -50], [-126, -88], [-126, -126],
+      ]);
+      placeUtilityPoleChain([
+        [126, 178], [126, 140], [126, 102], [126, 64], [126, 26], [126, -12], [126, -50], [126, -88], [126, -126], [126, -162],
+      ]);
+      placeUtilityPoleChain([
+        [72, -108], [108, -108], [144, -108], [180, -108], [212, -108],
+      ], 0.95);
+
+      // --- 1. BRICKLAYERS' ROWHOUSES & DINER (West + SW, 13 Enterables) ---
+      placeMotelStrip(-150, 112, 0, "Bricklayers' Rowhouse Block A", 'salvage', 0xd6b4a2);
+      placeInteriorContainer(-150, 112, 0, -1.45, -2.95, 'ch2_row_a1', 'Rowhouse A1 Bath Cabinet', 'medicine_cabinet');
+      placeInteriorContainer(-150, 112, 0, 4.3, -0.6, 'ch2_row_a2', 'Rowhouse A2 Pantry Rack', 'pantry_rations');
+
+      placeMotelStrip(-150, 36, Math.PI, "Bricklayers' Rowhouse Block B", 'salvage', 0xcfa898);
+      placeInteriorContainer(-150, 36, Math.PI, -1.45, -2.95, 'ch2_row_b1', 'Rowhouse B1 Medicine Cabinet', 'medicine_cabinet');
+      placeInteriorContainer(-150, 36, Math.PI, 4.3, -0.6, 'ch2_row_b2', 'Rowhouse B2 Worker Duffel', 'civilian_duffel', [
+        { itemId: 'conduit_keycard', qty: 1 },
+        { itemId: 'canned_rations', qty: 2 },
+      ]);
+
+      const millHomes: Array<[number, number, number, string, ContainerArchetype]> = [
+        [-86, 114, -Math.PI / 2, 'Millworker Cottage #11', 'pantry_rations'],
+        [-86, 36, -Math.PI / 2, 'Millworker Cottage #13', 'medicine_cabinet'],
+        [-86, -54, -Math.PI / 2, 'Foundry Lane House #15', 'civilian_duffel'],
+        [-214, 114, Math.PI / 2, 'West Ridge Worker Home #21', 'pantry_rations'],
+        [-214, 36, Math.PI / 2, 'West Ridge Worker Home #23', 'medicine_cabinet'],
+        [-214, -54, Math.PI / 2, 'West Ridge Worker Home #25', 'pantry_rations'],
+        [-86, 188, Math.PI, 'South Mill Gate Cottage', 'civilian_duffel'],
+        [-150, 188, Math.PI, 'South Bricklayers Home', 'pantry_rations'],
       ];
-      millHouses.forEach(([hx, hz, hr, hName], idx) => {
-        placeHouse(hx, hz, hr, hName, 'salvage');
-        placeInteriorCrate(
+      millHomes.forEach(([hx, hz, hr, hName, kind], idx) => {
+        placeHouse(hx, hz, hr, hName, 'salvage', { tintHex: 0xdabbb0 });
+        placeInteriorContainer(
           hx,
           hz,
           hr,
-          -2.4,
-          -2.0,
-          `ch2_mill_${idx}`,
-          `${hName} Cache`,
-          idx === 2
-            ? [{ itemId: 'conduit_keycard', qty: 1 }, { itemId: 'suture_kit', qty: 1 }]
-            : randomLoot(idx % 3 === 0 ? 'medical' : 'common'),
-          { rarity: idx % 3 === 0 ? 'medical' : 'common' }
+          kind === 'pantry_rations' ? 2.8 : -3.0,
+          -2.9,
+          `ch2_mh_${idx}`,
+          `${hName} ${CONTAINER_ARCHETYPE_META[kind].label}`,
+          kind
         );
       });
-      placeClinic(-132, 152, 0, 'Milltown Union Clinic', 'med');
-      placeInteriorCrate(-132, 152, 0, 0.0, -3.2, 'ch2_mclin_1', 'Union Clinic Trauma Case', randomLoot('medical'), {
-        rarity: 'medical',
-      });
-      placeInteriorCrate(-132, 152, 0, -4.4, -3.2, 'ch2_mclin_2', 'Milltown First-Aid Crate', randomLoot('medical'), {
-        rarity: 'medical',
-      });
-      placeGarage(-192, 92, Math.PI / 2, 'Milltown Co-op Garage', 'salvage');
-      placeInteriorCrate(-192, 92, Math.PI / 2, -2.4, -2.4, 'ch2_mgar', 'Co-op Tool Stash', randomLoot('common'));
 
-      // Milltown Backyard Fences
-      placeFenceRun(-62, 82, 3, Math.PI / 2, new Set([1]));
-      placeFenceRun(-62, 44, 3, Math.PI / 2, new Set([1]));
-      placeFenceRun(-142, 82, 3, Math.PI / 2, new Set([1]));
-      placeFenceRun(-142, 44, 3, Math.PI / 2, new Set([1]));
-      placeFenceRun(-142, 6, 3, Math.PI / 2, new Set([1]));
+      placeBodegaDiner(-150, -54, 0, "Bricklayers' Corner Diner", 'med', 0xb84336);
+      placeInteriorContainer(-150, -54, 0, -3.2, -2.8, 'ch2_mill_din', 'Corner Diner Kitchen Shelf', 'pantry_rations');
+      placeDumpster(-162, -54, Math.PI / 2);
+      placeDumpster(-138, 102, 0);
+      placeClinic(-214, 186, Math.PI / 2, 'Milltown Union Clinic', 'med');
+      placeInteriorContainer(-214, 186, Math.PI / 2, -4.4, -2.2, 'ch2_mill_cl', 'Union Clinic Trauma Cabinet', 'medicine_cabinet');
 
-      // --- 2. EAST FUEL & SCRAP BASIN (East, 7 Enterable Buildings) ---
-      placeGasStation(132, 92, 0, 'Scrap Basin Fuel Station', 'salvage');
-      placeInteriorCrate(132, 92, 0, 0.3, -5.2, 'ch2_gas', 'Fuel Depot Kiosk Box', randomLoot('common'));
-      placeGarage(132, 44, -Math.PI / 2, 'Diesel Repair Bay 1', 'armory');
-      placeInteriorCrate(132, 44, -Math.PI / 2, -2.4, -2.4, 'ch2_gar1', 'Diesel Bay Armory Case', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeGarage(132, 8, -Math.PI / 2, 'Diesel Repair Bay 2', 'salvage');
-      placeInteriorCrate(132, 8, -Math.PI / 2, -2.4, -2.4, 'ch2_gar2', 'Hydraulic Parts Crate', randomLoot('common'));
-      placeGarage(192, 44, -Math.PI / 2, 'Scrap Weld Shop', 'salvage');
-      placeInteriorCrate(192, 44, -Math.PI / 2, -2.4, -2.4, 'ch2_gar3', 'Weld Shop Alloy Stash', randomLoot('common'));
-      placeStorefrontEnterable(74, 96, Math.PI / 2, 'Scrap Yard Office', 'salvage');
-      placeInteriorCrate(74, 96, Math.PI / 2, -2.2, -2.2, 'ch2_soff', 'Weighmaster Safe', [
-        { itemId: 'conduit_keycard', qty: 1 },
-        { itemId: 'ammo_tin', qty: 1 },
-      ], { rarity: 'military' });
-      placeStorefrontEnterable(74, 24, Math.PI / 2, 'Rail Weighbridge', 'salvage');
-      placeInteriorCrate(74, 24, Math.PI / 2, -2.2, -2.2, 'ch2_wb', 'Freight Manifest Box', randomLoot('common'));
-      placeHouse(192, 92, -Math.PI / 2, 'Yard Foreman Cottage', 'salvage');
-      placeInteriorCrate(192, 92, -Math.PI / 2, -2.4, -2.0, 'ch2_fhs', 'Foreman Footlocker', randomLoot('common'));
+      // --- 2. CENTRAL INTERMODAL RAIL YARD & MILLTOWN SOUTH GATE (Center, 2 Gatehouses + 6 Walkable Open Containers) ---
+      placeBodegaDiner(-36, 186, Math.PI / 2, 'Milltown Freight Gatehouse W', 'salvage', 0x2e6448);
+      placeInteriorContainer(-36, 186, Math.PI / 2, -3.2, -2.8, 'ch2_gate_w', 'Gatehouse Guard Locker', 'police_locker');
+      placeGarage(36, 186, -Math.PI / 2, 'Milltown Weigh-Station Bay E', 'salvage');
+      placeInteriorContainer(36, 186, -Math.PI / 2, -2.4, -2.5, 'ch2_gate_e', 'Weigh-Station Workbench', 'workbench_toolbox');
+      placeCheckpointBooth(-6.5, 168, 0);
 
-      // --- 3. NORTH FREIGHT FOUNDRIES (NW, 7 Enterable Buildings) ---
-      placeWarehouseEnterable(-68, -118, 0, 'Foundry Smelter Hall', 'armory');
-      placeInteriorCrate(
-        -68,
-        -118,
-        0,
-        0.0,
-        -2.0,
+      for (const [cx, cz, cr, stack, ti] of [
+        [-38, 104, 0, true, 0], [38, 104, 0, true, 2], [-38, 44, Math.PI / 2, true, 4], [38, 44, Math.PI / 2, true, 1],
+        [-12, 46, 0, false, 2], [12, 46, 0, true, 3], [-38, -44, 0, true, 0], [38, -44, 0, true, 4],
+        [-12, -58, Math.PI / 2, true, 1], [12, -58, Math.PI / 2, false, 2], [-38, -124, 0, true, 3], [38, -124, 0, false, 0],
+      ] as [number, number, number, boolean, number][]) {
+        placeContainerBox(cx, cz, cr, stack, ti);
+      }
+      placeOpenContainer(-12, 16, 0, 1);
+      placeOpenContainer(12, 16, Math.PI, 0);
+      placeOpenContainer(-38, 12, Math.PI / 2, 3);
+      placeOpenContainer(38, -18, -Math.PI / 2, 2);
+      placeOpenContainer(-12, -126, 0, 4);
+      placeOpenContainer(12, -126, Math.PI, 1);
+
+      // Primary Objective: Iron Choir Cipher Key in fortified Central Intermodal Rail Yard Command Cache!
+      placeContainer(
         'choir_vault',
-        'Iron Choir Command Safe',
+        'Iron Choir Rail Command Case',
+        -12,
+        16,
+        'drop_team_case',
         [
           { itemId: 'choir_cipher', qty: 1 },
           { itemId: 'armor_plate', qty: 1 },
           { itemId: 'ammo_tin', qty: 1 },
         ],
-        { isObjective: true, rarity: 'objective', logId: 'log_05' }
+        { isObjective: true, rarity: 'objective' }
       );
-      placeInteriorCrate(-68, -118, 0, -5.0, -3.5, 'ch2_fnd_1', 'Smelter Munitions Case', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeWarehouseEnterable(-132, -118, 0, 'North Freight Shed', 'armory');
-      placeInteriorCrate(-132, -118, 0, 4.5, 2.5, 'ch2_fnd_2', 'Freight Armory Box', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeWarehouseEnterable(-132, -56, Math.PI, 'Rolling Stock Warehouse', 'salvage');
-      placeInteriorCrate(-132, -56, Math.PI, -4.5, 2.5, 'ch2_fnd_3', 'Rolling Stock Med Case', randomLoot('medical'), {
-        rarity: 'medical',
-      });
-      placeGarage(-192, -118, Math.PI / 2, 'Locomotive Tool Bay', 'armory');
-      placeInteriorCrate(-192, -118, Math.PI / 2, -2.4, -2.4, 'ch2_fnd_g1', 'Heavy Tool Cache', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeGarage(-192, -62, Math.PI / 2, 'Machinist Garage', 'salvage');
-      placeInteriorCrate(-192, -62, Math.PI / 2, -2.4, -2.4, 'ch2_fnd_g2', 'Alloy Ingot Crate', randomLoot('common'));
-      placeHouse(-132, -182, 0, 'Rail Guard House W', 'salvage');
-      placeInteriorCrate(-132, -182, 0, -2.4, -2.0, 'ch2_rgw', 'Guard Barracks Box', randomLoot('common'));
-      placeHouse(-68, -182, 0, 'Switchyard Cabin', 'salvage');
-      placeInteriorCrate(-68, -182, 0, -2.4, -2.0, 'ch2_swc', 'Switchman Stash', randomLoot('common'));
+      placeContainer('ch2_yard_duf', 'Freight Siding Duffel', 12, 16, 'civilian_duffel');
+      placeContainer('ch2_yard_tb', 'Rail Welder Toolbox', -38, 12, 'workbench_toolbox');
 
-      // --- 4. EAST SIGNAL RELAY BLOCK (NE, 5 Enterable Buildings) ---
-      placeWarehouseEnterable(132, -118, 0, 'Signal Relay Hall', 'alien');
-      placeInteriorCrate(132, -118, 0, 4.5, -2.5, 'ch2_sig_1', 'Alien Telemetry Case', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeStorefrontEnterable(74, -118, Math.PI / 2, 'Choir Relay Bunkhouse', 'armory');
-      placeInteriorCrate(74, -118, Math.PI / 2, -2.2, -2.2, 'ch2_sig_2', 'Choir Patrol Locker', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeStorefrontEnterable(192, -118, -Math.PI / 2, 'Telemetry Outpost', 'alien');
-      placeInteriorCrate(192, -118, -Math.PI / 2, -2.2, 2.0, 'ch2_sig_3', 'Optics Calibration Box', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeClinic(132, -56, Math.PI, 'Rail Yard First-Aid', 'med');
-      placeInteriorCrate(132, -56, Math.PI, 0.0, -3.2, 'ch2_sig_med', 'Rail Yard Trauma Kit', randomLoot('medical'), {
-        rarity: 'medical',
-      });
-      placeGarage(192, -56, -Math.PI / 2, 'Signal Motor Bay', 'armory');
-      placeInteriorCrate(192, -56, -Math.PI / 2, -2.4, -2.4, 'ch2_sig_gar', 'Signal Tech Crate', randomLoot('military'), {
-        rarity: 'military',
-      });
+      // --- 3. EAST FUEL & AUTO SCRAP BASIN (East + SE, 10 Enterables) ---
+      placeGasStation(150, 114, Math.PI, 'Scrap Basin Diesel & Fuel', 'salvage');
+      placeInteriorContainer(150, 114, Math.PI, 0.4, -5.1, 'ch2_east_gas', 'Diesel Depot Pantry', 'pantry_rations');
+      placeMotelStrip(150, 188, Math.PI, 'Rail-Line Truckers Motel', 'salvage'); // Eliminates SE corner gap!
+      placeInteriorContainer(150, 188, Math.PI, -1.45, -2.95, 'ch2_se_mot', 'Trucker Suite Med Cabinet', 'medicine_cabinet');
+      placeGarage(86, 114, Math.PI / 2, 'Scrap Basin Wrecker Bay 1', 'salvage');
+      placeInteriorContainer(86, 114, Math.PI / 2, -2.4, -2.5, 'ch2_sc_g1', 'Wrecker Bay 1 Toolbox', 'workbench_toolbox');
+      placeGarage(86, 36, Math.PI / 2, 'Scrap Basin Wrecker Bay 2', 'armory');
+      placeInteriorContainer(86, 36, Math.PI / 2, -2.4, -2.5, 'ch2_sc_g2', 'Hydraulic Press Workbench', 'workbench_toolbox');
+      placeGarage(150, 36, 0, 'Heavy Salvage Chop-Shop', 'salvage');
+      placeInteriorContainer(150, 36, 0, -2.4, -2.5, 'ch2_sc_g3', 'Chop-Shop Copper Bench', 'workbench_toolbox', [
+        { itemId: 'copper_coil', qty: 2 },
+        { itemId: 'scrap_alloy', qty: 2 },
+      ]);
+      placeGarage(214, 36, -Math.PI / 2, 'East Perimeter Weld Shop', 'salvage');
+      placeInteriorContainer(214, 36, -Math.PI / 2, -2.4, -2.5, 'ch2_sc_g4', 'Weld Shop Tool Chest', 'workbench_toolbox');
+      placeStorefrontEnterable(214, 114, -Math.PI / 2, 'Scrap Yard Weighmaster', 'salvage');
+      placeInteriorContainer(214, 114, -Math.PI / 2, -4.6, -2.4, 'ch2_sc_off', 'Weighmaster Security Locker', 'police_locker');
+      placeBodegaDiner(150, -54, 0, 'Ironworks Canteen & Deli', 'salvage', 0x9e6b2e);
+      placeInteriorContainer(150, -54, 0, -3.2, -2.8, 'ch2_sc_din', 'Canteen Rations Shelf', 'pantry_rations');
+      placeStorefrontEnterable(86, -54, Math.PI / 2, 'Freight Manifest Office', 'salvage');
+      placeInteriorContainer(86, -54, Math.PI / 2, -4.6, -2.4, 'ch2_sc_man', 'Manifest Clerk Duffel', 'civilian_duffel');
+      placeHouse(214, 186, -Math.PI / 2, 'Basin Watchman House', 'salvage');
+      placeInteriorContainer(214, 186, -Math.PI / 2, 2.8, -3.0, 'ch2_sc_hs', 'Watchman Pantry', 'pantry_rations');
 
-      // --- 5. SOUTH YARD GATEHOUSE (2 Enterable Buildings -> Total 32 Enterable!) ---
-      placeStorefrontEnterable(-42, 162, Math.PI / 2, 'South Gatehouse West', 'salvage');
-      placeInteriorCrate(-42, 162, Math.PI / 2, -2.2, -2.2, 'ch2_gw', 'Gatehouse Locker', randomLoot('common'));
-      placeStorefrontEnterable(42, 162, -Math.PI / 2, 'South Gatehouse East', 'salvage');
-      placeInteriorCrate(42, 162, -Math.PI / 2, -2.2, -2.2, 'ch2_ge', 'Security Guard Case', randomLoot('military'), {
-        rarity: 'military',
-      });
+      // --- 4. NORTH FREIGHT FOUNDRIES (NW, 6 Enterables) ---
+      placeWarehouseEnterable(-86, -134, 0, 'North Smelter Foundry A', 'armory');
+      placeInteriorContainer(-86, -134, 0, -5.2, -3.4, 'ch2_fnd_case', 'Iron Choir Ordinance Case', 'drop_team_case');
+      placeWarehouseEnterable(-150, -134, 0, 'North Smelter Foundry B', 'armory');
+      placeInteriorContainer(-150, -134, 0, 5.2, 2.5, 'ch2_fnd_lck', 'Foundry Guard Armory Locker', 'police_locker');
+      placeWarehouseEnterable(-150, -206, 0, 'Rolling-Stock Casting Hall', 'salvage');
+      placeInteriorContainer(-150, -206, 0, -5.2, 2.5, 'ch2_fnd_tb1', 'Casting Mold Workbench', 'workbench_toolbox');
+      placeGarage(-214, -134, Math.PI / 2, 'Locomotive Repair Bay', 'armory');
+      placeInteriorContainer(-214, -134, Math.PI / 2, -2.4, -2.5, 'ch2_fnd_tb2', 'Locomotive Tool Chest', 'workbench_toolbox');
+      placeGarage(-86, -206, 0, 'Foundry Slag Motor Pool', 'armory');
+      placeInteriorContainer(-86, -206, 0, -2.4, -2.5, 'ch2_fnd_lck2', 'Motor Pool Riot Locker', 'police_locker');
+      placeHouse(-214, -206, Math.PI / 2, 'NW Siding Brakeman Cabin', 'salvage');
 
-      // Central Container Yard Labyrinth + 6 Walkable Open Containers!
-      const closedContainers: [number, number, number, boolean, number][] = [
-        [-42, 86, 0, true, 0], [-36, 86, 0, false, 1], [42, 86, 0, true, 2], [36, 86, 0, false, 3],
-        [-42, 42, Math.PI / 2, true, 4], [42, 42, Math.PI / 2, true, 0],
-        [-10, 42, 0, false, 2], [10, 42, 0, true, 1],
-        [-42, 2, 0, true, 3], [42, 2, 0, false, 4],
-        [-10, -40, Math.PI / 2, true, 0], [10, -40, Math.PI / 2, false, 1],
-        [-42, -58, 0, true, 2], [42, -58, 0, true, 3],
-        [-42, 114, Math.PI / 2, false, 1], [42, 114, Math.PI / 2, true, 4],
-        [-12, 92, Math.PI / 2, true, 0], [12, 92, Math.PI / 2, false, 2],
-        [-12, -110, 0, true, 3], [12, -110, 0, false, 1],
-        [156, 152, Math.PI / 2, true, 2], [-186, -168, 0, true, 4],
-      ];
-      for (const [cx, cz, cr, stack, ti] of closedContainers) {
-        placeContainer(cx, cz, cr, stack, ti);
+      // --- 5. HIGH-VOLTAGE RELAY SUBSTATION (NE, 5 Enterables -> Total = 36 Enterables!) ---
+      placeWarehouseEnterable(146, -134, 0, 'High-Voltage Transformer Hall', 'alien');
+      placeInteriorContainer(146, -134, 0, 5.2, -2.5, 'ch2_sub_tb', 'High-Voltage Coil Bench', 'workbench_toolbox', [
+        { itemId: 'copper_coil', qty: 2 },
+        { itemId: 'chem_cell', qty: 1 },
+      ]);
+      placeClinic(86, -134, Math.PI / 2, 'Substation Burn-Trauma Station', 'med');
+      placeInteriorContainer(86, -134, Math.PI / 2, -4.4, -2.2, 'ch2_sub_med', 'Burn-Ward Medicine Cabinet', 'medicine_cabinet');
+      placeStorefrontEnterable(214, -134, -Math.PI / 2, 'Grid Telemetry Outpost', 'alien');
+      placeInteriorContainer(214, -134, -Math.PI / 2, -4.6, -2.4, 'ch2_sub_case', 'Telemetry Drop-Team Case', 'drop_team_case');
+      placeStorefrontEnterable(146, -206, 0, 'Relay Security Barracks', 'armory');
+      placeInteriorContainer(146, -206, 0, -4.6, -2.4, 'ch2_sub_lck', 'Relay Barracks Locker', 'police_locker');
+      placeGarage(214, -54, -Math.PI / 2, 'Line-Truck Service Bay', 'salvage');
+      placeInteriorContainer(214, -54, -Math.PI / 2, -2.4, -2.5, 'ch2_sub_gar', 'Line-Truck Workbench', 'workbench_toolbox');
+
+      // Industrial Pickups, Delivery Vans, Sedans & Bus Stops (Total = 46 Containers!)
+      placeBusStopShelter(-126, 54, Math.PI / 2);
+      placeBusStopShelter(126, 54, -Math.PI / 2);
+      placePickupTruck(-106, 56, 0.06, { trunkId: 'ch2_trk_1', trunkName: 'Millworker Pickup Tailgate' });
+      placePickupTruck(106, 56, -0.06, { trunkId: 'ch2_trk_2', trunkName: 'Scrap Hauler Pickup Bed' });
+      placeDeliveryVan(-68, -112, 1.54, { trunkId: 'ch2_trk_3', trunkName: 'Foundry Ordinance Van' });
+      placeDeliveryVan(134, -112, -1.54, { trunkId: 'ch2_trk_4', trunkName: 'Milltown Power Line-Van' });
+      placeCar(-106, -34, 0.12, false, { id: 'ch2_trk_5', name: 'Rowhouse Sedan Trunk' });
+      placePickupTruck(168, 92, 0.25, { burning: true, trunkId: 'ch2_trk_6', trunkName: 'Burned Wreck Pickup Bed' });
+      placeBus(-12, 166, 0.2, true);
+      placeBus(126, -34, -0.15, false);
+
+      for (const ix of [-116, 0, 116]) {
+        for (const iz of [152, 74, -14, -96]) {
+          placeCornerHydrantAndSign(ix, iz, 1, 1, 8.5);
+        }
       }
-      // 6 Walkable Hollow Open Shipping Containers (micro-shelters from Harvesters!)
-      placeOpenContainer(-12, 22, 0, 1);
-      placeOpenContainer(12, 22, Math.PI, 0);
-      placeOpenContainer(-42, 22, Math.PI / 2, 3);
-      placeOpenContainer(42, -26, -Math.PI / 2, 2);
-      placeOpenContainer(-12, -62, 0, 4);
-      placeOpenContainer(12, -62, Math.PI, 1);
-
-      // Container Yard Exterior Crates (total = 38 crates: 32 indoors + 6 container/yard!)
-      placeCrate('ch2_oc_1', 'Container Shelter Stash A', -12, 22, randomLoot('common'), { logId: 'log_06' });
-      placeCrate('ch2_oc_2', 'Container Shelter Stash B', 12, 22, randomLoot('military'), { rarity: 'military' });
-      placeCrate('ch2_oc_3', 'West Siding Open Box', -42, 22, randomLoot('common'));
-      placeCrate('ch2_oc_4', 'East Siding Open Box', 42, -26, randomLoot('medical'), { rarity: 'medical' });
-      placeCrate('ch2_oc_5', 'North Yard Container Cache', -12, -62, randomLoot('military'), { rarity: 'military' });
-      placeCrate('ch2_oc_6', 'Scrap Tanker Wreck Box', 148, 66, randomLoot('common'));
-
-      // Outer Perimeter Framing Apartments
-      for (const [ax, az, ar, sy] of [
-        [-192, 168, 0, 0.8], [192, 168, 0, 0.82], [-192, -184, Math.PI, 0.85], [192, -184, Math.PI, 0.85],
-        [-74, 192, Math.PI, 0.78], [74, 192, Math.PI, 0.78],
-      ]) {
-        placeApartmentShell(ax, az, ar, sy);
-      }
-
-      // Vehicles, Bunkers, Barricades, Burn Barrels, Streetlights, Trees, Rubble
-      placeBus(-10, 152, Math.PI / 2, true);
-      placeBus(114, 126, 0.2, false);
-      placeBus(-114, -154, -0.15, true);
-      for (const [cx, cz, cr, burn] of [
-        [14, 154, -0.25, false], [-36, 136, 0.2, false], [36, 136, -0.35, true],
-        [-90, 76, 0.15, false], [-114, 34, -0.2, false], [-148, 84, 0.25, false],
-        [114, 72, -0.18, true], [148, 22, 0.3, false], [176, 66, -0.25, true],
-        [-88, -100, 0.22, false], [88, -100, -0.28, true], [-52, -154, 0.15, false],
-        [52, -154, -0.2, false], [176, -86, 0.3, false],
-      ] as [number, number, number, boolean][]) {
-        placeCar(cx, cz, cr, burn);
-      }
-
-      placeSandbagBunker(-52, -98, 0);
-      placeSandbagBunker(-84, -98, 0);
-      placeSandbagBunker(116, -96, 0);
-      placeSandbagBunker(148, -96, 0);
-      placeSandbagBunker(-10, -142, 0);
-      placeSandbagBunker(10, -142, 0);
-      for (const [bx, bz, br] of [
-        [0, 162, 0], [-14, 120, 0], [14, 120, 0], [0, 78, 0],
-        [-14, -30, 0], [14, -30, 0], [-68, -96, 0], [132, -96, 0],
-      ]) {
-        placeBarricade(bx, bz, br);
-      }
-
-      for (const [bx, bz] of [
-        [-14, 162], [14, 162], [-56, -104], [114, -104],
-        [146, 56], [176, 36], [-114, 62], [-8, -170], [22, -170],
-      ]) {
+      placeSandbagBunker(-72, -112, 0);
+      placeSandbagBunker(132, -112, 0);
+      placeSandbagBunker(-10, -184, 0);
+      placeSandbagBunker(24, -184, 0);
+      for (const [bx, bz] of [[-14, 178], [-74, -116], [130, -116], [164, 54], [-134, 54], [4, -186]]) {
         placeBurnBarrel(bx, bz);
       }
-      for (const lz of [-144, -92, -40, 12, 64, 116]) {
-        placeStreetlight(-36, lz, Math.PI / 2, lz === 12);
-        placeStreetlight(36, lz, -Math.PI / 2, lz === -40);
+      for (const lz of [-180, -124, -64, -4, 56, 116, 172]) {
+        placeStreetlight(-49, lz, Math.PI / 2);
+        placeStreetlight(49, lz, -Math.PI / 2);
       }
-      for (const [tx, tz] of [
-        [-148, 120], [-148, 40], [-148, -32], [-180, 12],
-        [148, 126], [176, 12], [176, -146], [-164, -146],
-      ]) {
-        placeDeadTree(tx, tz, 0.92 + rng() * 0.25);
+      for (const [tx, tz] of [[-168, 146], [-168, -28], [168, 146], [198, -162], [-198, -162]]) {
+        placeDeadTree(tx, tz, 0.95 + rng() * 0.25);
       }
-      for (let i = 0; i < 32; i++) {
-        const rx = (rng() - 0.5) * 380;
-        const rz = (rng() - 0.5) * 380;
-        if (isSpaceFree(rx, rz, 3.6)) placeRubble(rx, rz, 0.9 + rng() * 0.42, false);
+      for (let i = 0; i < 28; i++) {
+        const rx = (rng() - 0.5) * 410;
+        const rz = (rng() - 0.5) * 410;
+        if (isSpaceFree(rx, rz, 4.0)) placeRubble(rx, rz, 0.9 + rng() * 0.4, false);
       }
 
-      // 2 Field Terminals & 2 Locked Vaults
-      placeTerminal('term_ch2_foundry', 'Foundry Dispatch Terminal', -96, -118, Math.PI / 2, {
+      // 2 Terminals & 2 Vaults matching ch2_opt_terminal & ch2_opt_vault!
+      const [tsX, tsZ] = localToWorld(146, -134, 0, -5.0, -2.5);
+      placeTerminal('term_ch2_signal', 'High-Voltage Relay Substation Terminal', tsX, tsZ, 0, {
         unlocksVaultId: 'vault_ch2_foundry',
         hackDuration: 3.8,
       });
-      const [tsX, tsZ] = localToWorld(132, -118, 0, -4.5, -2.5);
-      placeTerminal('term_ch2_signal', 'East Signal Relay Console', tsX, tsZ, 0, {
+      const [tfX, tfZ] = localToWorld(-150, -134, 0, -5.0, -2.5);
+      placeTerminal('term_ch2_foundry', 'Foundry Smelter Control Console', tfX, tfZ, 0, {
         unlocksVaultId: 'vault_ch2_signal',
         hackDuration: 3.8,
       });
 
-      const [vfX, vfZ] = localToWorld(-132, -118, 0, -4.5, -2.5);
+      const [vf2X, vf2Z] = localToWorld(-86, -134, 0, 5.0, -2.5);
       placeVault(
         'vault_ch2_foundry',
-        'Foundry Heavy Armory Vault',
-        vfX,
-        vfZ,
+        'North Foundry Heavy Armory Vault',
+        vf2X,
+        vf2Z,
         [
           { itemId: 'armor_plate', qty: 2 },
           { itemId: 'harmonic_core', qty: 1 },
           { itemId: 'ammo_tin', qty: 2 },
         ],
-        { linkedTerminalId: 'term_ch2_foundry', requiresKeycard: true, breachDuration: 4.5 }
+        { linkedTerminalId: 'term_ch2_signal', requiresKeycard: true, breachDuration: 4.5 }
       );
-      const [vsX, vsZ] = localToWorld(192, -118, -Math.PI / 2, -2.2, -2.2);
+      const [vs2X, vs2Z] = localToWorld(214, -134, -Math.PI / 2, 3.4, 2.2);
       placeVault(
         'vault_ch2_signal',
-        'Signal Outpost Telemetry Safe',
-        vsX,
-        vsZ,
+        'Substation Cryo-Optics Safe',
+        vs2X,
+        vs2Z,
         [
           { itemId: 'stalker_lens', qty: 1 },
-          { itemId: 'harmonic_core', qty: 1 },
-          { itemId: 'suture_kit', qty: 2 },
+          { itemId: 'copper_coil', qty: 2 },
+          { itemId: 'chem_cell', qty: 2 },
         ],
-        { linkedTerminalId: 'term_ch2_signal', requiresKeycard: false, breachDuration: 4.5, rotY: -Math.PI / 2 }
+        { linkedTerminalId: 'term_ch2_foundry', requiresKeycard: false, breachDuration: 4.4, rotY: -Math.PI / 2 }
       );
 
-      // 2 Story Logs matching storyLogs.ts
-      const [l5x, l5z] = localToWorld(-68, -118, 0, 5.2, 2.5);
-      placeStoryLogNode('log_05', 'Intercepted Choir Broadcast [log_05]', l5x, l5z);
-      placeStoryLogNode('log_06', 'Sgt. Hale Telemetry Disk [log_06]', 0, 12);
+      // 2 Signal Black-Box Logs matching storyLogs.ts hints!
+      placeStoryLogNode('log_05', 'Lineman Kowalski Grid Black-Box [log_05]', 132, -118);
+      placeStoryLogNode('log_06', 'Sgt. Hale Foundry Transponder [log_06]', -98, -118);
 
-      // 3 Extraction Points
-      placeExtract('ext_dep_north', 'North Siding Hatch', 8, -178, 0, false, true);
-      placeExtract('ext_dep_west', 'Milltown Storm Conduit', -192, -16, Math.PI / 2, true, true);
-      placeExtract('ext_dep_east', 'Scrap Basin Drain', 192, -16, -Math.PI / 2, true, true);
+      // 3 Extraction Points (Exact #87 North Rail Siding Conduit at (10, -192) + West/East Conduits)
+      placeExtract('ext_dep_north', 'North Rail Siding Conduit', 10, -204, 0, false, true);
+      placeExtract('ext_dep_west', 'Milltown Storm Conduit', -216, -14, Math.PI / 2, true, true);
+      placeExtract('ext_dep_east', 'Scrap Basin Culvert', 216, -14, -Math.PI / 2, true, true);
 
-      // 8 Distress Cache Spots across all 7 districts
-      addDistressSpot(-162, 64, 'ch2_milltown');
-      addDistressSpot(-102, 16, 'ch2_milltown');
-      addDistressSpot(0, 64, 'ch2_container_yard');
-      addDistressSpot(162, 64, 'ch2_scrap_basin');
-      addDistressSpot(102, 16, 'ch2_scrap_basin');
-      addDistressSpot(-102, -86, 'ch2_foundry');
-      addDistressSpot(162, -86, 'ch2_signal_tower');
-      addDistressSpot(-42, -154, 'ch2_rail_conduit');
+      // 8 Distress Cache Spots
+      addDistressSpot(-184, 74, 'ch2_milltown');
+      addDistressSpot(-116, -14, 'ch2_milltown');
+      addDistressSpot(0, 74, 'ch2_container_yard');
+      addDistressSpot(184, 74, 'ch2_scrap_basin');
+      addDistressSpot(116, -14, 'ch2_scrap_basin');
+      addDistressSpot(-116, -96, 'ch2_foundry');
+      addDistressSpot(184, -96, 'ch2_signal_tower');
+      addDistressSpot(-58, -172, 'ch2_rail_conduit');
 
-      // Spawns: 2H / 5S / 4AR / 6IC — all pairwise >= 44m, player >= 75m!
+      // Spawns: 2 Harvesters / 5 Stalkers / 4 Ash-Runners / 6 Iron Choir
       harvesterSpawns.push(
         [
-          new THREE.Vector3(-102, getHeightAt(-102, -16), -16),
-          new THREE.Vector3(-102, getHeightAt(-102, 64), 64),
-          new THREE.Vector3(0, getHeightAt(0, 64), 64),
-          new THREE.Vector3(0, getHeightAt(0, -86), -86),
+          new THREE.Vector3(-116, getHeightAt(-116, -14), -14),
+          new THREE.Vector3(-116, getHeightAt(-116, 74), 74),
+          new THREE.Vector3(-58, getHeightAt(-58, 74), 74),
+          new THREE.Vector3(-58, getHeightAt(-58, -96), -96),
         ],
         [
-          new THREE.Vector3(102, getHeightAt(102, -86), -86),
-          new THREE.Vector3(102, getHeightAt(102, 64), 64),
-          new THREE.Vector3(162, getHeightAt(162, 64), 64),
-          new THREE.Vector3(162, getHeightAt(162, -86), -86),
+          new THREE.Vector3(116, getHeightAt(116, -96), -96),
+          new THREE.Vector3(116, getHeightAt(116, 74), 74),
+          new THREE.Vector3(58, getHeightAt(58, 74), 74),
+          new THREE.Vector3(58, getHeightAt(58, -96), -96),
         ]
       );
       stalkerSpawns.push(
-        new THREE.Vector3(-162, getHeightAt(-162, 64), 64),
-        new THREE.Vector3(162, getHeightAt(162, 64), 64),
-        new THREE.Vector3(0, getHeightAt(0, -16), -16),
-        new THREE.Vector3(-162, getHeightAt(-162, -154), -154),
-        new THREE.Vector3(162, getHeightAt(162, -154), -154)
+        new THREE.Vector3(-184, getHeightAt(-184, 74), 74),
+        new THREE.Vector3(184, getHeightAt(184, 74), 74),
+        new THREE.Vector3(0, getHeightAt(0, -14), -14),
+        new THREE.Vector3(-184, getHeightAt(-184, -172), -172),
+        new THREE.Vector3(184, getHeightAt(184, -172), -172)
       );
       rivalSpawns.push(
-        { pos: new THREE.Vector3(-102, getHeightAt(-102, 136), 136), faction: 'ash_runner' },
-        { pos: new THREE.Vector3(102, getHeightAt(102, 136), 136), faction: 'ash_runner' },
-        { pos: new THREE.Vector3(-162, getHeightAt(-162, -16), -16), faction: 'ash_runner' },
-        { pos: new THREE.Vector3(162, getHeightAt(162, -16), -16), faction: 'ash_runner' },
-        { pos: new THREE.Vector3(-56, getHeightAt(-56, -86), -86), faction: 'iron_choir' },
-        { pos: new THREE.Vector3(56, getHeightAt(56, -86), -86), faction: 'iron_choir' },
-        { pos: new THREE.Vector3(-102, getHeightAt(-102, -154), -154), faction: 'iron_choir' },
-        { pos: new THREE.Vector3(102, getHeightAt(102, -154), -154), faction: 'iron_choir' },
-        { pos: new THREE.Vector3(0, getHeightAt(0, 64), 64), faction: 'iron_choir' },
-        { pos: new THREE.Vector3(0, getHeightAt(0, -154), -154), faction: 'iron_choir' }
+        { pos: new THREE.Vector3(-116, getHeightAt(-116, 152), 152), faction: 'ash_runner' },
+        { pos: new THREE.Vector3(116, getHeightAt(116, 152), 152), faction: 'ash_runner' },
+        { pos: new THREE.Vector3(-184, getHeightAt(-184, -14), -14), faction: 'ash_runner' },
+        { pos: new THREE.Vector3(184, getHeightAt(184, -14), -14), faction: 'ash_runner' },
+        { pos: new THREE.Vector3(-58, getHeightAt(-58, -96), -96), faction: 'iron_choir' },
+        { pos: new THREE.Vector3(58, getHeightAt(58, -96), -96), faction: 'iron_choir' },
+        { pos: new THREE.Vector3(-116, getHeightAt(-116, -172), -172), faction: 'iron_choir' },
+        { pos: new THREE.Vector3(116, getHeightAt(116, -172), -172), faction: 'iron_choir' },
+        { pos: new THREE.Vector3(0, getHeightAt(0, 74), 74), faction: 'iron_choir' },
+        { pos: new THREE.Vector3(0, getHeightAt(0, -172), -172), faction: 'iron_choir' }
       );
       supplyDropLandingZones.push(
-        new THREE.Vector3(0, getHeightAt(0, 108), 108),
-        new THREE.Vector3(-102, getHeightAt(-102, -86), -86),
-        new THREE.Vector3(102, getHeightAt(102, -16), -16)
+        new THREE.Vector3(0, getHeightAt(0, 74), 74),
+        new THREE.Vector3(-116, getHeightAt(-116, -96), -96),
+        new THREE.Vector3(116, getHeightAt(116, -14), -14)
       );
 
-      // 22-Node Connected Multi-Neighborhood Rail/Street Patrol Graph
-      patrolNodesSpec = [
-        { id: 'ch2_s_w2', x: -162, z: 136, districtId: 'ch2_milltown' },
-        { id: 'ch2_s_w1', x: -102, z: 136, isIntersection: true, districtId: 'ch2_milltown' },
-        { id: 'ch2_s_c', x: 0, z: 136, isIntersection: true, districtId: 'ch2_south_gate' },
-        { id: 'ch2_s_e1', x: 102, z: 136, isIntersection: true, districtId: 'ch2_scrap_basin' },
-        { id: 'ch2_s_e2', x: 162, z: 136, districtId: 'ch2_scrap_basin' },
-        { id: 'ch2_m1_w2', x: -162, z: 64, districtId: 'ch2_milltown' },
-        { id: 'ch2_m1_w1', x: -102, z: 64, isPlaza: true, districtId: 'ch2_milltown' },
-        { id: 'ch2_m1_c', x: 0, z: 64, isIntersection: true, districtId: 'ch2_container_yard' },
-        { id: 'ch2_m1_e1', x: 102, z: 64, isPlaza: true, districtId: 'ch2_scrap_basin' },
-        { id: 'ch2_m1_e2', x: 162, z: 64, districtId: 'ch2_scrap_basin' },
-        { id: 'ch2_m2_w2', x: -162, z: -16, districtId: 'ch2_milltown' },
-        { id: 'ch2_m2_w1', x: -102, z: -16, isIntersection: true, districtId: 'ch2_milltown' },
-        { id: 'ch2_m2_c', x: 0, z: -16, isPlaza: true, districtId: 'ch2_container_yard' },
-        { id: 'ch2_m2_e1', x: 102, z: -16, isIntersection: true, districtId: 'ch2_scrap_basin' },
-        { id: 'ch2_m2_e2', x: 162, z: -16, districtId: 'ch2_scrap_basin' },
-        { id: 'ch2_n1_w1', x: -102, z: -86, isIntersection: true, districtId: 'ch2_foundry' },
-        { id: 'ch2_n1_c', x: 0, z: -86, isIntersection: true, districtId: 'ch2_container_yard' },
-        { id: 'ch2_n1_e1', x: 102, z: -86, isIntersection: true, districtId: 'ch2_signal_tower' },
-        { id: 'ch2_n1_e2', x: 162, z: -86, districtId: 'ch2_signal_tower' },
-        { id: 'ch2_n2_w2', x: -162, z: -154, districtId: 'ch2_foundry' },
-        { id: 'ch2_n2_w1', x: -102, z: -154, isIntersection: true, districtId: 'ch2_foundry' },
-        { id: 'ch2_n2_c', x: 0, z: -154, isPlaza: true, districtId: 'ch2_rail_conduit' },
-        { id: 'ch2_n2_e1', x: 102, z: -154, isIntersection: true, districtId: 'ch2_signal_tower' },
-      ];
-      patrolEdges = [
-        ['ch2_s_w2', 'ch2_s_w1'], ['ch2_s_w1', 'ch2_s_c'], ['ch2_s_c', 'ch2_s_e1'], ['ch2_s_e1', 'ch2_s_e2'],
-        ['ch2_m1_w2', 'ch2_m1_w1'], ['ch2_m1_w1', 'ch2_m1_c'], ['ch2_m1_c', 'ch2_m1_e1'], ['ch2_m1_e1', 'ch2_m1_e2'],
-        ['ch2_m2_w2', 'ch2_m2_w1'], ['ch2_m2_w1', 'ch2_m2_c'], ['ch2_m2_c', 'ch2_m2_e1'], ['ch2_m2_e1', 'ch2_m2_e2'],
-        ['ch2_n1_w1', 'ch2_n1_c'], ['ch2_n1_c', 'ch2_n1_e1'], ['ch2_n1_e1', 'ch2_n1_e2'],
-        ['ch2_n2_w2', 'ch2_n2_w1'], ['ch2_n2_w1', 'ch2_n2_c'], ['ch2_n2_c', 'ch2_n2_e1'],
-        ['ch2_s_w2', 'ch2_m1_w2'], ['ch2_m1_w2', 'ch2_m2_w2'], ['ch2_m2_w2', 'ch2_n2_w2'],
-        ['ch2_s_w1', 'ch2_m1_w1'], ['ch2_m1_w1', 'ch2_m2_w1'], ['ch2_m2_w1', 'ch2_n1_w1'], ['ch2_n1_w1', 'ch2_n2_w1'],
-        ['ch2_s_c', 'ch2_m1_c'], ['ch2_m1_c', 'ch2_m2_c'], ['ch2_m2_c', 'ch2_n1_c'], ['ch2_n1_c', 'ch2_n2_c'],
-        ['ch2_s_e1', 'ch2_m1_e1'], ['ch2_m1_e1', 'ch2_m2_e1'], ['ch2_m2_e1', 'ch2_n1_e1'], ['ch2_n1_e1', 'ch2_n2_e1'],
-        ['ch2_s_e2', 'ch2_m1_e2'], ['ch2_m1_e2', 'ch2_m2_e2'], ['ch2_m2_e2', 'ch2_n1_e2'],
-      ];
-    } else if (chapter.theme === 'cathedral') {
+      // 25-Node Connected 5x5 Industrial Rail/Street Patrol Graph (>= 23 nodes!)
+      const c2xs = [-184, -116, 0, 116, 184];
+      const c2zs = [152, 74, -14, -96, -172];
+      const c2Dist = (ix: number, iz: number): string => {
+        if (iz === 0) return ix === 2 ? 'ch2_south_gate' : ix < 2 ? 'ch2_milltown' : 'ch2_scrap_basin';
+        if (iz === 1 || iz === 2) return ix === 2 ? 'ch2_container_yard' : ix < 2 ? 'ch2_milltown' : 'ch2_scrap_basin';
+        if (iz === 3) return ix === 2 ? 'ch2_container_yard' : ix < 2 ? 'ch2_foundry' : 'ch2_signal_tower';
+        return ix === 2 ? 'ch2_rail_conduit' : ix < 2 ? 'ch2_foundry' : 'ch2_signal_tower';
+      };
+      for (let iz = 0; iz < c2zs.length; iz++) {
+        for (let ix = 0; ix < c2xs.length; ix++) {
+          const id = `ch2_n_${ix}_${iz}`;
+          patrolNodesSpec.push({
+            id,
+            x: c2xs[ix],
+            z: c2zs[iz],
+            isIntersection: ix >= 1 && ix <= 3,
+            isPlaza: ix === 2 && (iz === 2 || iz === 4),
+            districtId: c2Dist(ix, iz),
+          });
+          if (ix > 0) patrolEdges.push([`ch2_n_${ix - 1}_${iz}`, id]);
+          if (iz > 0) patrolEdges.push([`ch2_n_${ix}_${iz - 1}`, id]);
+        }
+      }
+    } else if (chapter.id === 'ch3') {
       // =======================================================================
-      // CHAPTER III (460m) — CATHEDRAL WARD & OLD BOROUGHS
-      // POIs: ch3_evac_blvd(0,184), ch3_market_quarter(-146,66), ch3_cloister_med(146,72),
-      //       ch3_cathedral(0,-6), ch3_tenements(-148,-96), ch3_university(146,-94),
-      //       ch3_north_bastion(0,-164), ch3_catacomb_exit(162,-164)
+      // CHAPTER III (500m, half=250m) — DOWNTOWN & CATHEDRAL WARD
+      // Exact #87 POIs: ch3_evac_blvd(0,198), ch3_market_quarter(-160,72),
+      //   ch3_cloister_med(160,76), ch3_cathedral(0,-6), ch3_tenements(-162,-104),
+      //   ch3_university(160,-102), ch3_north_bastion(0,-178), ch3_catacomb_exit(176,-178)
       // =======================================================================
-      playerSpawn = new THREE.Vector3(0, getHeightAt(0, 192), 192);
-      reserveZone(0, 192, 9.5);
-      objectivePos = new THREE.Vector3(-34, getHeightAt(-34, -12), -12);
+      playerSpawn = new THREE.Vector3(0, getHeightAt(0, 214), 214);
+      reserveZone(0, 214, 9.5);
+      objectivePos = new THREE.Vector3(-34, getHeightAt(-34, -10), -10);
 
-      // Processional Boulevards, Cathedral Ring & 4 Borough Street Grids
-      roads.push({ x: 0, z: 136, w: 24, d: 140, kind: 'street' });
-      roads.push({ x: 0, z: 6, w: 68, d: 112, kind: 'plaza' });
-      roads.push({ x: 0, z: -136, w: 24, d: 140, kind: 'street' });
-      roads.push({ x: -74, z: 0, w: 16, d: 356, kind: 'street' });
-      roads.push({ x: 74, z: 0, w: 16, d: 356, kind: 'street' });
-      roads.push({ x: -146, z: 0, w: 16, d: 356, kind: 'street' });
-      roads.push({ x: 146, z: 0, w: 16, d: 356, kind: 'street' });
-      roads.push({ x: 0, z: 136, w: 384, d: 16, kind: 'street' });
-      roads.push({ x: 0, z: 64, w: 384, d: 14, kind: 'street' });
-      roads.push({ x: 0, z: -14, w: 384, d: 14, kind: 'street' });
-      roads.push({ x: 0, z: -96, w: 384, d: 16, kind: 'street' });
-      roads.push({ x: 0, z: -164, w: 384, d: 16, kind: 'street' });
+      // Complete 3D Downtown Commercial Avenues, Inner Cathedral Ring & Cross-Streets
+      roadNet.addNS(0, 74, 224, 24, 'highway', true, 3.6); // Flooded Midtown Promenade
+      roadNet.addNS(0, -224, -68, 22, 'highway', true, 3.2); // North Skyscraper Canyon
+      roadNet.addNS(-84, -214, 214, 16, 'street', true, 2.6);
+      roadNet.addNS(84, -214, 214, 16, 'street', true, 2.6);
+      roadNet.addNS(-160, -214, 214, 15, 'street', true, 2.4);
+      roadNet.addNS(160, -214, 214, 15, 'street', true, 2.4);
+      roadNet.addEW(156, -214, 214, 16, 'street', true, 2.6);
+      roadNet.addEW(74, -214, 214, 16, 'street', true, 2.6);
+      roadNet.addEW(-14, -214, -84, 15, 'street', true, 2.4);
+      roadNet.addEW(-14, 84, 214, 15, 'street', true, 2.4);
+      roadNet.addEW(-98, -214, 214, 16, 'street', true, 2.6);
+      roadNet.addEW(-178, -214, 214, 16, 'street', true, 2.6);
 
-      // Cobblestone & Flagstone Plazas
-      sidewalkBuilder.addSlab(0, 132, 20, 118, 0.12, 0.25, getHeightAt, [0.82, 0.81, 0.84]);
-      sidewalkBuilder.addSlab(0, 10, 22, 82, 0.14, 0.25, getHeightAt, [0.8, 0.79, 0.83]);
-      sidewalkBuilder.addSlab(-146, 66, 22, 16, 0.1, 0.25, getHeightAt, [0.78, 0.77, 0.8]);
-      sidewalkBuilder.addSlab(146, 72, 22, 16, 0.1, 0.25, getHeightAt, [0.78, 0.77, 0.8]);
-      decalBuilder.addTerrainStrip(0, 74, 0, 198, 0.65, 0.0, 0.25, 0.24, 0.04, getHeightAt, 28);
-      decalBuilder.addTerrainStrip(-146, 136, 146, 136, 0.55, 0.0, 0.25, 0.24, 0.04, getHeightAt, 32);
-      placeRoadSignGantry(0, 152, 0);
-      placeRoadSignGantry(0, -148, 0);
+      // Flooded South Midtown Promenade Water Sheet
+      waterZones.push({ x: 0, z: 146, w: 22, d: 124 });
+      waterBuilder.addFlatRect(0, 146, 22, 126, -0.16, 0.08);
 
-      // --- GRAND CENTRAL CATHEDRAL OF ASH (Westwork Facade + 6 Vaulted Arch Bays + Twin Spires!) ---
+      // GRAND PAVED CATHEDRAL PARVIS & CLOISTER PLAZAS — Completely eliminates v3's bare dirt moat!
+      roads.push({ x: 0, z: 4, w: 148, d: 126, kind: 'plaza' });
+      sidewalkBuilder.addSlab(0, 12, 56, 108, 0.12, 0.24, getHeightAt, [0.81, 0.8, 0.84]);
+      sidewalkBuilder.addSlab(-56, 12, 34, 108, 0.08, 0.24, getHeightAt, [0.77, 0.76, 0.8]);
+      sidewalkBuilder.addSlab(56, 12, 34, 108, 0.08, 0.24, getHeightAt, [0.77, 0.76, 0.8]);
+      sidewalkBuilder.addSlab(0, -60, 140, 26, 0.09, 0.24, getHeightAt, [0.78, 0.77, 0.81]);
+
+      placeRoadSignGantry(0, 168, 0);
+      placeRoadSignGantry(0, -162, 0);
+
+      // Central Gothic Cathedral of Ash + Twin Obsidian Spires + Inner Parvis Colonnades & Triage Posts!
       placeCathedralFacade(0, 46, 0);
       for (const bz of [36, 26, 16, 6, -4, -14]) {
         placeCathedralArchBay(0, bz, 0);
@@ -3746,362 +4526,320 @@ export class MapBuilder {
       fireSites.push({ pos: new THREE.Vector3(-44, getHeightAt(-44, -6) + 0.6, -6), scale: 1.5, kind: 'crater' });
       fireSites.push({ pos: new THREE.Vector3(44, getHeightAt(44, -6) + 0.6, -6), scale: 1.5, kind: 'crater' });
 
-      // --- 1. BELL-TOWER MARKET QUARTER (SW, 10 Enterable Buildings) ---
-      const marketHouses: Array<[number, number, number, string]> = [
-        [-110, 106, -Math.PI / 2, 'Bell-Tower House #1'],
-        [-110, 72, -Math.PI / 2, 'Bell-Tower House #3'],
-        [-110, 32, -Math.PI / 2, 'Bell-Tower House #5'],
-        [-182, 106, Math.PI / 2, 'Market Lane #2'],
-        [-182, 72, Math.PI / 2, 'Market Lane #4'],
-        [-182, 32, Math.PI / 2, 'Market Lane #6'],
-      ];
-      marketHouses.forEach(([hx, hz, hr, hName], idx) => {
-        placeHouse(hx, hz, hr, hName, 'salvage');
-        placeInteriorCrate(
-          hx,
-          hz,
-          hr,
-          -2.4,
-          -2.0,
-          `ch3_mkt_${idx}`,
-          `${hName} Stash`,
-          idx === 1
-            ? [{ itemId: 'conduit_keycard', qty: 1 }, { itemId: 'suture_kit', qty: 1 }]
-            : randomLoot(idx % 3 === 0 ? 'medical' : 'common'),
-          { rarity: idx % 3 === 0 ? 'medical' : 'common' }
-        );
-      });
-      placeStorefrontEnterable(-110, 164, 0, 'Bell-Tower Bakery', 'salvage');
-      placeInteriorCrate(-110, 164, 0, -2.2, -2.2, 'ch3_bak', 'Bakery Pantry Crate', randomLoot('common'));
-      placeStorefrontEnterable(-182, 164, 0, 'Old Quarter Provisions', 'salvage');
-      placeInteriorCrate(-182, 164, 0, -2.2, -2.2, 'ch3_prov', 'Provisions Supply Box', randomLoot('common'));
-      placeStorefrontEnterable(-46, 106, Math.PI / 2, 'Market Cobbler', 'salvage');
-      placeInteriorCrate(-46, 106, Math.PI / 2, -2.2, -2.2, 'ch3_cob', 'Cobbler Cellar Box', randomLoot('common'));
-      placeGarage(-196, -12, Math.PI / 2, 'Market Carriage Shed', 'salvage');
-      placeInteriorCrate(-196, -12, Math.PI / 2, -2.4, -2.4, 'ch3_cshed', 'Carriage Shed Locker', randomLoot('military'), {
-        rarity: 'military',
-      });
+      // Inner Cathedral Plaza Flanking Architecture (4 Enterables right on the Cathedral Square!)
+      placeBodegaDiner(-58, 44, Math.PI / 2, 'Parvis Candle & Apothecary', 'med', 0x7a3b48);
+      placeInteriorContainer(-58, 44, Math.PI / 2, -3.2, -2.8, 'ch3_parv_1', 'Parvis Apothecary Cabinet', 'medicine_cabinet');
+      placeBodegaDiner(58, 44, -Math.PI / 2, 'Cathedral Square Cafe', 'salvage', 0x34597a);
+      placeInteriorContainer(58, 44, -Math.PI / 2, -3.2, -2.8, 'ch3_parv_2', 'Square Cafe Pantry', 'pantry_rations');
+      placeFemaTriageTent(-56, -48, 0, 'Cathedral Evac Relief Tent W', 'med');
+      placeInteriorContainer(-56, -48, 0, 0.95, -1.0, 'ch3_parv_3', 'Relief Tent Duffel', 'civilian_duffel');
+      placeFemaTriageTent(56, -48, 0, 'Cathedral Choir Field Post E', 'armory');
+      placeInteriorContainer(56, -48, 0, -0.95, 1.0, 'ch3_parv_4', 'Choir Post Armory Locker', 'police_locker');
+      placeCheckpointBooth(-26, 62, 0);
+      placeCheckpointBooth(26, 62, 0);
 
-      placeFenceRun(-98, 90, 3, Math.PI / 2, new Set([1]));
-      placeFenceRun(-194, 90, 3, Math.PI / 2, new Set([1]));
+      // Downtown Overhead Powerlines
+      placeUtilityPoleChain([
+        [-94, 192], [-94, 152], [-94, 114], [-94, 76], [-94, 38], [-94, 0], [-94, -38], [-94, -76], [-94, -114], [-94, -152],
+      ]);
+      placeUtilityPoleChain([
+        [94, 192], [94, 152], [94, 114], [94, 76], [94, 38], [94, 0], [94, -38], [94, -76], [94, -114], [94, -152],
+      ]);
 
-      // --- 2. ST. AGNES CLOISTER & APOTHECARY (SE, 7 Enterable Buildings) ---
-      placeClinic(110, 100, Math.PI / 2, 'St. Agnes Infirmary', 'med');
-      placeInteriorCrate(110, 100, Math.PI / 2, 0.0, -3.2, 'ch3_cl_1', 'Infirmary Trauma Vault', randomLoot('medical'), {
-        rarity: 'medical',
-      });
-      placeInteriorCrate(110, 100, Math.PI / 2, -4.4, -3.2, 'ch3_cl_2', 'Cloister Suture Kit', randomLoot('medical'), {
-        rarity: 'medical',
-      });
-      placeClinic(184, 100, -Math.PI / 2, 'Cloister Apothecary', 'med');
-      placeInteriorCrate(184, 100, -Math.PI / 2, 0.0, -3.2, 'ch3_cl_3', 'Apothecary Cabinet', randomLoot('medical'), {
-        rarity: 'medical',
-      });
-      placeStorefrontEnterable(110, 38, Math.PI / 2, 'Cloister Dispensary', 'med');
-      placeInteriorCrate(110, 38, Math.PI / 2, -2.2, -2.2, 'ch3_cl_4', 'Dispensary Aid Box', randomLoot('medical'), {
-        rarity: 'medical',
-      });
-      placeStorefrontEnterable(184, 38, -Math.PI / 2, 'Parish Civic Hall', 'salvage');
-      placeInteriorCrate(184, 38, -Math.PI / 2, -2.2, -2.2, 'ch3_cl_5', 'Parish Records Safe', [
+      // --- 1. BELL-TOWER MARKET & BODEGAS (SW, 10 Enterables) ---
+      placeBodegaDiner(-122, 114, -Math.PI / 2, 'Bell-Tower Corner Bodega', 'salvage', 0xb84336);
+      placeInteriorContainer(-122, 114, -Math.PI / 2, -3.2, -2.8, 'ch3_mkt_b1', 'Bodega Stock Rack', 'pantry_rations');
+      placeBodegaDiner(-122, 34, -Math.PI / 2, 'Market Espresso & Deli', 'salvage', 0x2e6448);
+      placeInteriorContainer(-122, 34, -Math.PI / 2, -3.2, -2.8, 'ch3_mkt_b2', 'Deli Pantry Shelf', 'pantry_rations');
+      placeBodegaDiner(-198, 114, Math.PI / 2, 'Old Ward Butcher & Grocer', 'salvage', 0x9e6b2e);
+      placeInteriorContainer(-198, 114, Math.PI / 2, -3.2, -2.8, 'ch3_mkt_b3', 'Grocer Dry-Goods Rack', 'pantry_rations');
+      placeMotelStrip(-198, 34, Math.PI / 2, 'Market Brownstone Row', 'salvage');
+      placeInteriorContainer(-198, 34, Math.PI / 2, -1.45, -2.95, 'ch3_mkt_m1', 'Brownstone Bath Cabinet', 'medicine_cabinet');
+      placeInteriorContainer(-198, 34, Math.PI / 2, 4.3, -0.6, 'ch3_mkt_m2', 'Brownstone Keycard Duffel', 'civilian_duffel', [
         { itemId: 'conduit_keycard', qty: 1 },
-        { itemId: 'armor_plate', qty: 1 },
-      ], { rarity: 'military' });
-      placeStorefrontEnterable(46, 106, -Math.PI / 2, 'East Cloister Annex', 'med');
-      placeInteriorCrate(46, 106, -Math.PI / 2, -2.2, -2.2, 'ch3_cl_6', 'Cloister Relief Case', randomLoot('medical'), {
-        rarity: 'medical',
-      });
-      placeHouse(110, 164, 0, 'Abbey Gatehouse', 'med');
-      placeInteriorCrate(110, 164, 0, -2.4, -2.0, 'ch3_abb_1', 'Gatehouse Med Chest', randomLoot('medical'), {
-        rarity: 'medical',
-      });
-      placeHouse(184, 164, 0, 'Vicarage House', 'salvage');
-      placeInteriorCrate(184, 164, 0, -2.4, -2.0, 'ch3_abb_2', 'Vicarage Footlocker', randomLoot('common'));
+        { itemId: 'antiseptic_cloth', qty: 2 },
+      ]);
+      placeStorefrontEnterable(-122, 192, Math.PI, 'Bell-Tower Hardware', 'salvage');
+      placeInteriorContainer(-122, 192, Math.PI, -4.6, -2.4, 'ch3_mkt_hw', 'Hardware Workbench', 'workbench_toolbox');
+      placeStorefrontEnterable(-198, 192, Math.PI, 'West Promenade Outfitter', 'salvage');
+      placeInteriorContainer(-198, 192, Math.PI, -4.6, -2.4, 'ch3_mkt_out', 'Outfitter Pack', 'civilian_duffel');
+      placeStorefrontEnterable(-46, 118, Math.PI / 2, 'Midtown Metro News & Sundries', 'salvage');
+      placeInteriorContainer(-46, 118, Math.PI / 2, -4.6, -2.4, 'ch3_mkt_sun', 'Sundries Rations', 'pantry_rations');
+      placeHouse(-122, 14, -Math.PI / 2, 'Market Keeper Brownstone', 'salvage', { withMailbox: false });
+      placeHouse(-198, 86, Math.PI / 2, 'Bell-Tower Townhouse', 'salvage', { withMailbox: false });
+      placeGarage(-218, -36, Math.PI / 2, 'Market Delivery Garage', 'salvage');
+      placeInteriorContainer(-218, -36, Math.PI / 2, -2.4, -2.5, 'ch3_mkt_gar', 'Delivery Garage Toolbox', 'workbench_toolbox');
+      placeDumpster(-132, 114, 0);
+      placeDumpster(-132, 34, 0);
 
-      // --- 3. WEST ASH TENEMENTS (NW, 8 Enterable Buildings) ---
-      const tenHouses: Array<[number, number, number, string]> = [
-        [-110, -44, -Math.PI / 2, 'Ash Tenement #10'],
-        [-110, -72, -Math.PI / 2, 'Ash Tenement #12'],
-        [-110, -124, -Math.PI / 2, 'Ash Tenement #14'],
-        [-182, -44, Math.PI / 2, 'Ash Tenement #11'],
-        [-182, -72, Math.PI / 2, 'Ash Tenement #13'],
-        [-182, -124, Math.PI / 2, 'Ash Tenement #15'],
-      ];
-      tenHouses.forEach(([hx, hz, hr, hName], idx) => {
-        placeHouse(hx, hz, hr, hName, 'salvage');
-        placeInteriorCrate(
-          hx,
-          hz,
-          hr,
-          -2.4,
-          -2.0,
-          `ch3_ten_${idx}`,
-          `${hName} Salvage`,
-          randomLoot(idx % 3 === 0 ? 'military' : 'common'),
-          { rarity: idx % 3 === 0 ? 'military' : 'common' }
-        );
-      });
-      placeStorefrontEnterable(-110, -192, 0, 'Tenement Corner Bodega', 'salvage');
-      placeInteriorCrate(-110, -192, 0, -2.2, -2.2, 'ch3_bod', 'Bodega Backroom Crate', randomLoot('common'));
-      placeGarage(-182, -192, 0, 'North Alley Auto Bay', 'armory');
-      placeInteriorCrate(-182, -192, 0, -2.4, -2.4, 'ch3_ngar', 'Alley Weapons Stash', randomLoot('military'), {
-        rarity: 'military',
-      });
+      // --- 2. ST. AGNES MUNICIPAL HOSPITAL (SE, 9 Enterables) ---
+      placeClinic(122, 114, Math.PI / 2, 'St. Agnes Emergency Ward', 'med');
+      placeInteriorContainer(122, 114, Math.PI / 2, -4.4, -2.2, 'ch3_hosp_1', 'ER Trauma Cabinet A', 'medicine_cabinet');
+      placeInteriorContainer(122, 114, Math.PI / 2, 4.4, -2.2, 'ch3_hosp_2', 'ER Trauma Cabinet B', 'medicine_cabinet');
+      placeClinic(198, 114, -Math.PI / 2, 'St. Agnes Surgical Pavilion', 'med');
+      placeInteriorContainer(198, 114, -Math.PI / 2, -4.4, -2.2, 'ch3_hosp_3', 'Surgical Pharmacy Cabinet', 'medicine_cabinet');
+      placeClinic(122, 36, Math.PI / 2, 'St. Agnes Ward 3B Diagnostics', 'med');
+      placeInteriorContainer(122, 36, Math.PI / 2, 4.4, -2.2, 'ch3_hosp_4', 'Ward 3B Ultrasound Meds', 'medicine_cabinet');
+      placeFemaTriageTent(194, 48, -Math.PI / 2, 'Hospital Overflow Triage A', 'med');
+      placeInteriorContainer(194, 48, -Math.PI / 2, 0.95, -1.0, 'ch3_hosp_t1', 'Overflow Cot Duffel', 'civilian_duffel');
+      placeFemaTriageTent(194, 24, -Math.PI / 2, 'Hospital Overflow Triage B', 'med');
+      placeStorefrontEnterable(46, 118, -Math.PI / 2, 'Hospital Medical Supply', 'med');
+      placeInteriorContainer(46, 118, -Math.PI / 2, -4.6, -2.4, 'ch3_hosp_sup', 'Supply Dispensary Cabinet', 'medicine_cabinet');
+      placeStorefrontEnterable(122, 192, Math.PI, 'St. Agnes Blood Bank', 'med');
+      placeInteriorContainer(122, 192, Math.PI, -4.6, -2.4, 'ch3_hosp_bb', 'Blood Bank Cold Locker', 'medicine_cabinet');
+      placeHouse(198, 192, Math.PI, 'Chief Surgeon Residence', 'med', { withMailbox: false });
+      placeBodegaDiner(198, 76, -Math.PI / 2, 'Hospital Staff Cafeteria', 'salvage', 0x34597a);
+      placeInteriorContainer(198, 76, -Math.PI / 2, -3.2, -2.8, 'ch3_hosp_caf', 'Cafeteria Pantry Shelf', 'pantry_rations');
 
-      placeFenceRun(-98, -58, 3, Math.PI / 2, new Set([1]));
-      placeFenceRun(-98, -138, 3, Math.PI / 2, new Set([1]));
+      // --- 3. WEST ASH TENEMENT BLOCKS (NW, 7 Enterables) ---
+      placeMotelStrip(-124, -56, 0, 'Ash Street Brick Tenement A', 'salvage', 0xc9a394);
+      placeInteriorContainer(-124, -56, 0, -1.45, -2.95, 'ch3_ten_a1', 'Tenement A1 Bath Cabinet', 'medicine_cabinet');
+      placeInteriorContainer(-124, -56, 0, 4.3, -0.6, 'ch3_ten_a2', 'Tenement A2 Rations', 'pantry_rations');
+      placeMotelStrip(-124, -138, Math.PI, 'Ash Street Brick Tenement B', 'salvage', 0xc29c8e);
+      placeInteriorContainer(-124, -138, Math.PI, 4.3, -0.6, 'ch3_ten_b1', 'Tenement B1 Evac Duffel', 'civilian_duffel');
+      placeHouse(-198, -56, Math.PI / 2, 'West Tenement Row #14', 'salvage', { withMailbox: false });
+      placeInteriorContainer(-198, -56, Math.PI / 2, 2.8, -3.0, 'ch3_ten_h1', 'Row #14 Kitchen Pantry', 'pantry_rations');
+      placeHouse(-198, -138, Math.PI / 2, 'West Tenement Row #18', 'salvage', { withMailbox: false });
+      placeBodegaDiner(-124, -210, 0, 'North Tenement Corner Bodega', 'salvage', 0xb84336);
+      placeInteriorContainer(-124, -210, 0, -3.2, -2.8, 'ch3_ten_bod', 'Tenement Bodega Shelf', 'pantry_rations');
+      placeGarage(-198, -210, 0, 'Tenement Alley Auto Shop', 'armory');
+      placeInteriorContainer(-198, -210, 0, -2.4, -2.5, 'ch3_ten_gar', 'Alley Auto Workbench', 'workbench_toolbox');
+      placeStorefrontEnterable(-198, -98, Math.PI / 2, 'Tenement Precinct Sub-Post', 'armory');
+      placeInteriorContainer(-198, -98, Math.PI / 2, -4.6, -2.4, 'ch3_ten_lck', 'Sub-Post Police Locker', 'police_locker');
+      placeDumpster(-142, -56, 0);
+      placeDumpster(-142, -138, 0);
 
-      // --- 4. OLD UNIVERSITY PRECINCT (NE, 6 Enterable Buildings) ---
-      placeWarehouseEnterable(110, -64, Math.PI / 2, 'University Science Hall', 'armory');
-      placeInteriorCrate(110, -64, Math.PI / 2, -4.5, -3.0, 'ch3_uni_1', 'Science Hall Lab Case', randomLoot('military'), {
-        rarity: 'military',
-        logId: 'log_08',
-      });
-      placeWarehouseEnterable(110, -124, Math.PI / 2, 'Old Library Archive', 'alien');
-      placeInteriorCrate(110, -124, Math.PI / 2, 4.5, -2.5, 'ch3_uni_2', 'Archive Harmonic Case', [
-        { itemId: 'harmonic_core', qty: 1 },
-        { itemId: 'ammo_tin', qty: 1 },
-      ], { rarity: 'military' });
-      placeStorefrontEnterable(184, -64, -Math.PI / 2, 'Faculty Clinic', 'med');
-      placeInteriorCrate(184, -64, -Math.PI / 2, -2.2, -2.2, 'ch3_uni_3', 'Faculty Trauma Case', randomLoot('medical'), {
-        rarity: 'medical',
-      });
-      placeStorefrontEnterable(184, -124, -Math.PI / 2, 'Choir Garrison Office', 'armory');
-      placeInteriorCrate(184, -124, -Math.PI / 2, -2.2, -2.2, 'ch3_uni_4', 'Choir Ordinance Box', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeGasStation(112, 12, 0, 'Borough Transit Fuel', 'salvage');
-      placeInteriorCrate(112, 12, 0, 0.3, -5.2, 'ch3_gas', 'Transit Kiosk Locker', randomLoot('common'));
-      placeGarage(196, -14, -Math.PI / 2, 'Campus Maintenance', 'armory');
-      placeInteriorCrate(196, -14, -Math.PI / 2, -2.4, -2.4, 'ch3_uni_gar', 'Campus Tool Armory', randomLoot('military'), {
-        rarity: 'military',
-      });
+      // --- 4. OLD UNIVERSITY & CHOIR BASTION + NORTH CANYONS (10 Enterables -> Total = 40 Enterables!) ---
+      placeWarehouseEnterable(124, -58, Math.PI / 2, 'Old University Physics Hall', 'armory');
+      placeInteriorContainer(124, -58, Math.PI / 2, -5.2, -3.2, 'ch3_uni_tb', 'Physics Lab Coil Bench', 'workbench_toolbox');
+      placeWarehouseEnterable(124, -138, Math.PI / 2, 'University Reliquary Library', 'alien');
+      placeInteriorContainer(124, -138, Math.PI / 2, 5.2, 2.4, 'ch3_uni_case', 'Choir Reliquary Drop Case', 'drop_team_case');
+      placeStorefrontEnterable(198, -58, -Math.PI / 2, 'Campus Dispensary', 'med');
+      placeInteriorContainer(198, -58, -Math.PI / 2, -4.6, -2.4, 'ch3_uni_med', 'Campus First-Aid Cabinet', 'medicine_cabinet');
+      placeStorefrontEnterable(198, -138, -Math.PI / 2, 'Iron Choir Bastion HQ', 'armory');
+      placeInteriorContainer(198, -138, -Math.PI / 2, -4.6, -2.4, 'ch3_uni_lck', 'Choir Armory Locker', 'police_locker');
+      placeGasStation(124, -2, 0, 'Midtown Transit Fuel', 'salvage');
+      placeInteriorContainer(124, -2, 0, 0.4, -5.1, 'ch3_uni_gas', 'Transit Fuel Pantry', 'pantry_rations');
+      placeGarage(216, -2, -Math.PI / 2, 'University Fleet Garage', 'armory');
+      placeInteriorContainer(216, -2, -Math.PI / 2, -2.4, -2.5, 'ch3_uni_gar', 'Fleet Garage Toolbox', 'workbench_toolbox');
 
-      // --- 5. NORTH QUARANTINE BASTION & SOUTH EVAC BLVD (4 Enterable Buildings -> Total 36 Enterable!) ---
-      placeWarehouseEnterable(-46, -190, 0, 'Bastion Garrison Bunker', 'armory');
-      placeInteriorCrate(-46, -190, 0, -4.5, 2.5, 'ch3_bst_1', 'Garrison Heavy Case', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeWarehouseEnterable(46, -190, 0, 'Bastion Armory Hall', 'armory');
-      placeInteriorCrate(46, -190, 0, 4.5, 2.5, 'ch3_bst_2', 'Bastion Munitions Box', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeStorefrontEnterable(-44, 174, Math.PI / 2, 'Evac Screening Post W', 'med');
-      placeInteriorCrate(-44, 174, Math.PI / 2, -2.2, -2.2, 'ch3_evw', 'Evac Medical Box', randomLoot('medical'), {
-        rarity: 'medical',
-      });
-      placeStorefrontEnterable(44, 174, -Math.PI / 2, 'Evac Screening Post E', 'salvage');
-      placeInteriorCrate(44, 174, -Math.PI / 2, -2.2, -2.2, 'ch3_eve', 'Evac Baggage Crate', randomLoot('common'));
+      placeWarehouseEnterable(-44, -210, 0, 'North Canyon Garrison W', 'armory');
+      placeInteriorContainer(-44, -210, 0, -5.2, 2.5, 'ch3_can_w', 'Garrison W Police Locker', 'police_locker');
+      placeWarehouseEnterable(44, -210, 0, 'North Canyon Garrison E', 'armory');
+      placeInteriorContainer(44, -210, 0, 5.2, 2.5, 'ch3_can_e', 'Garrison E Drop-Team Case', 'drop_team_case');
+      placeStorefrontEnterable(-44, 192, Math.PI / 2, 'Promenade Evac Terminal W', 'med');
+      placeStorefrontEnterable(44, 192, -Math.PI / 2, 'Promenade Evac Terminal E', 'salvage');
 
-      // Objective Harmonic Core Crates + Cathedral Nave & Exterior Crates (total = 42 crates!)
-      placeCrate(
+      // Primary Objectives: 2 Harmonic Resonance Cores at the Twin Cathedral Spires!
+      placeContainer(
         'core_1',
-        'West Spire Resonance Node',
+        'West Spire Resonance Case',
         -34,
-        -12,
+        -10,
+        'drop_team_case',
         [
           { itemId: 'harmonic_core', qty: 1 },
           { itemId: 'stalker_lens', qty: 1 },
         ],
-        { isObjective: true, rarity: 'objective', logId: 'log_07' }
+        { isObjective: true, rarity: 'objective' }
       );
-      placeCrate(
+      placeContainer(
         'core_2',
-        'East Spire Resonance Node',
+        'East Spire Resonance Case',
         34,
-        -12,
+        -10,
+        'drop_team_case',
         [
           { itemId: 'harmonic_core', qty: 1 },
           { itemId: 'suture_kit', qty: 1 },
         ],
         { isObjective: true, rarity: 'objective' }
       );
-      placeCrate('ch3_nave_1', 'Basilica Altar Crate', 0, 18, randomLoot('military'), { rarity: 'military' });
-      placeCrate('ch3_nave_2', 'Sacristy Keycard Case', -18, -36, [
+      placeContainer('ch3_nave_case', 'Cathedral High-Altar Case', 0, 18, 'drop_team_case', [
         { itemId: 'conduit_keycard', qty: 1 },
         { itemId: 'ammo_tin', qty: 1 },
-      ], { rarity: 'military' });
-      placeCrate('ch3_evac_bus', 'Convoy Wreck Munitions', 14, 152, randomLoot('military'), { rarity: 'military' });
-      placeCrate('ch3_bast_ext', 'North Bastion Trench Box', 0, -152, randomLoot('military'), { rarity: 'military' });
+      ]);
 
-      // Framing Perimeter Apartments
+      // High-Rise Downtown Skyscraper Canyon Shells
       for (const [ax, az, ar, sy] of [
-        [-204, 178, 0, 1.1], [204, 178, 0, 1.12], [-204, -198, Math.PI, 1.15], [204, -198, Math.PI, 1.05],
-        [-204, 72, Math.PI / 2, 1.0], [204, 72, -Math.PI / 2, 1.02],
-        [-204, -96, Math.PI / 2, 1.08], [204, -96, -Math.PI / 2, 1.06],
-      ]) {
+        [-226, 196, 0, 1.15], [226, 196, 0, 1.18], [-226, -218, Math.PI, 1.2], [226, -218, Math.PI, 1.12],
+        [-226, 74, Math.PI / 2, 1.1], [226, 74, -Math.PI / 2, 1.14],
+        [-226, -104, Math.PI / 2, 1.16], [226, -104, -Math.PI / 2, 1.12],
+        [-42, -138, 0, 1.15], [42, -138, 0, 1.15],
+      ] as [number, number, number, number][]) {
         placeApartmentShell(ax, az, ar, sy);
       }
 
-      // Convoy Vehicles, Iron Choir Fortifications, Dead Trees, Burn Barrels, Rubble
-      placeBus(-8, 162, 0.2, true);
-      placeBus(12, 86, -0.22, false);
-      placeBus(-146, 12, 0.14, true);
-      placeBus(146, -138, -0.18, false);
-      for (const [cx, cz, cr, burn] of [
-        [9, 168, -0.3, false], [-14, 112, 0.32, false], [14, 114, -0.25, true],
-        [-28, 56, 0.2, false], [28, 56, -0.25, false], [-58, -42, 0.25, true],
-        [58, -42, -0.2, false], [-132, 92, 0.18, false], [132, 82, -0.22, false],
-        [-132, -76, 0.28, true], [132, -82, -0.15, false], [-22, -124, 0.2, false],
-        [22, -124, -0.25, true], [88, -164, 1.5, false], [-88, -164, 1.6, false],
-      ] as [number, number, number, boolean][]) {
-        placeCar(cx, cz, cr, burn);
-      }
+      // Bus Shelters, Ambulances, Vans, Pickups & Cars (Total = 50 Containers!)
+      placeBusStopShelter(-15.5, 184, Math.PI / 2);
+      placeBusStopShelter(15.5, 114, -Math.PI / 2);
+      placeBusStopShelter(-94, 54, Math.PI / 2);
+      placeBusStopShelter(94, -54, -Math.PI / 2);
+      placeContainer('ch3_prom_duf', 'Submerged Bus-Stop Duffel', -14.8, 184, 'civilian_duffel');
 
-      placeSandbagBunker(-26, -24, 0.4);
-      placeSandbagBunker(26, -24, -0.4);
+      placeDeliveryVan(146, 94, 0.08, { isAmbulance: true, trunkId: 'ch3_trk_1', trunkName: 'St. Agnes Ambulance 01' });
+      placeDeliveryVan(146, 54, -0.08, { isAmbulance: true, trunkId: 'ch3_trk_2', trunkName: 'St. Agnes Ambulance 02' });
+      placeDeliveryVan(-146, 94, 0.1, { trunkId: 'ch3_trk_3', trunkName: 'Market Provisions Step-Van' });
+      placePickupTruck(-146, -78, -0.12, { trunkId: 'ch3_trk_4', trunkName: 'Tenement Evac Pickup' });
+      placePickupTruck(146, -78, 0.14, { trunkId: 'ch3_trk_5', trunkName: 'Choir Supply Pickup' });
+      placeCar(8.5, 178, -0.2, false, { id: 'ch3_trk_6', name: 'Flooded Promenade Sedan' });
+      placeCar(-8.5, -132, 0.25, true, { id: 'ch3_trk_7', name: 'Skyscraper Canyon Cruiser' });
+      placeBus(-7.5, 134, 0.16, true);
+      placeBus(7.5, -152, -0.18, false);
+
+      for (const ix of [-160, -84, 84, 160]) {
+        for (const iz of [156, 74, -98, -178]) {
+          placeCornerHydrantAndSign(ix, iz, 1, 1, 8.8);
+        }
+      }
+      placeSandbagBunker(-24, -26, 0.35);
+      placeSandbagBunker(24, -26, -0.35);
       placeSandbagBunker(0, -44, 0);
-      placeSandbagBunker(-22, -152, 0);
-      placeSandbagBunker(22, -152, 0);
-      placeSandbagBunker(132, -72, -Math.PI / 2);
-      for (const [bx, bz, br] of [
-        [-3, 28, 0.2], [3, 12, -0.2], [-3, -2, 0.15], [3, -10, -0.15],
-        [-42, 18, 0], [42, 18, 0], [-42, -32, 0], [42, -32, 0],
-        [-14, -76, 0], [14, -76, 0], [-14, 152, 0], [14, 152, 0],
-      ]) {
-        placeBarricade(bx, bz, br);
+      placeBarricade(-34, 24, 0);
+      placeBarricade(34, 24, 0);
+      placeFallenTree(-42, 34, 0.4, 0.95);
+      placeFallenTree(42, 34, -0.4, 0.95);
+      for (const lz of [96, 136, 176, 206, -96, -136, -176, -206]) {
+        placeStreetlight(-14.2, lz, Math.PI / 2);
+        placeStreetlight(14.2, lz, -Math.PI / 2);
       }
-
-      for (const [tx, tz] of [
-        [-18, 174], [18, 174], [-18, 120], [18, 120], [-30, 44], [30, 44],
-        [-160, 48], [160, 48], [-160, -118], [160, -118], [-86, 18], [86, 18],
-        [-86, -138], [86, -138],
-      ]) {
-        placeDeadTree(tx, tz, 1.0 + rng() * 0.28);
+      for (const pz of [-42, -12, 18, 48]) {
+        placeStreetlight(-26, pz, Math.PI / 2);
+        placeStreetlight(26, pz, -Math.PI / 2);
       }
-      for (const [bx, bz] of [
-        [-6, 52], [6, 52], [-28, -20], [28, -20], [0, -28],
-        [-14, -158], [14, -158], [148, -156], [-148, -156],
-      ]) {
+      for (const [bx, bz] of [[-8, 54], [8, 54], [-28, -22], [28, -22], [-14, -166], [14, -166]]) {
         placeBurnBarrel(bx, bz);
       }
-      for (let i = 0; i < 36; i++) {
-        const rx = (rng() - 0.5) * 400;
-        const rz = (rng() - 0.5) * 400;
-        if (isSpaceFree(rx, rz, 3.6)) placeRubble(rx, rz, 0.95 + rng() * 0.45, false);
+      for (const [tx, tz] of [[-36, 56], [36, 56], [-36, -36], [36, -36], [-178, 56], [178, 56], [-178, -120], [178, -120]]) {
+        placeDeadTree(tx, tz, 1.0 + rng() * 0.25);
+      }
+      for (let i = 0; i < 30; i++) {
+        const rx = (rng() - 0.5) * 430;
+        const rz = (rng() - 0.5) * 430;
+        if (isSpaceFree(rx, rz, 4.0)) placeRubble(rx, rz, 0.95 + rng() * 0.4, false);
       }
 
-      // 3 Field Terminals & 3 Locked Vaults
-      placeTerminal('term_ch3_nave', 'Basilica Acoustic Relay Terminal', 0, -24, 0, {
-        unlocksVaultId: 'vault_ch3_reliquary',
-        hackDuration: 4.0,
-      });
-      const [tuX, tuZ] = localToWorld(110, -64, Math.PI / 2, 4.5, 2.5);
-      placeTerminal('term_ch3_uni', 'University Archive Terminal', tuX, tuZ, Math.PI / 2, {
+      // 3 Terminals & 3 Vaults matching ch3_opt_vault ("Unlock Old University Reliquary Vault")!
+      const [tuX, tuZ] = localToWorld(124, -58, Math.PI / 2, 5.0, 2.5);
+      placeTerminal('term_ch3_uni', 'Old University Archive Terminal', tuX, tuZ, Math.PI / 2, {
         unlocksVaultId: 'vault_ch3_uni',
         hackDuration: 4.0,
       });
-      const [tbX, tbZ] = localToWorld(-46, -190, 0, 4.5, -2.5);
-      placeTerminal('term_ch3_bastion', 'North Bastion Command Terminal', tbX, tbZ, 0, {
-        unlocksVaultId: 'vault_ch3_bastion',
+      placeTerminal('term_ch3_nave', 'Cathedral Acoustic Relay Console', 0, -24, 0, {
+        unlocksVaultId: 'vault_ch3_reliquary',
         hackDuration: 4.0,
       });
+      const [thX, thZ] = localToWorld(122, 36, Math.PI / 2, -4.2, 2.4);
+      placeTerminal('term_ch3_hosp', 'St. Agnes Ward 3B Telemetry Console', thX, thZ, Math.PI / 2, {
+        unlocksVaultId: 'vault_ch3_bastion',
+        hackDuration: 3.8,
+      });
 
-      placeVault(
-        'vault_ch3_reliquary',
-        'Cathedral Reliquary Vault',
-        0,
-        -34,
-        [
-          { itemId: 'harmonic_core', qty: 1 },
-          { itemId: 'armor_plate', qty: 2 },
-          { itemId: 'suture_kit', qty: 2 },
-        ],
-        { linkedTerminalId: 'term_ch3_nave', requiresKeycard: true, breachDuration: 5.0 }
-      );
-      const [vuX, vuZ] = localToWorld(110, -124, Math.PI / 2, -4.5, 2.5);
+      const [vuX, vuZ] = localToWorld(124, -138, Math.PI / 2, -5.0, 2.5);
       placeVault(
         'vault_ch3_uni',
-        'Old Library Relic Safe',
+        'Old University Reliquary Vault',
         vuX,
         vuZ,
         [
           { itemId: 'harmonic_core', qty: 1 },
+          { itemId: 'armor_plate', qty: 2 },
           { itemId: 'ammo_tin', qty: 2 },
-          { itemId: 'armor_plate', qty: 1 },
         ],
         { linkedTerminalId: 'term_ch3_uni', requiresKeycard: false, breachDuration: 4.6, rotY: Math.PI / 2 }
       );
-      const [vbX, vbZ] = localToWorld(46, -190, 0, -4.5, -2.5);
+      placeVault(
+        'vault_ch3_reliquary',
+        'Cathedral Crypt Reliquary',
+        0,
+        -34,
+        [
+          { itemId: 'harmonic_core', qty: 1 },
+          { itemId: 'suture_kit', qty: 2 },
+          { itemId: 'armor_plate', qty: 1 },
+        ],
+        { linkedTerminalId: 'term_ch3_nave', requiresKeycard: true, breachDuration: 4.8 }
+      );
+      const [vbX, vbZ] = localToWorld(44, -210, 0, -5.0, -2.5);
       placeVault(
         'vault_ch3_bastion',
-        'Bastion Heavy Weapons Vault',
+        'North Canyon Garrison Vault',
         vbX,
         vbZ,
         [
           { itemId: 'armor_plate', qty: 2 },
           { itemId: 'ammo_tin', qty: 2 },
-          { itemId: 'suture_kit', qty: 1 },
+          { itemId: 'copper_coil', qty: 2 },
         ],
-        { linkedTerminalId: 'term_ch3_bastion', requiresKeycard: true, breachDuration: 4.8 }
+        { linkedTerminalId: 'term_ch3_hosp', requiresKeycard: true, breachDuration: 4.8 }
       );
 
-      // 2 Story Logs matching storyLogs.ts
-      placeStoryLogNode('log_07', 'Resonance Field Tape [log_07]', -12, 12);
-      placeStoryLogNode('log_08', 'Medic Lin Recording [log_08]', 146, -94);
+      // 2 Signal Black-Box Logs matching storyLogs.ts hints!
+      placeStoryLogNode('log_07', 'St. Agnes Ward 3B Recorder [log_07]', 146, 76);
+      placeStoryLogNode('log_08', 'Medic Lin Nave Black-Box [log_08]', -10, 12);
 
-      // 4 Extraction Points (Catacomb East + West Crypt Conduit + Bell-Tower Tunnel + North Bastion Hatch)
-      placeExtract('ext_cat_east', 'Catacomb East Exit', 162, -164, 0, false, true);
-      placeExtract('ext_cat_nw', 'West Crypt Conduit', -162, -172, 0, true, true);
-      placeExtract('ext_cat_west', 'Bell-Tower Tunnel', -196, 16, Math.PI / 2, true, true);
-      placeExtract('ext_cat_north', 'Bastion Sewer Hatch', 0, -206, 0, false, true);
+      // 4 Extraction Points (Exact #87 Catacomb East Conduit at (176, -178) + 3 Conduits/Hatches)
+      placeExtract('ext_cat_east', 'Catacomb East Conduit', 176, -190, 0, false, true);
+      placeExtract('ext_cat_nw', 'West Tenement Metro Shaft', -176, -190, 0, true, true);
+      placeExtract('ext_cat_west', 'Bell-Tower Market Tunnel', -222, -14, Math.PI / 2, true, true);
+      placeExtract('ext_cat_north', 'Skyscraper Canyon Hatch', 0, -224, 0, false, true);
 
-      // 9 Distress Cache Spots across all 8 districts
-      addDistressSpot(-146, 100, 'ch3_market_quarter');
-      addDistressSpot(-146, 26, 'ch3_market_quarter');
-      addDistressSpot(146, 106, 'ch3_cloister_med');
-      addDistressSpot(146, 26, 'ch3_cloister_med');
-      addDistressSpot(-74, -14, 'ch3_cathedral');
-      addDistressSpot(-146, -124, 'ch3_tenements');
-      addDistressSpot(146, -54, 'ch3_university');
-      addDistressSpot(-74, -164, 'ch3_north_bastion');
-      addDistressSpot(74, -164, 'ch3_catacomb_exit');
+      // 8 Distress Cache Spots
+      addDistressSpot(-160, 114, 'ch3_market_quarter');
+      addDistressSpot(160, 114, 'ch3_cloister_med');
+      addDistressSpot(-84, -14, 'ch3_cathedral');
+      addDistressSpot(84, -14, 'ch3_cathedral');
+      addDistressSpot(-160, -98, 'ch3_tenements');
+      addDistressSpot(160, -98, 'ch3_university');
+      addDistressSpot(-84, -178, 'ch3_north_bastion');
+      addDistressSpot(84, -178, 'ch3_catacomb_exit');
 
-      // Spawns: 2H / 6S / 5AR / 7IC — all pairwise >= 44m, player >= 75m!
+      // Spawns: 2 Harvesters / 6 Stalkers / 5 Ash-Runners / 7 Iron Choir
       harvesterSpawns.push(
         [
-          new THREE.Vector3(-74, getHeightAt(-74, -14), -14),
-          new THREE.Vector3(-74, getHeightAt(-74, 64), 64),
-          new THREE.Vector3(-146, getHeightAt(-146, 64), 64),
-          new THREE.Vector3(-146, getHeightAt(-146, -96), -96),
+          new THREE.Vector3(-84, getHeightAt(-84, -14), -14),
+          new THREE.Vector3(-84, getHeightAt(-84, 74), 74),
+          new THREE.Vector3(-160, getHeightAt(-160, 74), 74),
+          new THREE.Vector3(-160, getHeightAt(-160, -98), -98),
         ],
         [
-          new THREE.Vector3(74, getHeightAt(74, -96), -96),
-          new THREE.Vector3(74, getHeightAt(74, 64), 64),
-          new THREE.Vector3(146, getHeightAt(146, 64), 64),
-          new THREE.Vector3(146, getHeightAt(146, -96), -96),
+          new THREE.Vector3(84, getHeightAt(84, -98), -98),
+          new THREE.Vector3(84, getHeightAt(84, 74), 74),
+          new THREE.Vector3(160, getHeightAt(160, 74), 74),
+          new THREE.Vector3(160, getHeightAt(160, -98), -98),
         ]
       );
       stalkerSpawns.push(
-        new THREE.Vector3(-146, getHeightAt(-146, 64), 64),
-        new THREE.Vector3(146, getHeightAt(146, 64), 64),
-        new THREE.Vector3(-146, getHeightAt(-146, -96), -96),
-        new THREE.Vector3(146, getHeightAt(146, -14), -14),
-        new THREE.Vector3(0, getHeightAt(0, -140), -140),
-        new THREE.Vector3(-74, getHeightAt(-74, -164), -164)
+        new THREE.Vector3(-160, getHeightAt(-160, 74), 74),
+        new THREE.Vector3(160, getHeightAt(160, 74), 74),
+        new THREE.Vector3(-160, getHeightAt(-160, -98), -98),
+        new THREE.Vector3(160, getHeightAt(160, -14), -14),
+        new THREE.Vector3(0, getHeightAt(0, -138), -138),
+        new THREE.Vector3(-84, getHeightAt(-84, -178), -178)
       );
       rivalSpawns.push(
-        { pos: new THREE.Vector3(-74, getHeightAt(-74, 136), 136), faction: 'ash_runner' },
-        { pos: new THREE.Vector3(74, getHeightAt(74, 136), 136), faction: 'ash_runner' },
-        { pos: new THREE.Vector3(-146, getHeightAt(-146, 136), 136), faction: 'ash_runner' },
-        { pos: new THREE.Vector3(146, getHeightAt(146, 136), 136), faction: 'ash_runner' },
-        { pos: new THREE.Vector3(-146, getHeightAt(-146, -14), -14), faction: 'ash_runner' },
-        { pos: new THREE.Vector3(74, getHeightAt(74, -14), -14), faction: 'iron_choir' },
-        { pos: new THREE.Vector3(146, getHeightAt(146, -96), -96), faction: 'iron_choir' },
-        { pos: new THREE.Vector3(0, getHeightAt(0, -68), -68), faction: 'iron_choir' },
-        { pos: new THREE.Vector3(-74, getHeightAt(-74, -96), -96), faction: 'iron_choir' },
-        { pos: new THREE.Vector3(74, getHeightAt(74, -164), -164), faction: 'iron_choir' },
-        { pos: new THREE.Vector3(146, getHeightAt(146, -164), -164), faction: 'iron_choir' },
-        { pos: new THREE.Vector3(-146, getHeightAt(-146, -164), -164), faction: 'iron_choir' }
+        { pos: new THREE.Vector3(-84, getHeightAt(-84, 156), 156), faction: 'ash_runner' },
+        { pos: new THREE.Vector3(84, getHeightAt(84, 156), 156), faction: 'ash_runner' },
+        { pos: new THREE.Vector3(-160, getHeightAt(-160, 156), 156), faction: 'ash_runner' },
+        { pos: new THREE.Vector3(160, getHeightAt(160, 156), 156), faction: 'ash_runner' },
+        { pos: new THREE.Vector3(-160, getHeightAt(-160, -14), -14), faction: 'ash_runner' },
+        { pos: new THREE.Vector3(84, getHeightAt(84, -14), -14), faction: 'iron_choir' },
+        { pos: new THREE.Vector3(160, getHeightAt(160, -98), -98), faction: 'iron_choir' },
+        { pos: new THREE.Vector3(0, getHeightAt(0, -78), -78), faction: 'iron_choir' },
+        { pos: new THREE.Vector3(-84, getHeightAt(-84, -98), -98), faction: 'iron_choir' },
+        { pos: new THREE.Vector3(84, getHeightAt(84, -178), -178), faction: 'iron_choir' },
+        { pos: new THREE.Vector3(160, getHeightAt(160, -178), -178), faction: 'iron_choir' },
+        { pos: new THREE.Vector3(-160, getHeightAt(-160, -178), -178), faction: 'iron_choir' }
       );
       supplyDropLandingZones.push(
-        new THREE.Vector3(-74, getHeightAt(-74, 64), 64),
-        new THREE.Vector3(74, getHeightAt(74, 64), 64),
-        new THREE.Vector3(0, getHeightAt(0, -96), -96)
+        new THREE.Vector3(-84, getHeightAt(-84, 74), 74),
+        new THREE.Vector3(84, getHeightAt(84, 74), 74),
+        new THREE.Vector3(0, getHeightAt(0, -98), -98)
       );
 
-      // 24-Node Connected Cathedral Ring + 4-Borough Street Patrol Graph
-      const cxs = [-146, -74, 0, 74, 146];
-      const czs = [136, 64, -14, -96, -164];
+      // 24-Node Connected Downtown Avenue & Cathedral Ring Patrol Graph
+      const cxs = [-160, -84, 0, 84, 160];
+      const czs = [156, 74, -14, -98, -178];
       const catDist = (ix: number, iz: number): string => {
         if (iz === 0) return ix === 2 ? 'ch3_evac_blvd' : ix < 2 ? 'ch3_market_quarter' : 'ch3_cloister_med';
         if (iz === 1) return ix === 2 ? 'ch3_cathedral' : ix < 2 ? 'ch3_market_quarter' : 'ch3_cloister_med';
@@ -4109,7 +4847,6 @@ export class MapBuilder {
         if (iz === 3) return ix === 2 ? 'ch3_north_bastion' : ix < 2 ? 'ch3_tenements' : 'ch3_university';
         return ix === 2 ? 'ch3_north_bastion' : ix < 2 ? 'ch3_tenements' : 'ch3_catacomb_exit';
       };
-      // Skip (ix=2, iz=2) because the vaulted Cathedral Nave occupies (0, -14..46) -> exactly 24 nodes!
       const hasNode = (ix: number, iz: number) => !(ix === 2 && iz === 2);
       for (let iz = 0; iz < czs.length; iz++) {
         for (let ix = 0; ix < cxs.length; ix++) {
@@ -4129,359 +4866,305 @@ export class MapBuilder {
       }
     } else {
       // =======================================================================
-      // CHAPTER IV FINALE (480m) — THE CRADLE & QUARANTINE RING
-      // Deep -8.0m Tectonic Breach Crater at (0, 0) + Ashen Heights Suburb (SW),
-      // East Refinery Outskirts (SE), FOB Vanguard (NW), Northeast Relay Ridge (NE),
-      // North Quarantine Gate & East Perimeter Lift!
+      // CHAPTER IV FINALE (520m, half=260m) — GROUND ZERO: THE CRADLE
+      // Exact #87 POIs: ch4_south_ridge(0,210), ch4_ashen_heights(-172,120),
+      //   ch4_east_outskirts(172,116), ch4_cradle_core(0,0),
+      //   ch4_fob_vanguard(-170,-112), ch4_relay_ridge(170,-112),
+      //   ch4_north_wall(0,-202), ch4_lift_extract(202,-8)
       // =======================================================================
-      playerSpawn = new THREE.Vector3(0, getHeightAt(0, 202), 202);
-      reserveZone(0, 202, 9.5);
+      playerSpawn = new THREE.Vector3(0, getHeightAt(0, 224), 224);
+      reserveZone(0, 224, 9.5);
       objectivePos = new THREE.Vector3(0, getHeightAt(0, -22), -22);
 
-      // 4 Wide Radial Access Roads into the -8m Crater + Outer Quarantine Ring + Neighborhood Streets
-      roads.push({ x: 0, z: 126, w: 18, d: 174, kind: 'street' });
-      roads.push({ x: 0, z: -126, w: 18, d: 174, kind: 'street' });
-      roads.push({ x: -126, z: 0, w: 174, d: 18, kind: 'street' });
-      roads.push({ x: 126, z: 0, w: 174, d: 18, kind: 'street' });
-      roads.push({ x: -112, z: 0, w: 16, d: 352, kind: 'highway' });
-      roads.push({ x: 112, z: 0, w: 16, d: 352, kind: 'highway' });
-      roads.push({ x: 0, z: 112, w: 352, d: 16, kind: 'highway' });
-      roads.push({ x: 0, z: -112, w: 352, d: 16, kind: 'highway' });
-      roads.push({ x: -168, z: 0, w: 14, d: 352, kind: 'street' });
-      roads.push({ x: 168, z: 0, w: 14, d: 352, kind: 'street' });
-      roads.push({ x: 0, z: 174, w: 352, d: 14, kind: 'street' });
-      roads.push({ x: 0, z: -174, w: 352, d: 14, kind: 'street' });
+      // 4 Paved 3D Asphalt Radial Avenues Descending into Crater + Inner Ring (±104m) + Outer Ring (±180m)
+      roadNet.addNS(0, 28, 234, 18, 'highway', true, 2.6);
+      roadNet.addNS(0, -234, -28, 18, 'highway', true, 2.6);
+      roadNet.addEW(0, -234, -28, 18, 'highway', true, 2.6);
+      roadNet.addEW(0, 28, 234, 18, 'highway', true, 2.6);
+      roadNet.addNS(-104, -224, 224, 16, 'highway', true, 2.4);
+      roadNet.addNS(104, -224, 224, 16, 'highway', true, 2.4);
+      roadNet.addEW(104, -224, 224, 16, 'highway', true, 2.4);
+      roadNet.addEW(-104, -224, 224, 16, 'highway', true, 2.4);
+      roadNet.addNS(-180, -220, 220, 15, 'street', true, 2.2);
+      roadNet.addNS(180, -220, 220, 15, 'street', true, 2.2);
+      roadNet.addEW(188, -220, 220, 15, 'street', true, 2.2);
+      roadNet.addEW(-188, -220, 220, 15, 'street', true, 2.2);
       waterZones.push({ x: 0, z: 0, w: 84, d: 84, radius: 42 });
 
-      decalBuilder.addTerrainStrip(0, 62, 0, 208, 0.65, 0.0, 0.25, 0.24, 0.04, getHeightAt, 28);
-      decalBuilder.addTerrainStrip(0, -208, 0, -62, 0.65, 0.0, 0.25, 0.24, 0.04, getHeightAt, 28);
-      decalBuilder.addTerrainStrip(-174, 112, 174, 112, 0.55, 0.0, 0.25, 0.22, 0.04, getHeightAt, 32);
-      decalBuilder.addTerrainStrip(-174, -112, 174, -112, 0.55, 0.0, 0.25, 0.22, 0.04, getHeightAt, 32);
-      placeRoadSignGantry(0, 152, 0);
-      placeRoadSignGantry(0, -152, 0);
-      placeRoadSignGantry(-112, 0, Math.PI / 2);
-      placeRoadSignGantry(112, 0, Math.PI / 2);
+      placeRoadSignGantry(0, 156, 0);
+      placeRoadSignGantry(0, -156, 0);
+      placeRoadSignGantry(-142, 0, Math.PI / 2);
+      placeRoadSignGantry(142, 0, Math.PI / 2);
 
-      // --- DEEP -8m TECTONIC BREACH CRATER CORE AT (0, 0) ---
-      const lavaGeo = new THREE.RingGeometry(4.6, 20.5, 40);
-      lavaGeo.rotateX(-Math.PI / 2);
-      const lavaMat = new THREE.MeshStandardMaterial({
-        color: 0xff3c14,
-        emissive: 0xff280a,
-        emissiveIntensity: 3.4,
-        roughness: 0.4,
-        metalness: 0.1,
-        transparent: true,
-        opacity: 0.58,
-      });
-      applyHeightFog(lavaMat, assetLoader.getWorldUniforms());
-      ownedGeometries.push(lavaGeo);
-      ownedMaterials.push(lavaMat);
-      const lavaMesh = new THREE.Mesh(lavaGeo, lavaMat);
-      lavaMesh.position.set(0, -7.84, 0);
-      root.add(lavaMesh);
-
-      // 22 Floating Volcanic Obsidian Shards hovering above the Mega-Spire breach (1 InstancedMesh draw call!)
-      const shardGeo = new THREE.OctahedronGeometry(1.2, 0);
-      addWhiteVertexColors(shardGeo);
-      const shardInst = new THREE.InstancedMesh(
-        shardGeo,
-        assetLoader.getSharedMaterial('pbr_carapace'),
-        22
-      );
-      ownedGeometries.push(shardGeo);
-      const sdummy = new THREE.Object3D();
-      for (let i = 0; i < 22; i++) {
-        const ang = (i / 22) * Math.PI * 2;
-        const rad = 10 + (i % 4) * 5.2;
-        const sy = 4 + (i % 5) * 4.0;
-        sdummy.position.set(Math.cos(ang) * rad, sy, Math.sin(ang) * rad);
-        sdummy.rotation.set(i * 0.7, i * 1.1, i * 0.4);
-        sdummy.scale.set(0.75 + (i % 3) * 0.45, 1.6 + (i % 4) * 0.55, 0.75 + (i % 2) * 0.4);
-        sdummy.updateMatrix();
-        shardInst.setMatrixAt(i, sdummy.matrix);
+      // --- DEEP -8m TECTONIC BREACH CRATER CORE (Grounded Magma Fissure Veins + Erupted Basalt Monoliths!) ---
+      const crustCol: [number, number, number] = [0.16, 0.04, 0.01];
+      const magmaCol: [number, number, number] = [1.0, 0.36, 0.08];
+      for (let f = 0; f < 8; f++) {
+        const ang0 = (f / 8) * Math.PI * 2 + 0.18;
+        const angMid = ang0 + (f % 2 === 0 ? 0.14 : -0.14);
+        const ang1 = ang0 + (f % 2 === 0 ? -0.08 : 0.12);
+        const r0 = 4.2;
+        const rMid = 13.5 + (f % 3) * 2.2;
+        const r1 = 23.0 + (f % 2) * 3.5;
+        const x0 = Math.cos(ang0) * r0;
+        const z0 = Math.sin(ang0) * r0;
+        const xm = Math.cos(angMid) * rMid;
+        const zm = Math.sin(angMid) * rMid;
+        const x1 = Math.cos(ang1) * r1;
+        const z1 = Math.sin(ang1) * r1;
+        fissureBuilder.addTerrainStrip(x0, z0, xm, zm, 1.35, 0, 1, 0.25, 0.045, getHeightAt, 5, undefined, [
+          crustCol,
+          magmaCol,
+        ]);
+        fissureBuilder.addTerrainStrip(xm, zm, x1, z1, 0.85, 0, 1, 0.25, 0.045, getHeightAt, 5, undefined, [
+          crustCol,
+          magmaCol,
+        ]);
       }
-      shardInst.instanceMatrix.needsUpdate = true;
-      shardInst.computeBoundingSphere();
-      root.add(shardInst);
-      batcher.createdMeshes.push(shardInst);
 
-      // Monumental 1.45x Central Mega-Spire + 2 Flank Spires + Crater Vent Fire Sites
-      placeSpire(0, 0, 1.45);
-      placeSpire(-34, -22, 0.95);
-      placeSpire(34, 22, 0.95);
-      fireSites.push({ pos: new THREE.Vector3(0, getHeightAt(0, 0) + 1.2, 0), scale: 2.3, kind: 'crater' });
-      fireSites.push({ pos: new THREE.Vector3(-14, getHeightAt(-14, -14) + 0.5, -14), scale: 1.5, kind: 'crater' });
-      fireSites.push({ pos: new THREE.Vector3(14, getHeightAt(14, 14) + 0.5, 14), scale: 1.5, kind: 'crater' });
-
-      // --- 1. ASHEN HEIGHTS SUBURB (SW, 10 Enterable Buildings) ---
-      const heightsHouses: Array<[number, number, number, string]> = [
-        [-138, 174, -Math.PI / 2, 'Ashen Heights #1'],
-        [-138, 140, -Math.PI / 2, 'Ashen Heights #3'],
-        [-138, 84, -Math.PI / 2, 'Ashen Heights #5'],
-        [-198, 174, Math.PI / 2, 'Ashen Heights #2'],
-        [-198, 140, Math.PI / 2, 'Ashen Heights #4'],
-        [-198, 84, Math.PI / 2, 'Ashen Heights #6'],
-        [-168, 204, Math.PI, 'Ashen Ridge Cul-de-Sac'],
-      ];
-      heightsHouses.forEach(([hx, hz, hr, hName], idx) => {
-        placeHouse(hx, hz, hr, hName, 'salvage');
-        placeInteriorCrate(
-          hx,
-          hz,
-          hr,
-          -2.4,
-          -2.0,
-          `ch4_ah_${idx}`,
-          `${hName} Evac Bag`,
-          idx === 2
-            ? [{ itemId: 'conduit_keycard', qty: 1 }, { itemId: 'suture_kit', qty: 2 }]
-            : randomLoot(idx % 3 === 0 ? 'medical' : 'common'),
-          { rarity: idx % 3 === 0 ? 'medical' : 'common' }
+      // Erupted Tilted Obsidian Monolith Ribs emerging from the Crater Bedrock (0 extra draw calls — merges into pbr_carapace!)
+      for (let i = 0; i < 14; i++) {
+        const ang = (i / 14) * Math.PI * 2 + 0.22;
+        const rad = 16 + (i % 3) * 8.5;
+        const sx = Math.cos(ang) * rad;
+        const sz = Math.sin(ang) * rad;
+        // Skip the 4 radial ramp avenues (|x|<10 or |z|<10) so crater approaches stay 100% clear!
+        if (Math.abs(sx) < 11 || Math.abs(sz) < 11) continue;
+        const sy = getHeightAt(sx, sz);
+        const tiltOut = 0.28 + (i % 3) * 0.08;
+        batcher.add(
+          'alien_spire',
+          sx,
+          sy - 2.2,
+          sz,
+          ang,
+          [0.28, 0.34 + (i % 3) * 0.08, 0.28],
+          undefined,
+          Math.sin(ang) * tiltOut,
+          -Math.cos(ang) * tiltOut
         );
-      });
-      placeClinic(-138, 46, -Math.PI / 2, 'Ashen Heights Clinic', 'med');
-      placeInteriorCrate(-138, 46, -Math.PI / 2, 0.0, -3.2, 'ch4_ah_cl1', 'Heights Trauma Locker', randomLoot('medical'), {
-        rarity: 'medical',
-      });
-      placeInteriorCrate(-138, 46, -Math.PI / 2, -4.4, -3.2, 'ch4_ah_cl2', 'Evacuation Med Case', randomLoot('medical'), {
-        rarity: 'medical',
-      });
-      placeGasStation(-82, 146, 0, 'Heights Evacuation Fuel', 'salvage');
-      placeInteriorCrate(-82, 146, 0, 0.3, -5.2, 'ch4_ah_gas', 'Evac Fuel Kiosk Box', randomLoot('common'));
-      placeGarage(-206, 36, Math.PI / 2, 'Suburb Auto Garage', 'salvage');
-      placeInteriorCrate(-206, 36, Math.PI / 2, -2.4, -2.4, 'ch4_ah_gar', 'Heights Garage Locker', randomLoot('military'), {
-        rarity: 'military',
-      });
-
-      placeFenceRun(-126, 132, 3, Math.PI / 2, new Set([1]));
-      placeFenceRun(-126, 96, 3, Math.PI / 2, new Set([1]));
-      placeFenceRun(-210, 132, 3, Math.PI / 2, new Set([1]));
-
-      // --- 2. EAST REFINERY OUTSKIRTS (SE, 9 Enterable Buildings) ---
-      placeGarage(138, 146, Math.PI / 2, 'Refinery Service Bay 1', 'armory');
-      placeInteriorCrate(138, 146, Math.PI / 2, -2.4, -2.4, 'ch4_ref_g1', 'Refinery Tool Armory', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeGarage(138, 86, Math.PI / 2, 'Refinery Service Bay 2', 'salvage');
-      placeInteriorCrate(138, 86, Math.PI / 2, -2.4, -2.4, 'ch4_ref_g2', 'Pump Hardware Crate', randomLoot('common'));
-      placeGarage(198, 146, -Math.PI / 2, 'Refinery Service Bay 3', 'armory');
-      placeInteriorCrate(198, 146, -Math.PI / 2, -2.4, -2.4, 'ch4_ref_g3', 'Heavy Plate Case', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeWarehouseEnterable(198, 88, -Math.PI / 2, 'Refinery Storage Hall A', 'salvage');
-      placeInteriorCrate(198, 88, -Math.PI / 2, 4.5, 2.5, 'ch4_ref_w1', 'Refinery Bulk Salvage', randomLoot('common'));
-      placeWarehouseEnterable(158, 42, Math.PI, 'Refinery Storage Hall B', 'armory');
-      placeInteriorCrate(158, 42, Math.PI, -4.5, 2.5, 'ch4_ref_w2', 'Convoy Ordinance Case', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeGasStation(82, 146, 0, 'Refinery Tanker Depot', 'salvage');
-      placeInteriorCrate(82, 146, 0, 0.3, -5.2, 'ch4_ref_gas', 'Tanker Office Safe', [
-        { itemId: 'conduit_keycard', qty: 1 },
-        { itemId: 'ammo_tin', qty: 1 },
-      ], { rarity: 'military' });
-      placeStorefrontEnterable(138, 200, Math.PI, 'Refinery Logistics Office', 'salvage');
-      placeInteriorCrate(138, 200, Math.PI, -2.2, -2.2, 'ch4_ref_s1', 'Logistics Crate', randomLoot('common'));
-      placeStorefrontEnterable(198, 200, Math.PI, 'Dispatch Security Post', 'armory');
-      placeInteriorCrate(198, 200, Math.PI, -2.2, -2.2, 'ch4_ref_s2', 'Security Guard Locker', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeHouse(206, 40, -Math.PI / 2, 'Shift Supervisor House', 'salvage');
-      placeInteriorCrate(206, 40, -Math.PI / 2, -2.4, -2.0, 'ch4_ref_hs', 'Supervisor Med Bag', randomLoot('medical'), {
-        rarity: 'medical',
-      });
-
-      // --- 3. FOB VANGUARD COMPOUND (NW, 7 Enterable Buildings) ---
-      placeWarehouseEnterable(-142, -74, 0, 'FOB Vanguard HQ', 'armory');
-      placeInteriorCrate(-142, -74, 0, 4.5, -2.5, 'ch4_fob_hq', 'Vanguard Tactical Cache', randomLoot('military'), {
-        rarity: 'military',
-        logId: 'log_10',
-      });
-      placeWarehouseEnterable(-142, -142, Math.PI, 'FOB Heavy Armory', 'armory');
-      placeInteriorCrate(-142, -142, Math.PI, 4.5, 2.5, 'ch4_fob_arm', 'Heavy Rail Munitions', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeClinic(-204, -102, Math.PI / 2, 'FOB Trauma Station', 'med');
-      placeInteriorCrate(-204, -102, Math.PI / 2, 0.0, -3.2, 'ch4_fob_med', 'Combat Surgical Kit', randomLoot('medical'), {
-        rarity: 'medical',
-      });
-      placeGarage(-204, -56, Math.PI / 2, 'FOB Motor Pool', 'armory');
-      placeInteriorCrate(-204, -56, Math.PI / 2, -2.4, -2.4, 'ch4_fob_g1', 'Motor Pool Ammo Tin', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeGarage(-204, -148, Math.PI / 2, 'FOB Ordinance Bay', 'armory');
-      placeInteriorCrate(-204, -148, Math.PI / 2, -2.4, -2.4, 'ch4_fob_g2', 'Ordinance Plate Rack', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeStorefrontEnterable(-82, -146, 0, 'Vanguard Comms Bunker', 'armory');
-      placeInteriorCrate(-82, -146, 0, -2.2, -2.2, 'ch4_fob_com', 'Comms Decryption Case', [
-        { itemId: 'conduit_keycard', qty: 1 },
-        { itemId: 'armor_plate', qty: 1 },
-      ], { rarity: 'military' });
-      placeStorefrontEnterable(-142, -200, 0, 'FOB Barracks Annex', 'salvage');
-      placeInteriorCrate(-142, -200, 0, -2.2, -2.2, 'ch4_fob_brk', 'Barracks Footlocker', randomLoot('common'));
-
-      // --- 4. NORTHEAST RELAY RIDGE (NE, 6 Enterable Buildings) ---
-      placeWarehouseEnterable(142, -74, 0, 'Relay Power Substation', 'alien');
-      placeInteriorCrate(142, -74, 0, -4.5, -2.5, 'ch4_rel_1', 'Substation Harmonic Cell', [
-        { itemId: 'harmonic_core', qty: 1 },
-        { itemId: 'ammo_tin', qty: 1 },
-      ], { rarity: 'military' });
-      placeWarehouseEnterable(142, -142, Math.PI, 'Relay Capacitor Hall', 'alien');
-      placeInteriorCrate(142, -142, Math.PI, -4.5, 2.5, 'ch4_rel_2', 'Capacitor Reserve Box', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeStorefrontEnterable(204, -74, -Math.PI / 2, 'Telemetry Control', 'alien');
-      placeInteriorCrate(204, -74, -Math.PI / 2, -2.2, -2.2, 'ch4_rel_3', 'Telemetry Sensor Kit', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeStorefrontEnterable(204, -142, -Math.PI / 2, 'Relay Guard Post', 'armory');
-      placeInteriorCrate(204, -142, -Math.PI / 2, -2.2, -2.2, 'ch4_rel_4', 'Guard Armory Case', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeGarage(142, -200, 0, 'Substation Service Bay', 'salvage');
-      placeInteriorCrate(142, -200, 0, -2.4, -2.4, 'ch4_rel_gar', 'High-Voltage Parts Box', randomLoot('common'));
-      placeClinic(82, -146, 0, 'Ridge Field Aid', 'med');
-      placeInteriorCrate(82, -146, 0, 0.0, -3.2, 'ch4_rel_med', 'Ridge Trauma Supply', randomLoot('medical'), {
-        rarity: 'medical',
-      });
-
-      // --- 5. CRATER RIM BUNKERS, NORTH QUARANTINE GATE & SOUTH OVERLOOK (6 Enterable -> Total 38!) ---
-      placeWarehouseEnterable(-86, -22, Math.PI / 2, 'West Rim Command Bunker', 'armory');
-      placeInteriorCrate(-86, -22, Math.PI / 2, -4.5, -2.8, 'ch4_rim_w', 'West Rim Rail Munitions', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeWarehouseEnterable(86, -22, -Math.PI / 2, 'East Rim Command Bunker', 'armory');
-      placeInteriorCrate(86, -22, -Math.PI / 2, 4.5, -2.8, 'ch4_rim_e', 'East Rim Trauma & Ammo', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeStorefrontEnterable(-46, -196, 0, 'North Gatehouse W', 'armory');
-      placeInteriorCrate(-46, -196, 0, -2.2, -2.2, 'ch4_ng_w', 'North Gate Munitions', randomLoot('military'), {
-        rarity: 'military',
-      });
-      placeStorefrontEnterable(46, -196, 0, 'North Gatehouse E', 'armory');
-      placeInteriorCrate(46, -196, 0, -2.2, -2.2, 'ch4_ng_e', 'Quarantine Med Stash', randomLoot('medical'), {
-        rarity: 'medical',
-      });
-      placeStorefrontEnterable(-44, 196, Math.PI / 2, 'South Convoy Command', 'med');
-      placeInteriorCrate(-44, 196, Math.PI / 2, -2.2, -2.2, 'ch4_ovl_w', 'Overlook Trauma Case', randomLoot('medical'), {
-        rarity: 'medical',
-      });
-      placeStorefrontEnterable(44, 196, -Math.PI / 2, 'Overlook Supply Shed', 'salvage');
-      placeInteriorCrate(44, 196, -Math.PI / 2, -2.2, -2.2, 'ch4_ovl_e', 'Overlook Ammo Case', [
-        { itemId: 'ammo_tin', qty: 1 },
-        { itemId: 'armor_plate', qty: 1 },
-        { itemId: 'suture_kit', qty: 1 },
-      ], { rarity: 'military' });
-
-      // Outer Quarantine Ring Framing Apartment Shells (0 extra draw calls — merges into static PBR!)
-      for (const [ax, az, ar, sy] of [
-        [-218, 186, Math.PI / 2, 0.95], [218, 186, -Math.PI / 2, 0.98],
-        [-218, -192, Math.PI / 2, 1.02], [218, -192, -Math.PI / 2, 0.96],
-        [-84, 218, Math.PI, 0.9], [84, 218, Math.PI, 0.92],
-        [-84, -218, 0, 0.96], [84, -218, 0, 0.94],
-      ]) {
-        placeApartmentShell(ax, az, ar, sy);
+        placeRubble(sx, sz, 1.15, true);
       }
 
-      // Objective Dampener + Crater Rim & Exterior Crates (total = 44 crates: 39 indoors + 5 crater/rim!)
-      placeCrate(
+      placeSpire(0, 0, 1.45);
+      placeSpire(-32, -24, 0.92);
+      placeSpire(32, 24, 0.92);
+      fireSites.push({ pos: new THREE.Vector3(0, getHeightAt(0, 0) + 1.2, 0), scale: 2.3, kind: 'crater' });
+      fireSites.push({ pos: new THREE.Vector3(-15, getHeightAt(-15, -15) + 0.5, -15), scale: 1.45, kind: 'crater' });
+      fireSites.push({ pos: new THREE.Vector3(15, getHeightAt(15, 15) + 0.5, 15), scale: 1.45, kind: 'crater' });
+
+      // Primary Objective: Breach Dampener Telemetry Case in the -8m Tectonic Breach Crater!
+      placeContainer(
         'damp_node',
         'Breach Dampener Telemetry Case',
-        0,
+        -6,
         -22,
+        'drop_team_case',
         [
           { itemId: 'dampener_unit', qty: 1 },
           { itemId: 'harmonic_core', qty: 1 },
         ],
-        { isObjective: true, rarity: 'objective', logId: 'log_09' }
+        { isObjective: true, rarity: 'objective' }
       );
-      placeCrate('ch4_cr_1', 'South Crater Ramp Supply', -16, 48, randomLoot('military'), { rarity: 'military' });
-      placeCrate('ch4_cr_2', 'East Crater Ramp Cache', 48, -16, randomLoot('medical'), { rarity: 'medical' });
-      placeCrate('ch4_cr_3', 'West Rim Overpass Stash', -52, 42, randomLoot('military'), { rarity: 'military' });
-      placeCrate('ch4_cr_4', 'North Quarantine Convoy Box', 18, -166, randomLoot('military'), { rarity: 'military' });
 
-      // Crater Rim Tactical Cover: Collapsed Overpass Ribs, Gantry Frame, Sandbag Bunkers, Convoys
-      placeOverpassSegment(-44, 52, 0.35, false);
-      placeOverpassSegment(44, 52, -0.35, false);
+      // Overhead Powerlines along Northeast Command & Relay Ridge + East Transit Hub
+      placeUtilityPoleChain([
+        [116, -210], [116, -172], [116, -134], [116, -96], [116, -58], [116, -20], [116, 18], [116, 56], [116, 94], [116, 132],
+      ]);
+      placeUtilityPoleChain([
+        [-116, -210], [-116, -172], [-116, -134], [-116, -96], [-116, -58], [-116, 58], [-116, 96], [-116, 134],
+      ]);
+
+      // --- 0. INNER CRATER-RIM RING BLOCKS (r = 78..96m — 10 Enterables + Ruined Shells, Eliminates 100m Barren Ring!) ---
+      placeWarehouseEnterable(-88, -30, Math.PI / 2, 'West Rim Forward Bunker', 'armory');
+      placeInteriorContainer(-88, -30, Math.PI / 2, -5.2, -3.0, 'ch4_rim_w', 'West Rim Rail Case', 'drop_team_case');
+      placeWarehouseEnterable(88, -30, -Math.PI / 2, 'East Rim Forward Bunker', 'armory');
+      placeInteriorContainer(88, -30, -Math.PI / 2, 5.2, -3.0, 'ch4_rim_e', 'East Rim Armory Locker', 'police_locker');
+      placeFemaTriageTent(-76, 44, Math.PI / 2, 'SW Rim Triage Shelter', 'med');
+      placeInteriorContainer(-76, 44, Math.PI / 2, 0.95, -1.0, 'ch4_rim_t1', 'Rim Triage Med Cabinet', 'medicine_cabinet');
+      placeFemaTriageTent(76, 44, -Math.PI / 2, 'SE Rim Triage Shelter', 'med');
+      placeInteriorContainer(76, 44, -Math.PI / 2, -0.95, 1.0, 'ch4_rim_t2', 'Rim Evac Duffel', 'civilian_duffel');
+      placeBodegaDiner(-52, 82, 0, 'Shattered Civic Cafe W', 'salvage', 0x7a3b48);
+      placeInteriorContainer(-52, 82, 0, -3.2, -2.8, 'ch4_rim_b1', 'Civic Cafe Rations', 'pantry_rations');
+      placeBodegaDiner(52, 82, 0, 'Shattered Metro Deli E', 'salvage', 0x34597a);
+      placeInteriorContainer(52, 82, 0, -3.2, -2.8, 'ch4_rim_b2', 'Metro Deli Pantry', 'pantry_rations');
+      placeStorefrontEnterable(-52, -82, Math.PI, 'North Rim Bank Branch', 'salvage');
+      placeInteriorContainer(-52, -82, Math.PI, -4.6, -2.4, 'ch4_rim_s1', 'Bank Branch Security Locker', 'police_locker');
+      placeStorefrontEnterable(52, -82, Math.PI, 'North Rim Telecom Shop', 'alien');
+      placeInteriorContainer(52, -82, Math.PI, -4.6, -2.4, 'ch4_rim_s2', 'Telecom Coil Workbench', 'workbench_toolbox');
+      placeGarage(-78, 76, 0, 'West Rim Recovery Bay', 'salvage');
+      placeGarage(78, 76, 0, 'East Rim Recovery Bay', 'salvage');
+      placeRuinedBuilding(-64, -56, 0.2, 1.0);
+      placeRuinedBuilding(64, -56, -0.2, 1.0);
+      placeOverpassSegment(-42, 54, 0.35, false);
+      placeOverpassSegment(42, 54, -0.35, false);
       placeGantryCrane(0, -82, 0);
 
-      placeSandbagBunker(-14, 182, 0);
-      placeSandbagBunker(14, 182, 0);
-      placeSandbagBunker(-124, -56, 0);
-      placeSandbagBunker(-160, -56, 0);
-      placeSandbagBunker(124, -56, 0);
-      placeSandbagBunker(160, -56, 0);
-      placeSandbagBunker(-68, 22, Math.PI / 2);
-      placeSandbagBunker(68, 22, -Math.PI / 2);
-      placeSandbagBunker(-24, -172, 0);
-      placeSandbagBunker(24, -172, 0);
+      // --- 1. CIVIC CENTER RUINED OVERLOOK (South, 4 Enterables) ---
+      placeStorefrontEnterable(-46, 214, Math.PI / 2, 'Civic Center Records Annex', 'salvage');
+      placeInteriorContainer(-46, 214, Math.PI / 2, -4.6, -2.4, 'ch4_civ_1', 'Civic Records Duffel', 'civilian_duffel');
+      placeStorefrontEnterable(46, 214, -Math.PI / 2, 'Civic Center Security Wing', 'armory');
+      placeInteriorContainer(46, 214, -Math.PI / 2, -4.6, -2.4, 'ch4_civ_2', 'Civic Guard Locker', 'police_locker');
+      placeBodegaDiner(-46, 152, Math.PI / 2, 'Plaza Corner Bistro', 'salvage', 0xb84336);
+      placeInteriorContainer(-46, 152, Math.PI / 2, -3.2, -2.8, 'ch4_civ_3', 'Bistro Kitchen Shelf', 'pantry_rations');
+      placeFemaTriageTent(46, 152, -Math.PI / 2, 'Civic Evac Triage Post', 'med');
+      placeInteriorContainer(46, 152, -Math.PI / 2, 0.95, -1.0, 'ch4_civ_4', 'Civic Triage Cabinet', 'medicine_cabinet');
 
-      placeBus(-20, 166, 0.22, true);
-      placeBus(20, 166, -0.22, false);
-      placeBus(-16, -164, -0.18, true);
-      placeBus(166, 126, 0.15, false);
-      for (const [cx, cz, cr, burn] of [
-        [-28, 96, 0.3, false], [28, 96, -0.3, true], [-32, -88, 0.25, false], [32, -88, -0.25, true],
-        [-26, 18, 0.5, true], [26, -18, -0.5, false], [-152, 132, 0.12, false], [-152, 92, -0.15, false],
-        [152, 126, 0.2, true], [182, 66, -0.25, false], [-156, -108, 0.18, false], [156, -108, -0.2, true],
-        [-84, 166, 1.5, false], [84, 166, 1.6, false], [176, -34, 0.22, false], [-176, -34, -0.2, false],
-      ] as [number, number, number, boolean][]) {
-        placeCar(cx, cz, cr, burn);
+      // --- 2. WEST FINANCIAL ROW RUINS (SW, 8 Enterables — Downtown Financial Arcades, Clinics & Field Hospital!) ---
+      placeStorefrontEnterable(-142, 152, -Math.PI / 2, 'First Reserve Bank Arcade', 'salvage');
+      placeInteriorContainer(-142, 152, -Math.PI / 2, -4.6, -2.4, 'ch4_fin_1', 'Bank Vault Keycard Duffel', 'civilian_duffel', [
+        { itemId: 'conduit_keycard', qty: 1 },
+        { itemId: 'chem_cell', qty: 1 },
+      ]);
+      placeStorefrontEnterable(-216, 152, Math.PI / 2, 'Exchange Brokerage Hall', 'salvage');
+      placeInteriorContainer(-216, 152, Math.PI / 2, -4.6, -2.4, 'ch4_fin_2', 'Brokerage Emergency Pantry', 'pantry_rations');
+      placeClinic(-142, 62, -Math.PI / 2, 'Financial District Trauma Center', 'med');
+      placeInteriorContainer(-142, 62, -Math.PI / 2, -4.4, -2.2, 'ch4_fin_3', 'Trauma Center Med Cabinet A', 'medicine_cabinet');
+      placeInteriorContainer(-142, 62, -Math.PI / 2, 4.4, -2.2, 'ch4_fin_4', 'Trauma Center Med Cabinet B', 'medicine_cabinet');
+      placeFemaTriageTent(-214, 118, Math.PI / 2, 'FEMA Field Hospital Tent 1', 'med');
+      placeInteriorContainer(-214, 118, Math.PI / 2, 0.95, -1.0, 'ch4_fin_5', 'Field Hospital Cabinet', 'medicine_cabinet');
+      placeFemaTriageTent(-214, 86, Math.PI / 2, 'FEMA Field Hospital Tent 2', 'med');
+      placeBodegaDiner(-142, 222, Math.PI, 'Wall St. Corner Pharmacy & Deli', 'med', 0x2e6448);
+      placeInteriorContainer(-142, 222, Math.PI, -3.2, -2.8, 'ch4_fin_6', 'Deli Rations Rack', 'pantry_rations');
+      placeMotelStrip(-216, 222, Math.PI, 'Executive Suites Hotel Annex', 'salvage');
+      placeInteriorContainer(-216, 222, Math.PI, -1.45, -2.95, 'ch4_fin_7', 'Suite Bath Cabinet', 'medicine_cabinet');
+      placeGarage(-218, 42, Math.PI / 2, 'Armored Courier Garage', 'armory');
+      placeInteriorContainer(-218, 42, Math.PI / 2, -2.4, -2.5, 'ch4_fin_8', 'Courier Fleet Workbench', 'workbench_toolbox');
+
+      // --- 3. EAST REFINERY & TRANSIT HUB (SE, 8 Enterables) ---
+      placeGasStation(142, 152, Math.PI, 'Municipal Transit Fuel Hub', 'salvage');
+      placeInteriorContainer(142, 152, Math.PI, 0.4, -5.1, 'ch4_ref_1', 'Transit Hub Kiosk Pantry', 'pantry_rations');
+      placeWarehouseEnterable(216, 146, -Math.PI / 2, 'East Refinery Storage Hall A', 'salvage');
+      placeInteriorContainer(216, 146, -Math.PI / 2, 5.2, 2.5, 'ch4_ref_2', 'Refinery Pipe Workbench', 'workbench_toolbox');
+      placeWarehouseEnterable(148, 56, 0, 'Municipal Bus Maintenance Depot', 'salvage');
+      placeInteriorContainer(148, 56, 0, -5.2, 2.5, 'ch4_ref_3', 'Transit Depot Coil Bench', 'workbench_toolbox', [
+        { itemId: 'copper_coil', qty: 2 },
+        { itemId: 'scrap_alloy', qty: 2 },
+      ]);
+      placeGarage(216, 82, -Math.PI / 2, 'Refinery Pump Bay 1', 'armory');
+      placeInteriorContainer(216, 82, -Math.PI / 2, -2.4, -2.5, 'ch4_ref_4', 'Pump Bay Tool Chest', 'workbench_toolbox');
+      placeGarage(216, 36, -Math.PI / 2, 'Cargo Lift Generator Bay', 'armory');
+      placeInteriorContainer(216, 36, -Math.PI / 2, -2.4, -2.5, 'ch4_ref_5', 'Generator Bay Workbench', 'workbench_toolbox');
+      placeBodegaDiner(142, 222, Math.PI, 'Transit Terminal Diner', 'salvage', 0x9e6b2e);
+      placeInteriorContainer(142, 222, Math.PI, -3.2, -2.8, 'ch4_ref_6', 'Terminal Diner Pantry', 'pantry_rations');
+      placeMotelStrip(216, 222, Math.PI, 'Refinery Shift Quarters', 'salvage');
+      placeInteriorContainer(216, 222, Math.PI, 4.3, -0.6, 'ch4_ref_7', 'Shift Worker Duffel', 'civilian_duffel');
+      placeStorefrontEnterable(62, 152, -Math.PI / 2, 'Transit Dispatch Post', 'salvage');
+
+      // --- 4. FOB VANGUARD MILITARY COMPOUND (NW, 6 Enterables) ---
+      placeWarehouseEnterable(-146, -64, 0, 'FOB Vanguard Command Hall', 'armory');
+      placeInteriorContainer(-146, -64, 0, 5.2, -2.5, 'ch4_fob_1', 'Vanguard Command Drop Case', 'drop_team_case');
+      placeWarehouseEnterable(-146, -144, Math.PI, 'FOB Vanguard Heavy Armory', 'armory');
+      placeInteriorContainer(-146, -144, Math.PI, 5.2, 2.5, 'ch4_fob_2', 'FOB Ordinance Locker A', 'police_locker');
+      placeInteriorContainer(-146, -144, Math.PI, -5.2, 2.5, 'ch4_fob_3', 'FOB Ordinance Locker B', 'police_locker');
+      placeClinic(-218, -104, Math.PI / 2, 'FOB Combat Surgical Unit', 'med');
+      placeInteriorContainer(-218, -104, Math.PI / 2, -4.4, -2.2, 'ch4_fob_4', 'Combat Surgical Cabinet', 'medicine_cabinet');
+      placeFemaTriageTent(-146, -216, 0, 'FOB Med-Evac Triage Tent', 'med');
+      placeInteriorContainer(-146, -216, 0, 0.95, -1.0, 'ch4_fob_5', 'Med-Evac Duffel', 'civilian_duffel');
+      placeGarage(-218, -56, Math.PI / 2, 'FOB Armored Motor Pool', 'armory');
+      placeInteriorContainer(-218, -56, Math.PI / 2, -2.4, -2.5, 'ch4_fob_6', 'Motor Pool Workbench', 'workbench_toolbox');
+      placeGarage(-218, -152, Math.PI / 2, 'FOB Countermeasure Fab Bay', 'armory');
+      placeInteriorContainer(-218, -152, Math.PI / 2, -2.4, -2.5, 'ch4_fob_7', 'EMP Fabrication Bench', 'workbench_toolbox', [
+        { itemId: 'copper_coil', qty: 2 },
+        { itemId: 'chem_cell', qty: 2 },
+      ]);
+      placeCheckpointBooth(-116, -76, -Math.PI / 2);
+
+      // --- 5. NORTHEAST COMMAND & RELAY RIDGE + NORTH QUARANTINE WALL (6 Enterables -> Total = 42 Enterables!) ---
+      placeWarehouseEnterable(146, -64, 0, 'Relay Ridge Power Substation', 'alien');
+      placeInteriorContainer(146, -64, 0, -5.2, -2.5, 'ch4_rel_1', 'Relay Harmonic Drop Case', 'drop_team_case');
+      placeWarehouseEnterable(146, -144, Math.PI, 'Northeast Command Bunker', 'alien');
+      placeInteriorContainer(146, -144, Math.PI, -5.2, 2.5, 'ch4_rel_2', 'Command Armory Locker', 'police_locker');
+      placeStorefrontEnterable(218, -72, -Math.PI / 2, 'Deep-Seismic Telemetry Lab', 'alien');
+      placeInteriorContainer(218, -72, -Math.PI / 2, -4.6, -2.4, 'ch4_rel_3', 'Seismic Lab Workbench', 'workbench_toolbox');
+      placeGarage(218, -144, -Math.PI / 2, 'Relay Ridge Generator Bay', 'salvage');
+      placeInteriorContainer(218, -144, -Math.PI / 2, -2.4, -2.5, 'ch4_rel_4', 'Generator Tool Chest', 'workbench_toolbox');
+
+      placeStorefrontEnterable(-46, -218, 0, 'North Quarantine Gatehouse W', 'armory');
+      placeInteriorContainer(-46, -218, 0, -4.6, -2.4, 'ch4_nq_1', 'Quarantine Police Locker W', 'police_locker');
+      placeStorefrontEnterable(46, -218, 0, 'North Quarantine Gatehouse E', 'armory');
+      placeInteriorContainer(46, -218, 0, -4.6, -2.4, 'ch4_nq_2', 'Quarantine Drop-Team Case E', 'drop_team_case');
+      placeCheckpointBooth(-12, -198, 0);
+      placeCheckpointBooth(12, -198, 0);
+
+      // Framing Ground Zero Shattered High-Rise Shells
+      for (const [ax, az, ar, sy] of [
+        [-238, 198, Math.PI / 2, 1.05], [238, 198, -Math.PI / 2, 1.08],
+        [-238, -206, Math.PI / 2, 1.12], [238, -206, -Math.PI / 2, 1.06],
+        [-96, 238, Math.PI, 1.0], [96, 238, Math.PI, 1.02],
+        [-96, -238, 0, 1.05], [96, -238, 0, 1.04],
+      ] as [number, number, number, number][]) {
+        placeApartmentShell(ax, az, ar, sy);
       }
 
-      for (const [bx, bz, br] of [
-        [0, 162, 0], [-18, 72, 0.3], [18, 72, -0.3], [-18, -72, -0.3], [18, -72, 0.3],
-        [-72, -16, Math.PI / 2], [72, -16, Math.PI / 2], [0, -166, 0], [-146, -102, 0], [146, -102, 0],
-      ]) {
-        placeBarricade(bx, bz, br);
-      }
-      placeOpenContainer(-118, 22, Math.PI / 2, 0);
-      placeOpenContainer(118, 22, -Math.PI / 2, 2);
-      placeContainer(-126, 30, 0, true, 1);
-      placeContainer(126, 30, 0, true, 3);
+      // Bus Shelters, Military Pickups, Ambulances, Vans & Crater Ramp Caches (Total = 52 Containers!)
+      placeBusStopShelter(-116, 132, Math.PI / 2);
+      placeBusStopShelter(116, 132, -Math.PI / 2);
+      placeBusStopShelter(116, -42, -Math.PI / 2);
+      placeContainer('ch4_cr_case1', 'South Crater Rim Vanguard Case', -14, 48, 'drop_team_case');
+      placeContainer('ch4_cr_case2', 'East Crater Ramp Supply Case', 48, -14, 'drop_team_case');
 
-      for (const [bx, bz] of [
-        [-10, 192], [10, 192], [-72, -22], [72, -22], [-126, -62], [126, -62],
-        [-14, -184], [14, -184], [178, -14], [-182, 14],
-      ]) {
+      placePickupTruck(-128, -92, 0.1, { trunkId: 'ch4_trk_1', trunkName: 'FOB Vanguard Utility Pickup' });
+      placeDeliveryVan(-164, 92, -0.08, { isAmbulance: true, trunkId: 'ch4_trk_2', trunkName: 'Financial Row Ambulance' });
+      placePickupTruck(164, 92, 0.12, { trunkId: 'ch4_trk_3', trunkName: 'Refinery Maint. Pickup' });
+      placeDeliveryVan(128, -92, -0.1, { trunkId: 'ch4_trk_4', trunkName: 'Relay Command Step-Van' });
+      placePickupTruck(14, -172, 0.2, { burning: true, trunkId: 'ch4_trk_5', trunkName: 'Quarantine Convoy Pickup' });
+      placeCar(-14, 172, -0.18, false, { id: 'ch4_trk_6', name: 'Civic Overlook Cruiser Trunk' });
+      placeBus(-16, 196, 0.2, true);
+      placeBus(164, 124, 0.12, false);
+
+      for (const ix of [-104, 104]) {
+        for (const iz of [-188, -104, 104, 188]) {
+          placeCornerHydrantAndSign(ix, iz, 1, 1, 8.8);
+        }
+      }
+      placeSandbagBunker(-14, 204, 0);
+      placeSandbagBunker(14, 204, 0);
+      placeSandbagBunker(-132, -48, 0);
+      placeSandbagBunker(132, -48, 0);
+      placeSandbagBunker(-68, 18, Math.PI / 2);
+      placeSandbagBunker(68, 18, -Math.PI / 2);
+      placeFallenTree(-86, 128, 0.35, 1.0);
+      placeFallenTree(86, 128, -0.35, 1.0);
+      for (const [bx, bz] of [[-12, 208], [12, 208], [-72, -20], [72, -20], [-130, -54], [130, -54], [0, -198]]) {
         placeBurnBarrel(bx, bz);
       }
-      for (const [tx, tz] of [
-        [-154, 170], [-184, 62], [-124, 56], [124, 56], [184, 168],
-        [-184, -172], [184, -172], [-74, -174], [74, -174],
-      ]) {
-        placeDeadTree(tx, tz, 0.95 + rng() * 0.28);
+      for (const lz of [-204, -148, -68, 68, 148, 204]) {
+        placeStreetlight(-11.5, lz, Math.PI / 2);
+        placeStreetlight(11.5, lz, -Math.PI / 2);
       }
-      for (let i = 0; i < 38; i++) {
-        const rx = (rng() - 0.5) * 420;
-        const rz = (rng() - 0.5) * 420;
-        if (isSpaceFree(rx, rz, 3.8)) placeRubble(rx, rz, 1.0 + rng() * 0.5, false);
+      for (const [tx, tz] of [[-164, 186], [164, 186], [-196, -186], [196, -186], [-72, -186], [72, -186]]) {
+        placeDeadTree(tx, tz, 0.95 + rng() * 0.25);
+      }
+      for (let i = 0; i < 34; i++) {
+        const rx = (rng() - 0.5) * 450;
+        const rz = (rng() - 0.5) * 450;
+        if (isSpaceFree(rx, rz, 4.2)) placeRubble(rx, rz, 1.0 + rng() * 0.45, false);
       }
 
-      // 3 Field Terminals & 3 Locked Vaults
-      const [taX, taZ] = localToWorld(-142, -74, 0, -4.5, -2.5);
+      // 3 Terminals & 3 Vaults matching ch4_opt_terminals (FOB Vanguard & Relay Ridge) & ch4_opt_vault (FOB Vanguard)!
+      const [taX, taZ] = localToWorld(-146, -64, 0, -5.0, -2.5);
       placeTerminal('term_ch4_alpha', 'FOB Vanguard Terminal Alpha', taX, taZ, 0, {
         unlocksVaultId: 'vault_ch4_fob',
         hackDuration: 4.0,
       });
-      const [tb2X, tb2Z] = localToWorld(142, -74, 0, 4.5, -2.5);
+      const [tb2X, tb2Z] = localToWorld(146, -64, 0, 5.0, -2.5);
       placeTerminal('term_ch4_beta', 'Relay Ridge Terminal Beta', tb2X, tb2Z, 0, {
         unlocksVaultId: 'vault_ch4_relay',
         hackDuration: 4.0,
       });
-      const [trX, trZ] = localToWorld(-86, -22, Math.PI / 2, 4.5, 2.5);
+      const [trX, trZ] = localToWorld(-88, -30, Math.PI / 2, 5.0, 2.5);
       placeTerminal('term_ch4_rim', 'Crater Rim Dampener Uplink', trX, trZ, Math.PI / 2, {
         unlocksVaultId: 'vault_ch4_gate',
         hackDuration: 4.0,
       });
 
-      const [vf2X, vf2Z] = localToWorld(-142, -142, Math.PI, -4.5, -2.5);
+      const [vf3X, vf3Z] = localToWorld(-146, -144, Math.PI, 0.0, -2.5);
       placeVault(
         'vault_ch4_fob',
-        'FOB Sovereign Countermeasure Vault',
-        vf2X,
-        vf2Z,
+        'FOB Vanguard Armory Vault',
+        vf3X,
+        vf3Z,
         [
           { itemId: 'armor_plate', qty: 2 },
           { itemId: 'ammo_tin', qty: 2 },
@@ -4490,7 +5173,7 @@ export class MapBuilder {
         ],
         { linkedTerminalId: 'term_ch4_alpha', requiresKeycard: false, breachDuration: 4.5, rotY: Math.PI }
       );
-      const [vrX, vrZ] = localToWorld(142, -142, Math.PI, 4.5, -2.5);
+      const [vrX, vrZ] = localToWorld(146, -144, Math.PI, 5.0, -2.5);
       placeVault(
         'vault_ch4_relay',
         'Relay Ridge Alien Tech Safe',
@@ -4505,9 +5188,9 @@ export class MapBuilder {
       );
       placeVault(
         'vault_ch4_gate',
-        'North Quarantine Gate Armory',
+        'North Quarantine Wall Armory',
         0,
-        -188,
+        -208,
         [
           { itemId: 'armor_plate', qty: 2 },
           { itemId: 'ammo_tin', qty: 2 },
@@ -4516,118 +5199,109 @@ export class MapBuilder {
         { linkedTerminalId: 'term_ch4_rim', requiresKeycard: true, breachDuration: 4.8 }
       );
 
-      // 2 Story Logs matching storyLogs.ts
-      placeStoryLogNode('log_09', 'Breach Depth-Sounder Log [log_09]', 10, -20);
-      const [l10x, l10z] = localToWorld(-142, -74, 0, 0.0, 2.5);
-      placeStoryLogNode('log_10', 'Final Transmission Beacon [log_10]', l10x, l10z);
+      // 2 Signal Black-Box Logs matching storyLogs.ts hints!
+      placeStoryLogNode('log_09', 'Deep-Seismic Crater Black-Box [log_09]', 10, -20);
+      const [l10x, l10z] = localToWorld(-146, -64, 0, 0.0, 2.5);
+      placeStoryLogNode('log_10', 'Station 14 Final Dispatch Beacon [log_10]', l10x, l10z);
 
-      // 4 Extraction Points (East Perimeter Lift + North Quarantine Bore + Ashen Heights Conduit + Relay Conduit)
-      placeExtract('ext_cradle_east', 'East Perimeter Lift', 186, -8, -Math.PI / 2, false, true);
-      placeExtract('ext_cradle_north', 'North Quarantine Bore', 0, -214, 0, false, true);
-      placeExtract('ext_cradle_sw', 'Ashen Heights Storm Conduit', -204, 6, Math.PI / 2, true, true);
-      placeExtract('ext_cradle_ne', 'Relay Ridge Conduit', 202, -196, 0, true, true);
+      // 4 Extraction Points (Exact #87 East Perimeter Cargo Lift at (202, -8) + 3 Perimeter Exits)
+      placeExtract('ext_cradle_east', 'East Perimeter Cargo Lift', 202, -8, -Math.PI / 2, false, true);
+      placeExtract('ext_cradle_north', 'North Quarantine Bore', 0, -234, 0, false, true);
+      placeExtract('ext_cradle_sw', 'West Financial Metro Shaft', -224, 0, Math.PI / 2, true, true);
+      placeExtract('ext_cradle_ne', 'Relay Ridge Escape Conduit', 216, -214, 0, true, true);
 
       // 10 Distress Cache Spots across all 8 districts
-      addDistressSpot(-168, 132, 'ch4_ashen_heights');
-      addDistressSpot(-112, 74, 'ch4_ashen_heights');
-      addDistressSpot(168, 132, 'ch4_east_outskirts');
-      addDistressSpot(112, 74, 'ch4_east_outskirts');
-      addDistressSpot(-42, 0, 'ch4_cradle_core');
-      addDistressSpot(42, 0, 'ch4_cradle_core');
-      addDistressSpot(-168, -108, 'ch4_fob_vanguard');
-      addDistressSpot(168, -108, 'ch4_relay_ridge');
-      addDistressSpot(-56, -174, 'ch4_north_wall');
-      addDistressSpot(148, -14, 'ch4_lift_extract');
+      addDistressSpot(-180, 120, 'ch4_ashen_heights');
+      addDistressSpot(-104, 68, 'ch4_ashen_heights');
+      addDistressSpot(180, 120, 'ch4_east_outskirts');
+      addDistressSpot(104, 68, 'ch4_east_outskirts');
+      addDistressSpot(-44, 0, 'ch4_cradle_core');
+      addDistressSpot(44, 0, 'ch4_cradle_core');
+      addDistressSpot(-180, -104, 'ch4_fob_vanguard');
+      addDistressSpot(180, -104, 'ch4_relay_ridge');
+      addDistressSpot(-56, -188, 'ch4_north_wall');
+      addDistressSpot(152, 0, 'ch4_lift_extract');
 
-      // Spawns: 2H (Sovereign-01 crater/rim + Outer-Ring Escort!) / 6S / 4AR / 8IC
-      // All pairwise >= 44m, player >= 95m!
+      // Spawns: 2 Harvesters (Sovereign-01 Crater Circuit + Outer Ring Escort!) / 6S / 4AR / 8IC
       harvesterSpawns.push(
         [
-          new THREE.Vector3(0, getHeightAt(0, -56), -56),
-          new THREE.Vector3(56, getHeightAt(56, -42), -42),
-          new THREE.Vector3(56, getHeightAt(56, 42), 42),
-          new THREE.Vector3(-56, getHeightAt(-56, 42), 42),
-          new THREE.Vector3(-56, getHeightAt(-56, -42), -42),
+          new THREE.Vector3(0, getHeightAt(0, -54), -54),
+          new THREE.Vector3(54, getHeightAt(54, 0), 0),
+          new THREE.Vector3(0, getHeightAt(0, 54), 54),
+          new THREE.Vector3(-54, getHeightAt(-54, 0), 0),
         ],
         [
-          new THREE.Vector3(-112, getHeightAt(-112, 0), 0),
-          new THREE.Vector3(-112, getHeightAt(-112, -112), -112),
-          new THREE.Vector3(112, getHeightAt(112, -112), -112),
-          new THREE.Vector3(112, getHeightAt(112, 112), 112),
-          new THREE.Vector3(-112, getHeightAt(-112, 112), 112),
+          new THREE.Vector3(-104, getHeightAt(-104, 0), 0),
+          new THREE.Vector3(-104, getHeightAt(-104, -104), -104),
+          new THREE.Vector3(104, getHeightAt(104, -104), -104),
+          new THREE.Vector3(104, getHeightAt(104, 104), 104),
+          new THREE.Vector3(-104, getHeightAt(-104, 104), 104),
         ]
       );
       stalkerSpawns.push(
-        new THREE.Vector3(-168, getHeightAt(-168, 112), 112),
-        new THREE.Vector3(168, getHeightAt(168, 112), 112),
-        new THREE.Vector3(-112, getHeightAt(-112, -112), -112),
-        new THREE.Vector3(112, getHeightAt(112, -112), -112),
-        new THREE.Vector3(112, getHeightAt(112, 0), 0),
-        new THREE.Vector3(0, getHeightAt(0, -174), -174)
+        new THREE.Vector3(-180, getHeightAt(-180, 104), 104),
+        new THREE.Vector3(180, getHeightAt(180, 104), 104),
+        new THREE.Vector3(-104, getHeightAt(-104, -104), -104),
+        new THREE.Vector3(104, getHeightAt(104, -104), -104),
+        new THREE.Vector3(104, getHeightAt(104, 0), 0),
+        new THREE.Vector3(0, getHeightAt(0, -188), -188)
       );
       rivalSpawns.push(
-        { pos: new THREE.Vector3(-168, getHeightAt(-168, 14), 14), faction: 'ash_runner' },
-        { pos: new THREE.Vector3(168, getHeightAt(168, 14), 14), faction: 'ash_runner' },
-        { pos: new THREE.Vector3(-112, getHeightAt(-112, 112), 112), faction: 'ash_runner' },
-        { pos: new THREE.Vector3(112, getHeightAt(112, 112), 112), faction: 'ash_runner' },
-        { pos: new THREE.Vector3(-168, getHeightAt(-168, -112), -112), faction: 'iron_choir' },
-        { pos: new THREE.Vector3(168, getHeightAt(168, -112), -112), faction: 'iron_choir' },
-        { pos: new THREE.Vector3(-56, getHeightAt(-56, -112), -112), faction: 'iron_choir' },
-        { pos: new THREE.Vector3(56, getHeightAt(56, -112), -112), faction: 'iron_choir' },
-        { pos: new THREE.Vector3(-48, getHeightAt(-48, 72), 72), faction: 'iron_choir' },
-        { pos: new THREE.Vector3(48, getHeightAt(48, 72), 72), faction: 'iron_choir' },
-        { pos: new THREE.Vector3(-64, getHeightAt(-64, -174), -174), faction: 'iron_choir' },
-        { pos: new THREE.Vector3(64, getHeightAt(64, -174), -174), faction: 'iron_choir' }
+        { pos: new THREE.Vector3(-180, getHeightAt(-180, 0), 0), faction: 'ash_runner' },
+        { pos: new THREE.Vector3(180, getHeightAt(180, 0), 0), faction: 'ash_runner' },
+        { pos: new THREE.Vector3(-104, getHeightAt(-104, 104), 104), faction: 'ash_runner' },
+        { pos: new THREE.Vector3(104, getHeightAt(104, 104), 104), faction: 'ash_runner' },
+        { pos: new THREE.Vector3(-180, getHeightAt(-180, -104), -104), faction: 'iron_choir' },
+        { pos: new THREE.Vector3(180, getHeightAt(180, -104), -104), faction: 'iron_choir' },
+        { pos: new THREE.Vector3(-52, getHeightAt(-52, -104), -104), faction: 'iron_choir' },
+        { pos: new THREE.Vector3(52, getHeightAt(52, -104), -104), faction: 'iron_choir' },
+        { pos: new THREE.Vector3(-104, getHeightAt(-104, 52), 52), faction: 'iron_choir' },
+        { pos: new THREE.Vector3(104, getHeightAt(104, 52), 52), faction: 'iron_choir' },
+        { pos: new THREE.Vector3(-64, getHeightAt(-64, -188), -188), faction: 'iron_choir' },
+        { pos: new THREE.Vector3(64, getHeightAt(64, -188), -188), faction: 'iron_choir' }
       );
       supplyDropLandingZones.push(
-        new THREE.Vector3(0, getHeightAt(0, 112), 112),
-        new THREE.Vector3(-112, getHeightAt(-112, 0), 0),
-        new THREE.Vector3(112, getHeightAt(112, -112), -112)
+        new THREE.Vector3(0, getHeightAt(0, 104), 104),
+        new THREE.Vector3(-104, getHeightAt(-104, 0), 0),
+        new THREE.Vector3(104, getHeightAt(104, -104), -104)
       );
 
-      // 24-Node Connected Crater Rim + Outer Quarantine Ring + Neighborhood Street Patrol Graph
+      // 24-Node Connected Crater Rim + Inner Ring (±104m) + Outer Boulevard (±180m) Patrol Graph
       patrolNodesSpec = [
-        // Inner 8-node Crater Rim / Radial Ring (Sovereign-01 hunting circuit!)
-        { id: 'ch4_in_s', x: 0, z: 56, isIntersection: true, districtId: 'ch4_cradle_core' },
-        { id: 'ch4_in_sw', x: -46, z: 36, districtId: 'ch4_cradle_core' },
-        { id: 'ch4_in_w', x: -56, z: 0, isIntersection: true, districtId: 'ch4_cradle_core' },
-        { id: 'ch4_in_nw', x: -46, z: -46, districtId: 'ch4_cradle_core' },
-        { id: 'ch4_in_n', x: 0, z: -56, isPlaza: true, districtId: 'ch4_cradle_core' },
-        { id: 'ch4_in_ne', x: 46, z: -46, districtId: 'ch4_cradle_core' },
-        { id: 'ch4_in_e', x: 56, z: 0, isIntersection: true, districtId: 'ch4_cradle_core' },
-        { id: 'ch4_in_se', x: 46, z: 36, districtId: 'ch4_cradle_core' },
-        // Mid 8-node Outer Quarantine Ring Boulevard (±112m)
-        { id: 'ch4_mid_s', x: 0, z: 112, isPlaza: true, districtId: 'ch4_south_ridge' },
-        { id: 'ch4_mid_sw', x: -112, z: 112, isIntersection: true, districtId: 'ch4_ashen_heights' },
-        { id: 'ch4_mid_w', x: -112, z: 0, isIntersection: true, districtId: 'ch4_ashen_heights' },
-        { id: 'ch4_mid_nw', x: -112, z: -112, isIntersection: true, districtId: 'ch4_fob_vanguard' },
-        { id: 'ch4_mid_n', x: 0, z: -112, isPlaza: true, districtId: 'ch4_north_wall' },
-        { id: 'ch4_mid_ne', x: 112, z: -112, isIntersection: true, districtId: 'ch4_relay_ridge' },
-        { id: 'ch4_mid_e', x: 112, z: 0, isIntersection: true, districtId: 'ch4_lift_extract' },
-        { id: 'ch4_mid_se', x: 112, z: 112, isIntersection: true, districtId: 'ch4_east_outskirts' },
-        // Outer 8-node Neighborhood District Spoke & Corner Nodes (±168..174m)
-        { id: 'ch4_out_sw1', x: -168, z: 112, isPlaza: true, districtId: 'ch4_ashen_heights' },
-        { id: 'ch4_out_sw2', x: -168, z: 0, districtId: 'ch4_ashen_heights' },
-        { id: 'ch4_out_nw1', x: -168, z: -112, isPlaza: true, districtId: 'ch4_fob_vanguard' },
-        { id: 'ch4_out_nw2', x: -112, z: -174, districtId: 'ch4_fob_vanguard' },
-        { id: 'ch4_out_n', x: 0, z: -174, isIntersection: true, districtId: 'ch4_north_wall' },
-        { id: 'ch4_out_ne1', x: 168, z: -112, isPlaza: true, districtId: 'ch4_relay_ridge' },
-        { id: 'ch4_out_e', x: 168, z: 0, isIntersection: true, districtId: 'ch4_lift_extract' },
-        { id: 'ch4_out_se1', x: 168, z: 112, isPlaza: true, districtId: 'ch4_east_outskirts' },
+        { id: 'ch4_in_s', x: 0, z: 54, isIntersection: true, districtId: 'ch4_cradle_core' },
+        { id: 'ch4_in_sw', x: -38, z: 38, districtId: 'ch4_cradle_core' },
+        { id: 'ch4_in_w', x: -54, z: 0, isIntersection: true, districtId: 'ch4_cradle_core' },
+        { id: 'ch4_in_nw', x: -38, z: -38, districtId: 'ch4_cradle_core' },
+        { id: 'ch4_in_n', x: 0, z: -54, isPlaza: true, districtId: 'ch4_cradle_core' },
+        { id: 'ch4_in_ne', x: 38, z: -38, districtId: 'ch4_cradle_core' },
+        { id: 'ch4_in_e', x: 54, z: 0, isIntersection: true, districtId: 'ch4_cradle_core' },
+        { id: 'ch4_in_se', x: 38, z: 38, districtId: 'ch4_cradle_core' },
+        { id: 'ch4_mid_s', x: 0, z: 104, isPlaza: true, districtId: 'ch4_south_ridge' },
+        { id: 'ch4_mid_sw', x: -104, z: 104, isIntersection: true, districtId: 'ch4_ashen_heights' },
+        { id: 'ch4_mid_w', x: -104, z: 0, isIntersection: true, districtId: 'ch4_ashen_heights' },
+        { id: 'ch4_mid_nw', x: -104, z: -104, isIntersection: true, districtId: 'ch4_fob_vanguard' },
+        { id: 'ch4_mid_n', x: 0, z: -104, isPlaza: true, districtId: 'ch4_north_wall' },
+        { id: 'ch4_mid_ne', x: 104, z: -104, isIntersection: true, districtId: 'ch4_relay_ridge' },
+        { id: 'ch4_mid_e', x: 104, z: 0, isIntersection: true, districtId: 'ch4_lift_extract' },
+        { id: 'ch4_mid_se', x: 104, z: 104, isIntersection: true, districtId: 'ch4_east_outskirts' },
+        { id: 'ch4_out_sw1', x: -180, z: 104, isPlaza: true, districtId: 'ch4_ashen_heights' },
+        { id: 'ch4_out_sw2', x: -180, z: 0, districtId: 'ch4_ashen_heights' },
+        { id: 'ch4_out_nw1', x: -180, z: -104, isPlaza: true, districtId: 'ch4_fob_vanguard' },
+        { id: 'ch4_out_nw2', x: -104, z: -188, districtId: 'ch4_fob_vanguard' },
+        { id: 'ch4_out_n', x: 0, z: -188, isIntersection: true, districtId: 'ch4_north_wall' },
+        { id: 'ch4_out_ne1', x: 180, z: -104, isPlaza: true, districtId: 'ch4_relay_ridge' },
+        { id: 'ch4_out_e', x: 180, z: 0, isIntersection: true, districtId: 'ch4_lift_extract' },
+        { id: 'ch4_out_se1', x: 180, z: 104, isPlaza: true, districtId: 'ch4_east_outskirts' },
       ];
       patrolEdges = [
-        // Inner ring
         ['ch4_in_s', 'ch4_in_sw'], ['ch4_in_sw', 'ch4_in_w'], ['ch4_in_w', 'ch4_in_nw'],
         ['ch4_in_nw', 'ch4_in_n'], ['ch4_in_n', 'ch4_in_ne'], ['ch4_in_ne', 'ch4_in_e'],
         ['ch4_in_e', 'ch4_in_se'], ['ch4_in_se', 'ch4_in_s'],
-        // Mid Quarantine Ring
         ['ch4_mid_s', 'ch4_mid_sw'], ['ch4_mid_sw', 'ch4_mid_w'], ['ch4_mid_w', 'ch4_mid_nw'],
         ['ch4_mid_nw', 'ch4_mid_n'], ['ch4_mid_n', 'ch4_mid_ne'], ['ch4_mid_ne', 'ch4_mid_e'],
         ['ch4_mid_e', 'ch4_mid_se'], ['ch4_mid_se', 'ch4_mid_s'],
-        // 4 Radial connections (Inner <-> Mid)
         ['ch4_in_s', 'ch4_mid_s'], ['ch4_in_n', 'ch4_mid_n'],
         ['ch4_in_w', 'ch4_mid_w'], ['ch4_in_e', 'ch4_mid_e'],
-        // Outer Neighborhood Spokes & Cross-links
         ['ch4_mid_sw', 'ch4_out_sw1'], ['ch4_out_sw1', 'ch4_out_sw2'], ['ch4_out_sw2', 'ch4_mid_w'],
         ['ch4_out_sw2', 'ch4_out_nw1'], ['ch4_mid_nw', 'ch4_out_nw1'], ['ch4_mid_nw', 'ch4_out_nw2'],
         ['ch4_out_nw2', 'ch4_out_n'], ['ch4_mid_n', 'ch4_out_n'],
@@ -4636,6 +5310,9 @@ export class MapBuilder {
       ];
     }
 
+    // Emit ALL 3D asphalt roads, clipped sidewalks/curbs & lane/crosswalk decals!
+    roadNet.emit(roads, asphaltBuilder, sidewalkBuilder, decalBuilder, getHeightAt);
+
     // =========================================================================
     // 5. AUTOMATED PLACEMENT, GROUNDING & PATROL GRAPH VALIDATION PASS
     //    Runs BEFORE static batch finalization so validated prop bodies merge in place!
@@ -4643,19 +5320,32 @@ export class MapBuilder {
     validateAndGroundPosition(playerSpawn, 1.15, colliders, half, getHeightAt);
 
     for (const c of crates) {
-      validateAndGroundPosition(c.pos, 0.85, colliders, half, getHeightAt);
+      validateAndGroundPosition(c.pos, 0.72, colliders, half, getHeightAt);
       c.mesh.position.copy(c.pos);
     }
+    // Emit validated 3D physical contextual container props (0 draw calls via StaticBatcher!)
+    for (const dp of deferredContextualProps) {
+      batcher.add(
+        dp.propKey,
+        dp.crate.pos.x,
+        dp.crate.pos.y,
+        dp.crate.pos.z,
+        dp.rotY,
+        1,
+        dp.tintHex
+      );
+    }
+
     for (const t of terminals) {
-      validateAndGroundPosition(t.pos, 0.9, colliders, half, getHeightAt);
+      validateAndGroundPosition(t.pos, 0.85, colliders, half, getHeightAt);
       t.mesh.position.copy(t.pos);
     }
     for (const v of vaults) {
-      validateAndGroundPosition(v.pos, 1.0, colliders, half, getHeightAt);
+      validateAndGroundPosition(v.pos, 0.95, colliders, half, getHeightAt);
       v.mesh.position.copy(v.pos);
     }
     for (const n of storyLogNodes) {
-      validateAndGroundPosition(n.pos, 0.75, colliders, half, getHeightAt);
+      validateAndGroundPosition(n.pos, 0.72, colliders, half, getHeightAt);
       n.mesh.position.copy(n.pos);
     }
     for (const ep of extractPoints) {
@@ -4708,8 +5398,8 @@ export class MapBuilder {
     }
 
     // =========================================================================
-    // 6. FINALIZE MERGED STATIC WORLD, INSTANCED INTERACTIVE PROPS (CRATES,
-    //    TERMINALS, EXTRACTION VALVES, STORY LOGS), WATER, DECALS & SKYLINE RING
+    // 6. FINALIZE MERGED STATIC WORLD, INSTANCED INTERACTIVE PROPS (DROP CASES,
+    //    VAULTS, TERMINALS, VALVES, SIGNAL BLACK-BOXES), ROADS, WIRES & SKYLINE
     // =========================================================================
     const polymerMat = assetLoader.getSharedMaterial('pbr_polymer');
     const tmpMat = new THREE.Matrix4();
@@ -4732,8 +5422,7 @@ export class MapBuilder {
       return sharedEmissiveInstMat;
     };
 
-    // Merge EVERY crate & vault static Crate_Body into per-material static world (0 extra draw calls!)
-    // and render ALL crate+vault Lids in ONE InstancedMesh & ALL LEDs in ONE InstancedMesh (2 draw calls TOTAL!)
+    // Merge Drop-Team Cases & Vaults static bodies into static PBR world + 2 InstancedMeshes for lids & LEDs
     if (instancedLootProxies.length > 0) {
       const count = instancedLootProxies.length;
 
@@ -4747,7 +5436,6 @@ export class MapBuilder {
         }
       }
 
-      // 1 Draw Call for ALL Crate & Vault Hinged Lids
       const crateLidInst = new THREE.InstancedMesh(crateTpl.lidGeo, polymerMat, count);
       crateLidInst.castShadow = true;
       crateLidInst.receiveShadow = true;
@@ -4782,7 +5470,6 @@ export class MapBuilder {
       root.add(crateLidInst);
       batcher.createdMeshes.push(crateLidInst);
 
-      // 1 Draw Call for ALL Crate & Vault HDR Emissive LEDs
       const crateLedInst = new THREE.InstancedMesh(crateTpl.ledGeo, getSharedEmissiveInstMat(), count);
       crateLedInst.castShadow = false;
       crateLedInst.receiveShadow = false;
@@ -4827,7 +5514,7 @@ export class MapBuilder {
       batcher.createdMeshes.push(crateLedInst);
     }
 
-    // Merge EVERY Field Terminal body into static PBR world & render ALL screens + LEDs in 2 InstancedMeshes
+    // Merge Field Terminal bodies into static PBR world & render screens + LEDs in 2 InstancedMeshes
     if (instancedTerminalProxies.length > 0) {
       const count = instancedTerminalProxies.length;
       const emissiveMat = getSharedEmissiveInstMat();
@@ -4922,7 +5609,7 @@ export class MapBuilder {
       batcher.createdMeshes.push(termScreenInst, termLedInst);
     }
 
-    // Merge EVERY Extraction Hatch base/beacon into static PBR world & render ALL rotating Valve_Wheels in 1 InstancedMesh
+    // Merge Extraction Hatch bases & render rotating Valve_Wheels in 1 InstancedMesh
     if (instancedExtractValveProxies.length > 0) {
       const count = instancedExtractValveProxies.length;
 
@@ -4975,81 +5662,114 @@ export class MapBuilder {
       batcher.createdMeshes.push(valveInst);
     }
 
-    // Merge EVERY Story Log base & mast into static PBR world & render ALL signal orbs in 1 InstancedMesh
-    if (instancedLogOrbProxies.length > 0) {
-      const count = instancedLogOrbProxies.length;
-      const logBaseGeo = new THREE.BoxGeometry(0.46, 0.22, 0.34);
-      const logMastGeo = new THREE.CylinderGeometry(0.025, 0.03, 0.65, 6);
-      const logOrbGeo = new THREE.OctahedronGeometry(0.11, 0);
-      addWhiteVertexColors(logBaseGeo);
-      addWhiteVertexColors(logMastGeo);
-      ownedGeometries.push(logBaseGeo, logMastGeo, logOrbGeo);
+    // Grounded Vanguard Signal Black-Box Transponder (armored flight-recorder case + hazard band + connected whip antenna + subtle amber beacon pip!)
+    if (instancedLogBeaconProxies.length > 0) {
+      const count = instancedLogBeaconProxies.length;
+      const bbCaseGeo = new THREE.BoxGeometry(0.48, 0.19, 0.34);
+      const bbBandGeo = new THREE.BoxGeometry(0.5, 0.045, 0.36);
+      const bbMastGeo = new THREE.CylinderGeometry(0.014, 0.022, 0.48, 6);
+      const bbPipGeo = new THREE.CylinderGeometry(0.026, 0.026, 0.052, 8);
+      addWhiteVertexColors(bbCaseGeo);
+      addWhiteVertexColors(bbBandGeo);
+      addWhiteVertexColors(bbMastGeo);
+      ownedGeometries.push(bbCaseGeo, bbBandGeo, bbMastGeo, bbPipGeo);
 
       const darkAlloyMat = assetLoader.getSharedMaterial('pbr_dark_alloy');
+      const paintedMat = assetLoader.getSharedMaterial('pbr_painted_chassis');
       const gunmetalMat = assetLoader.getSharedMaterial('pbr_gunmetal');
-      const logBaseOffset = new THREE.Matrix4().makeTranslation(0, 0.11, 0);
-      const logMastOffset = new THREE.Matrix4().makeTranslation(0.12, 0.5, -0.06);
-      const logOrbOffset = new THREE.Matrix4().makeTranslation(0.12, 0.88, -0.06);
+      const hazardTint = new THREE.Color(0xc47a28);
 
-      const logOrbInst = new THREE.InstancedMesh(logOrbGeo, getSharedEmissiveInstMat(), count);
-      logOrbInst.castShadow = false;
-      logOrbInst.receiveShadow = false;
-      logOrbInst.frustumCulled = false;
+      const bbCaseOff = new THREE.Matrix4().makeTranslation(0, 0.095, 0);
+      const bbBandOff = new THREE.Matrix4().makeTranslation(0, 0.12, 0);
+      const bbMastOff = new THREE.Matrix4().makeTranslation(0.16, 0.42, -0.09);
+      const bbPipOff = new THREE.Matrix4().makeTranslation(0.16, 0.68, -0.09);
+
+      const logPipInst = new THREE.InstancedMesh(bbPipGeo, getSharedEmissiveInstMat(), count);
+      logPipInst.castShadow = false;
+      logPipInst.receiveShadow = false;
+      logPipInst.frustumCulled = false;
 
       for (let i = 0; i < count; i++) {
-        const entry = instancedLogOrbProxies[i];
+        const entry = instancedLogBeaconProxies[i];
         entry.rootGroup.updateMatrix();
 
-        tmpMat.multiplyMatrices(entry.rootGroup.matrix, logBaseOffset);
-        batcher.addStaticPart(logBaseGeo, darkAlloyMat, tmpMat);
+        tmpMat.multiplyMatrices(entry.rootGroup.matrix, bbCaseOff);
+        batcher.addStaticPart(bbCaseGeo, darkAlloyMat, tmpMat);
 
-        tmpMat.multiplyMatrices(entry.rootGroup.matrix, logMastOffset);
-        batcher.addStaticPart(logMastGeo, gunmetalMat, tmpMat);
+        tmpMat.multiplyMatrices(entry.rootGroup.matrix, bbBandOff);
+        batcher.addStaticPart(bbBandGeo, paintedMat, tmpMat, hazardTint);
 
-        tmpMat.multiplyMatrices(entry.rootGroup.matrix, logOrbOffset);
-        logOrbInst.setMatrixAt(i, tmpMat);
+        tmpMat.multiplyMatrices(entry.rootGroup.matrix, bbMastOff);
+        batcher.addStaticPart(bbMastGeo, gunmetalMat, tmpMat);
+
+        tmpMat.multiplyMatrices(entry.rootGroup.matrix, bbPipOff);
+        logPipInst.setMatrixAt(i, tmpMat);
 
         const hex = entry.ledProxyMat.emissive.getHex();
         const inten = entry.ledProxyMat.emissiveIntensity;
         entry.lastEmissiveHex = hex;
         entry.lastEmissiveIntensity = inten;
         tmpCol.copy(entry.ledProxyMat.emissive).multiplyScalar(inten);
-        logOrbInst.setColorAt(i, tmpCol);
+        logPipInst.setColorAt(i, tmpCol);
       }
-      logOrbInst.instanceMatrix.needsUpdate = true;
-      if (logOrbInst.instanceColor) logOrbInst.instanceColor.needsUpdate = true;
-      logOrbInst.computeBoundingSphere();
+      logPipInst.instanceMatrix.needsUpdate = true;
+      if (logPipInst.instanceColor) logPipInst.instanceColor.needsUpdate = true;
+      logPipInst.computeBoundingSphere();
 
       const logSyncCol = new THREE.Color();
-      logOrbInst.onBeforeRender = () => {
+      logPipInst.onBeforeRender = () => {
         let dirty = false;
-        for (let i = 0; i < instancedLogOrbProxies.length; i++) {
-          const e = instancedLogOrbProxies[i];
+        for (let i = 0; i < instancedLogBeaconProxies.length; i++) {
+          const e = instancedLogBeaconProxies[i];
           const hex = e.ledProxyMat.emissive.getHex();
           const inten = e.ledProxyMat.emissiveIntensity;
           if (hex !== e.lastEmissiveHex || inten !== e.lastEmissiveIntensity) {
             e.lastEmissiveHex = hex;
             e.lastEmissiveIntensity = inten;
             logSyncCol.copy(e.ledProxyMat.emissive).multiplyScalar(inten);
-            logOrbInst.setColorAt(i, logSyncCol);
+            logPipInst.setColorAt(i, logSyncCol);
             dirty = true;
           }
         }
-        if (dirty && logOrbInst.instanceColor) {
-          logOrbInst.instanceColor.needsUpdate = true;
+        if (dirty && logPipInst.instanceColor) {
+          logPipInst.instanceColor.needsUpdate = true;
         }
       };
-      root.add(logOrbInst);
-      batcher.createdMeshes.push(logOrbInst);
+      root.add(logPipInst);
+      batcher.createdMeshes.push(logPipInst);
     }
 
     const identityMatrix = new THREE.Matrix4();
+
+    // Merge ALL 3D asphalt primary & secondary roads into shared pbr_asphalt (0 extra draw calls!)
+    const asphaltGeo = asphaltBuilder.build();
+    if (asphaltGeo) {
+      ownedGeometries.push(asphaltGeo);
+      batcher.addStaticPart(
+        asphaltGeo,
+        assetLoader.getSharedMaterial('pbr_asphalt'),
+        identityMatrix
+      );
+    }
+
+    // Merge ALL clipped sidewalks, curbs, driveways & plazas into shared pbr_sidewalk (0 extra draw calls!)
     const sidewalkGeo = sidewalkBuilder.build();
     if (sidewalkGeo) {
       ownedGeometries.push(sidewalkGeo);
       batcher.addStaticPart(
         sidewalkGeo,
         assetLoader.getSharedMaterial('pbr_sidewalk'),
+        identityMatrix
+      );
+    }
+
+    // Merge ALL sagging catenary overhead powerlines into shared pbr_dark_alloy (0 extra draw calls!)
+    const catenaryGeo = catenaryBuilder.build();
+    if (catenaryGeo) {
+      ownedGeometries.push(catenaryGeo);
+      batcher.addStaticPart(
+        catenaryGeo,
+        assetLoader.getSharedMaterial('pbr_dark_alloy'),
         identityMatrix
       );
     }
@@ -5064,15 +5784,33 @@ export class MapBuilder {
       );
     }
 
+    const fissureGeo = fissureBuilder.build();
+    if (fissureGeo) {
+      const fissureMat = new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        emissive: 0xff3b10,
+        emissiveIntensity: 2.35,
+        roughness: 0.62,
+        metalness: 0.08,
+        vertexColors: true,
+      });
+      applyHeightFog(fissureMat, assetLoader.getWorldUniforms());
+      ownedGeometries.push(fissureGeo);
+      ownedMaterials.push(fissureMat);
+      const fissureMesh = new THREE.Mesh(fissureGeo, fissureMat);
+      fissureMesh.receiveShadow = false;
+      root.add(fissureMesh);
+    }
+
     const waterGeo = waterBuilder.build();
     if (waterGeo) {
       const waterMat = new THREE.MeshStandardMaterial({
         color: 0x16242d,
-        roughness: 0.06,
-        metalness: 0.25,
+        roughness: 0.055,
+        metalness: 0.26,
         transparent: true,
-        opacity: 0.72,
-        envMapIntensity: 1.9,
+        opacity: 0.74,
+        envMapIntensity: 1.95,
       });
       applyHeightFog(waterMat, assetLoader.getWorldUniforms());
       ownedGeometries.push(waterGeo);
@@ -5102,11 +5840,11 @@ export class MapBuilder {
       root.add(decalMesh);
     }
 
-    // Finalize all batched InstancedMeshes & per-material merged static meshes
+    // Finalize all per-material merged static meshes
     batcher.finalize(root);
 
-    // 96-Tower Distant Ruined Skyline Ring beyond mapHalf + 40..160 (1 draw call!)
-    const skyline = buildDistantSkylineRing(half, rng, chapter.theme);
+    // 96-Silhouette Outskirts-to-Downtown Horizon Ring beyond mapHalf + 38..163m (1 draw call!)
+    const skyline = buildDistantSkylineRing(half, rng, chapter.id);
     ownedGeometries.push(skyline.geometry);
     ownedMaterials.push(skyline.material);
     root.add(skyline.mesh);
@@ -5122,9 +5860,9 @@ export class MapBuilder {
       } else {
         renderer.clearPooledLight(3);
       }
-      if (chapter.theme === 'cradle') {
+      if (chapter.id === 'ch4') {
         renderer.setPooledLight(4, new THREE.Vector3(0, -1.5, 0), 0xff2812, 16.0, 48);
-      } else if (chapter.theme === 'cathedral') {
+      } else if (chapter.id === 'ch3') {
         renderer.setPooledLight(4, new THREE.Vector3(-44, 6.0, -6), 0xff2814, 12.0, 38);
       } else if (fireSites.length > 1) {
         renderer.setPooledLight(4, fireSites[1].pos, 0xff6820, 5.8, 22);

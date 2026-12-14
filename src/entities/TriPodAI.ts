@@ -1079,6 +1079,25 @@ export class TriPodAI {
     return dEnd < 26 || dCur < 26;
   }
 
+  /**
+   * Returns 0..1 alignment of this TriPod's forward searchlight cone with `targetPos`
+   * (peaks near 1.0 when the volumetric ocular cone sweeps across `targetPos`).
+   */
+  getSearchlightAlignment(targetPos: THREE.Vector3): number {
+    if (!this.alive || this.state === 'stunned') return 0;
+    const dx = targetPos.x - this.pos.x;
+    const dz = targetPos.z - this.pos.z;
+    const dist = Math.hypot(dx, dz);
+    if (dist < 0.5) return 1;
+    const fwdX = Math.sin(this.yaw);
+    const fwdZ = Math.cos(this.yaw);
+    const dot = (dx * fwdX + dz * fwdZ) / dist;
+    const align = clamp((dot - 0.25) / 0.63, 0, 1);
+    const smooth = align * align * (3 - 2 * align);
+    if (this.isBeamLockingPlayer(targetPos)) return Math.max(smooth, 0.95);
+    return smooth;
+  }
+
   getWeakpointRadii(): { eye: number; vent: number; knee: number; hull: number } {
     if (this.kind === 'harvester') {
       return {
@@ -1378,8 +1397,10 @@ export class TriPodAI {
     combatVfx: CombatVFX,
     callbacks: {
       onStep: (pos: THREE.Vector3, isHarvester: boolean) => void;
+      onLegLift?: (pos: THREE.Vector3, isHarvester: boolean) => void;
       onHorn: (pos: THREE.Vector3, targetsPlayer: boolean) => void;
       onBeamStart: (pos: THREE.Vector3, targetsPlayer: boolean) => void;
+      onBeamProximity?: (distToBeam: number, dt: number) => void;
       onShriekStart: (pos: THREE.Vector3, targetsPlayer: boolean) => void;
       onTelemetryRelay: (targetPos: THREE.Vector3, target: HumanTarget | null, targetsPlayer: boolean) => void;
       onStalkerBolt: (from: THREE.Vector3, to: THREE.Vector3, target: HumanTarget) => void;
@@ -1457,14 +1478,15 @@ export class TriPodAI {
       }
     }
 
-    // 3. Progressive Awareness Detection (0..100) with separate playerAwareness tracking (Blocker #4B!)
-    const baseDetect = this.kind === 'harvester' ? 58 : 40;
+    // 3. Progressive Awareness Detection (0..100) with methodical stealth multipliers
+    const baseDetect = this.kind === 'harvester' ? 60 : 40;
     const fwdX = Math.sin(this.yaw);
     const fwdZ = Math.cos(this.yaw);
     let bestTarget: HumanTarget | null = null;
     let bestScore = -1;
     let maxBuildRate = 0;
     let playerBuildRate = 0;
+    let playerShelteredOutOfLos = false;
     let flareOverriddenByGunfire = false;
 
     for (let i = 0; i < targets.length; i++) {
@@ -1474,19 +1496,29 @@ export class TriPodAI {
       const dz = t.pos.z - this.pos.z;
       const dist = Math.hypot(dx, dz);
       const visRange = t.isCrouching ? baseDetect * 0.68 : baseDetect;
-      const maxListen = Math.max(visRange, t.noiseLevel * 0.9);
-      if (dist > maxListen) continue;
+      // underRoof strictly cuts TriPod acoustic hearing range to 0.52x!
+      const maxHearingRange = t.noiseLevel * (t.underRoof ? 0.52 : 0.85);
+      const maxListen = Math.max(visRange, maxHearingRange);
+      if (dist > maxListen) {
+        if (t.faction === 'player' && (t.underRoof || t.inCover)) {
+          playerShelteredOutOfLos = true;
+        }
+        continue;
+      }
 
       const eyeOrigin = this._v0.set(this.pos.x, this.bodyGroup.position.y - 0.5, this.pos.z);
       const tgtEye = this._v1.set(t.pos.x, t.pos.y + t.eyeHeight, t.pos.z);
       const los = hasLineOfSight(eyeOrigin, tgtEye, colliders, getHeightAt);
+      if (t.faction === 'player' && !los && (t.underRoof || t.inCover)) {
+        playerShelteredOutOfLos = true;
+      }
 
       const invDist = dist > 0.01 ? 1 / dist : 0;
       const dot = (dx * fwdX + dz * fwdZ) * invDist;
-      const coneDot = this.kind === 'harvester' ? 0.66 : 0.58;
+      const coneDot = this.kind === 'harvester' ? 0.65 : 0.58;
       const inCone = los && dot > coneDot && dist <= visRange;
 
-      const effNoiseRange = t.noiseLevel * (los ? 0.85 : 0.58);
+      const effNoiseRange = t.noiseLevel * (t.underRoof ? 0.52 : los ? 0.85 : 0.62);
       const heard = dist < effNoiseRange;
 
       if (inCone && t.lastLoudShotAge < 2.5 && dist < 26) {
@@ -1496,15 +1528,21 @@ export class TriPodAI {
       if (inCone || heard) {
         let rate = 0;
         if (inCone) {
-          let visRate = t.isCrouching ? 34 : 68;
-          if (t.inCover) visRate *= 0.42;
-          if (t.underRoof) visRate *= 0.35;
+          // Reckless open-street runners lock quickly; crouched/cover/underRoof conceal dramatically
+          const recklessOpen = !t.isCrouching && !t.inCover && !t.underRoof;
+          let visRate = t.isCrouching ? 32 : recklessOpen && t.noiseLevel >= 65 ? 92 : recklessOpen ? 76 : 66;
+          if (t.inCover) visRate *= 0.38;
+          if (t.underRoof) {
+            // 0.22x searchlight detection rate under roof, unless standing upright within 20m in clear doorway/window LOS!
+            const exposedDoorwayLos = dist <= 20 && los && !t.isCrouching && !t.inCover;
+            visRate *= exposedDoorwayLos ? 0.82 : 0.22;
+          }
           const distFactor = 1.15 - 0.55 * clamp(dist / visRange, 0, 1);
           rate += visRate * distFactor;
         }
         if (heard) {
           const excess = clamp(1 - dist / Math.max(1, effNoiseRange), 0, 1);
-          rate += excess * 56;
+          rate += excess * (t.underRoof ? 42 : 58);
         }
 
         if (t.faction === 'player') {
@@ -1524,8 +1562,8 @@ export class TriPodAI {
     const blackoutBoost = blackoutMode ? 1.2 : 1.0;
 
     if (effectiveFlare) {
-      this.awareness = Math.max(25, this.awareness - dt * 16);
-      this.playerAwareness = Math.max(0, this.playerAwareness - dt * 22);
+      this.awareness = Math.max(25, this.awareness - dt * 18);
+      this.playerAwareness = Math.max(0, this.playerAwareness - dt * 26);
     } else if (bestTarget && maxBuildRate > 0) {
       this.awareness = clamp(this.awareness + maxBuildRate * blackoutBoost * dt, 0, 100);
       this.investigatePos = bestTarget.pos.clone();
@@ -1544,7 +1582,8 @@ export class TriPodAI {
     if (!effectiveFlare && playerBuildRate > 0) {
       this.playerAwareness = clamp(this.playerAwareness + playerBuildRate * blackoutBoost * dt, 0, 100);
     } else if (this.lockTarget?.faction !== 'player' || (this.state !== 'firing' && this.state !== 'charging')) {
-      this.playerAwareness = Math.max(0, this.playerAwareness - dt * 20);
+      const decayRate = playerShelteredOutOfLos ? 26 : 20;
+      this.playerAwareness = Math.max(0, this.playerAwareness - dt * decayRate);
     }
 
     const crippledMult = this.isAnyKneeCrippled() ? 0.55 : 1.0;
@@ -1624,11 +1663,19 @@ export class TriPodAI {
     this.bodyGroup.updateMatrixWorld(true);
 
     this.updateWorldMarkers();
-    this.updateIKLegs(dt, timeSec, getHeightAt, (footPos) => {
-      callbacks.onStep(footPos, this.kind === 'harvester');
-      this.hullDipVel -= this.kind === 'harvester' ? 2.6 : 0.7;
-      combatVfx.spawnFootstepDust(footPos, this.kind === 'harvester' ? 1.15 * this.scaleMult : 0.36);
-    });
+    this.updateIKLegs(
+      dt,
+      timeSec,
+      getHeightAt,
+      (footPos) => {
+        callbacks.onStep(footPos, this.kind === 'harvester');
+        this.hullDipVel -= this.kind === 'harvester' ? 2.6 : 0.7;
+        combatVfx.spawnFootstepDust(footPos, this.kind === 'harvester' ? 1.15 * this.scaleMult : 0.36);
+      },
+      (liftFootPos) => {
+        callbacks.onLegLift?.(liftFootPos, this.kind === 'harvester');
+      }
+    );
   }
 
   private animateVentFlaps(dt: number, targetOpen: number): void {
@@ -1668,6 +1715,7 @@ export class TriPodAI {
     callbacks: {
       onHorn: (pos: THREE.Vector3, targetsPlayer: boolean) => void;
       onBeamStart: (pos: THREE.Vector3, targetsPlayer: boolean) => void;
+      onBeamProximity?: (distToBeam: number, dt: number) => void;
     }
   ): void {
     this.alerted =
@@ -1692,17 +1740,32 @@ export class TriPodAI {
       }
       this.animateVentFlaps(dt, 0.24);
 
+      const beamOrigin = this.beamMuzzleWorldPos;
       if (activeFlare) {
-        this.turnToward(activeFlare.pos, dt * 2.2);
-        this.beamTargetEnd.copy(activeFlare.pos);
+        // Decoy flare down a side street reliably pulls Harvester ocular lock away!
+        this.turnToward(activeFlare.pos, dt * 3.2);
+        this.beamTargetEnd.lerp(activeFlare.pos, Math.min(1, dt * 5.0));
       } else if (this.lockTarget && this.lockTarget.alive) {
-        this.turnToward(this.lockTarget.pos, dt * 2.2);
-        this.beamTargetEnd.copy(this.lockTarget.pos);
+        const tgtEye = this._v2.set(
+          this.lockTarget.pos.x,
+          this.lockTarget.pos.y + this.lockTarget.eyeHeight,
+          this.lockTarget.pos.z
+        );
+        const hasLos = hasLineOfSight(beamOrigin, tgtEye, colliders, getHeightAt);
+        if (hasLos && !this.lockTarget.underRoof) {
+          this.turnToward(this.lockTarget.pos, dt * 2.5);
+          this.beamTargetEnd.copy(this.lockTarget.pos);
+        } else {
+          // Breaking LOS behind a house or ducking underRoof holds aim at last seen street point!
+          this.turnToward(this.beamTargetEnd, dt * 1.4);
+          if (hasLos) {
+            this.beamTargetEnd.lerp(this.lockTarget.pos, dt * 0.55);
+          }
+        }
       }
 
       this.aimEmitterAt(this.beamTargetEnd, dt);
 
-      const beamOrigin = this.beamMuzzleWorldPos;
       const dir = this._v0.subVectors(
         this._v1.set(
           this.beamTargetEnd.x,
@@ -1721,36 +1784,54 @@ export class TriPodAI {
 
       if (this.stateTimer <= 0) {
         this.state = 'firing';
-        this.stateTimer = 2.2;
+        this.stateTimer = 2.25;
         this.chargeEyeDamageAccum = 0;
-        const sideX = Math.cos(this.yaw) * 4.5;
-        const sideZ = -Math.sin(this.yaw) * 4.5;
+        // Tight lethal lead on exposed open-street targets vs wider rake when target is in cover/indoors
+        const targetExposedOpen =
+          !activeFlare &&
+          this.lockTarget !== null &&
+          this.lockTarget.alive &&
+          !this.lockTarget.underRoof &&
+          !this.lockTarget.inCover;
+        const leadOffset = targetExposedOpen ? 1.85 : 4.4;
+        const sideX = Math.cos(this.yaw) * leadOffset;
+        const sideZ = -Math.sin(this.yaw) * leadOffset;
         this.beamTargetStart.set(
           this.beamTargetEnd.x - sideX,
           getHeightAt(this.beamTargetEnd.x - sideX, this.beamTargetEnd.z - sideZ),
           this.beamTargetEnd.z - sideZ
         );
         this.beamCurrentGround.copy(this.beamTargetStart);
-        callbacks.onBeamStart(this.pos, this.lockTarget?.faction === 'player');
+        callbacks.onBeamStart(this.pos, !activeFlare && this.lockTarget?.faction === 'player');
       }
       return;
     }
 
     if (this.state === 'firing') {
       this.stateTimer -= dt;
-      const frac = clamp(1 - this.stateTimer / 2.2, 0, 1);
+      const frac = clamp(1 - this.stateTimer / 2.25, 0, 1);
+      const beamOrigin = this.beamMuzzleWorldPos;
+
       if (activeFlare) {
-        this.beamTargetEnd.lerp(activeFlare.pos, dt * 2.4);
+        this.beamTargetEnd.lerp(activeFlare.pos, Math.min(1, dt * 3.8));
       } else if (this.lockTarget && this.lockTarget.alive) {
-        this.beamTargetEnd.lerp(this.lockTarget.pos, dt * 1.45);
+        const tgtEye = this._v2.set(
+          this.lockTarget.pos.x,
+          this.lockTarget.pos.y + this.lockTarget.eyeHeight,
+          this.lockTarget.pos.z
+        );
+        const hasLos = hasLineOfSight(beamOrigin, tgtEye, colliders, getHeightAt);
+        if (hasLos && !this.lockTarget.underRoof) {
+          const trackRate = this.lockTarget.inCover ? 1.45 : 2.95;
+          this.beamTargetEnd.lerp(this.lockTarget.pos, Math.min(1, dt * trackRate));
+        }
       }
-      this.beamCurrentGround.lerpVectors(this.beamTargetStart, this.beamTargetEnd, Math.min(1, frac * 1.12));
+      this.beamCurrentGround.lerpVectors(this.beamTargetStart, this.beamTargetEnd, Math.min(1, frac * 1.18));
       this.beamCurrentGround.y = getHeightAt(this.beamCurrentGround.x, this.beamCurrentGround.z);
 
       this.aimEmitterAt(this.beamCurrentGround, dt);
       this.animateVentFlaps(dt, 0.32);
 
-      const beamOrigin = this.beamMuzzleWorldPos;
       const aimPt = this._v1.set(this.beamCurrentGround.x, this.beamCurrentGround.y + 0.15, this.beamCurrentGround.z);
       const dir = this._v0.subVectors(aimPt, beamOrigin);
       const len = dir.length();
@@ -1766,10 +1847,14 @@ export class TriPodAI {
         if (!t.alive) continue;
         const horizDist = Math.hypot(t.pos.x - impactPt.x, t.pos.z - impactPt.z);
         const vertDist = Math.abs(t.pos.y + 0.85 - impactPt.y);
-        if (horizDist <= 2.45 && vertDist <= 2.4) {
+        if (t.faction === 'player' && horizDist <= 8.5) {
+          callbacks.onBeamProximity?.(horizDist, dt);
+        }
+        if (horizDist <= 2.65 && vertDist <= 2.45) {
           const torsoPt = this._v2.set(t.pos.x, t.pos.y + (t.isCrouching ? 0.65 : 1.0), t.pos.z);
           if (hasLineOfSight(beamOrigin, torsoPt, colliders, getHeightAt)) {
-            t.applyDamage(58 * dt, 0.74, 0.8 * dt, 'Incinerated by Harvester Heat-Ray', impactPt, true);
+            const beamDps = !t.inCover && !t.underRoof ? 72 : 58;
+            t.applyDamage(beamDps * dt, 0.76, 0.85 * dt, 'Incinerated by Harvester Heat-Ray', impactPt, true);
           }
         }
       }
@@ -2323,7 +2408,8 @@ export class TriPodAI {
     dt: number,
     timeSec: number,
     getHeightAt: (x: number, z: number) => number,
-    onFootPlant: (foot: THREE.Vector3) => void
+    onFootPlant: (foot: THREE.Vector3) => void,
+    onFootLift?: (foot: THREE.Vector3) => void
   ): void {
     const cosY = Math.cos(this.yaw);
     const sinY = Math.sin(this.yaw);
@@ -2353,6 +2439,7 @@ export class TriPodAI {
         const rx = this.pos.x + leg.restLocal.x * cosY + leg.restLocal.z * sinY;
         const rz = this.pos.z - leg.restLocal.x * sinY + leg.restLocal.z * cosY;
         leg.targetFoot.set(rx, getHeightAt(rx, rz), rz);
+        onFootLift?.(leg.startFoot);
       }
     }
 

@@ -3,7 +3,11 @@ import { audioManager } from '../audio/AudioManager';
 import { assetLoader } from '../core/AssetLoader';
 import { inputManager } from '../core/InputManager';
 import { saveManager } from '../core/SaveManager';
-import { LOOT_ITEMS } from '../data/items';
+import {
+  CONTAINER_ARCHETYPE_META,
+  FIELD_CRAFT_RECIPES,
+  LOOT_ITEMS,
+} from '../data/items';
 import { STORY_LOGS } from '../data/storyLogs';
 import { WEAPONS } from '../data/weapons';
 import { AimAssistCandidate, PlayerController } from '../entities/PlayerController';
@@ -25,11 +29,15 @@ import {
   AcousticPing,
   ChapterDef,
   ChapterId,
+  ConcealmentState,
+  ContainerArchetype,
   DamageArc,
   FactionId,
+  FieldCraftRecipeId,
   GraphicsPreset,
   ItemStack,
   MapLayoutData,
+  OptionalObjectiveProgress,
   PatrolGraphNode,
   PlayerActionState,
   PoiDiscoveryToast,
@@ -45,6 +53,12 @@ import { isUnderRoof } from './PhysicsHelper';
 type ExpandedBuiltMap = BuiltMap & {
   patrolGraph?: PatrolGraphNode[];
   distressCacheSpots?: Array<{ pos: THREE.Vector3; poiId: string; poiName: string }>;
+};
+
+type ContextualLootContainer = LootContainer & {
+  containerKind?: ContainerArchetype;
+  searchDuration?: number;
+  searchNoiseDb?: number;
 };
 
 export interface LootPromptInfo {
@@ -65,6 +79,8 @@ export interface ActiveLootDrawerState {
   isSearching: boolean;
   searchProgress: number; // 0..1
   revealedCount: number;
+  containerKind?: ContainerArchetype;
+  searchNoiseDb?: number;
 }
 
 export interface RaidHudSnapshot {
@@ -163,6 +179,15 @@ export interface RaidHudSnapshot {
   buildingsLootedCount: number;
   totalCratesCount: number;
   openedCratesCount: number;
+
+  // v4 Stealth-Terror, Sustenance, Field Crafting & Sandbox Contracts frozen contract with ui-v4
+  stealthNoisePct: number; // 0..100 live player acoustic signature
+  stealthHearingRadiusM: number; // effective TriPod hearing radius in meters
+  concealmentState: ConcealmentState; // 'HIDDEN' | 'CONCEALED' | 'EXPOSED' | 'SPOTTED'
+  nearestHarvesterDistM: number; // meters to nearest alive Harvester (999 if none)
+  wellFedRemainingSec: number; // >0 while canned_rations buff active
+  optionalObjectives: OptionalObjectiveProgress[];
+  craftableRecipeIds: FieldCraftRecipeId[];
 }
 
 export interface RaidManagerCallbacks {
@@ -268,6 +293,8 @@ export class RaidManager {
   private lootSearchDuration = 0;
   private lootRevealedCount = 0;
   private openContainerAnchor = new THREE.Vector3();
+  private openLootArchetype: ContainerArchetype = 'civilian_duffel';
+  private openLootNoiseDb = 15;
 
   // Dynamic world events
   private thermalSweepNextTriggerSec = 112;
@@ -298,7 +325,7 @@ export class RaidManager {
     container: null,
   };
 
-  // Open-World Neighborhood Discovery & Exploration Tracking
+  // Open-World Neighborhood Discovery, Stealth & Optional Sandbox Objectives Tracking
   private discoveredPoiIds = new Set<string>();
   private discoveryToast: (PoiDiscoveryToast & { ttl: number }) | null = null;
   private explorationScripBonus = 0;
@@ -306,6 +333,15 @@ export class RaidManager {
   private playerOpenedContainerIds = new Set<string>();
   private lootedBuildingIndices = new Set<number>();
   private containerToBuildingIdx = new Map<string, number>();
+  private playerLootedContainersById = new Map<string, ContainerArchetype>();
+  private hackedTerminalIds = new Set<string>();
+  private openedVaultIds = new Set<string>();
+  private fieldCraftCount = 0;
+  private completedOptionalIds = new Set<string>();
+  private prevConcealmentState: ConcealmentState = 'CONCEALED';
+  private stealthAlertCooldown = 0;
+  private sprintAcousticPulseCd = 0;
+  private acousticSpikeRadius = 0;
 
   // Spatial HUD & feedback feeds
   private hitmarkerKind: HitmarkerKind = 'none';
@@ -369,6 +405,8 @@ export class RaidManager {
     this.lootSearchElapsed = 0;
     this.lootSearchDuration = 0;
     this.lootRevealedCount = 0;
+    this.openLootArchetype = 'civilian_duffel';
+    this.openLootNoiseDb = 15;
 
     this.thermalSweepNextTriggerSec = chapter.hasThermalSweep ? 115 : Infinity;
     this.thermalSweepCountdown = 0;
@@ -400,7 +438,7 @@ export class RaidManager {
       container: null,
     };
 
-    // Reset neighborhood discovery & exploration tracking
+    // Reset neighborhood discovery, stealth & optional objective tracking
     this.discoveredPoiIds.clear();
     this.discoveryToast = null;
     this.explorationScripBonus = 0;
@@ -408,6 +446,15 @@ export class RaidManager {
     this.playerOpenedContainerIds.clear();
     this.lootedBuildingIndices.clear();
     this.containerToBuildingIdx.clear();
+    this.playerLootedContainersById.clear();
+    this.hackedTerminalIds.clear();
+    this.openedVaultIds.clear();
+    this.fieldCraftCount = 0;
+    this.completedOptionalIds.clear();
+    this.prevConcealmentState = 'CONCEALED';
+    this.stealthAlertCooldown = 0;
+    this.sprintAcousticPulseCd = 0;
+    this.acousticSpikeRadius = 0;
 
     this.hitmarkerKind = 'none';
     this.hitmarkerTimer = 0;
@@ -448,8 +495,16 @@ export class RaidManager {
       this.sceneRenderer.pulseLight(pos, color, intensity, distance, ttl);
     });
 
-    // Spawn Player
+    // Spawn Player (configure one-time Prologue tutorial +15 ammo safety net with Mara Vance warning)
     this.player = new PlayerController(this.map.playerSpawn, this.map.getHeightAt, this.save);
+    this.player.setTutorialMode(Boolean(chapter.isTutorial), () => {
+      this.showRadio(
+        'DR. MARA VANCE // STATION 14',
+        'Emergency 9mm clip — you burned through all your ammo! Scavenge homes and car trunks or field-craft ammo in your Pack [B]!',
+        6.2,
+        true
+      );
+    });
     this.lastPlayerPos.copy(this.player.pos);
     this.sceneRenderer.scene.add(this.player.root);
 
@@ -551,7 +606,7 @@ export class RaidManager {
     this.showRadio(
       'DR. MARA VANCE // STATION 14',
       chapter.isTutorial
-        ? 'Insertion complete. Stay crouched behind the wrecked cars — a Harvester walks the north overpass.'
+        ? 'Insertion complete — Oakridge Suburbs. Move house to house and stay low — a Harvester patrols the North Timberline arterial.'
         : `Surface insertion confirmed at ${chapter.title}. Stay quiet, check your compass, and watch the sky.`,
       6.5,
       false
@@ -751,6 +806,7 @@ export class RaidManager {
     this.syncInputActive();
     if (paused) {
       this.input.exitPointerLock();
+      this.audio.stopHarvesterPresence();
     }
     this.callbacks.onPauseToggle(paused);
     this.callbacks.onHudUpdate(this.getSnapshot());
@@ -1002,6 +1058,126 @@ export class RaidManager {
     this.callbacks.onHudUpdate(this.getSnapshot());
   }
 
+  /** Returns combined item count across backpack (`bagItems`) and Titanium Safe Lockbox (`lockboxItems`). */
+  getTotalItemCount(itemId: string): number {
+    if (!this.player) return 0;
+    let total = 0;
+    for (let i = 0; i < this.player.backpack.length; i++) {
+      const s = this.player.backpack[i];
+      if (s.itemId === itemId) total += s.qty;
+    }
+    for (let i = 0; i < this.player.lockbox.length; i++) {
+      const s = this.player.lockbox[i];
+      if (s && s.itemId === itemId) total += s.qty;
+    }
+    return total;
+  }
+
+  private computeCraftableRecipeIds(): FieldCraftRecipeId[] {
+    if (!this.player || !this.player.alive) return [];
+    const craftable: FieldCraftRecipeId[] = [];
+    for (let r = 0; r < FIELD_CRAFT_RECIPES.length; r++) {
+      const recipe = FIELD_CRAFT_RECIPES[r];
+      let hasAll = true;
+      for (let k = 0; k < recipe.ingredients.length; k++) {
+        const ing = recipe.ingredients[k];
+        if (this.getTotalItemCount(ing.itemId) < ing.qty) {
+          hasAll = false;
+          break;
+        }
+      }
+      if (hasAll) {
+        craftable.push(recipe.id);
+      }
+    }
+    return craftable;
+  }
+
+  /**
+   * Fabricates an in-raid survival item using `FIELD_CRAFT_RECIPES`, deducting ingredients cleanly
+   * from `bagItems` first (protecting `lockboxItems` whenever possible), granting output, playing
+   * `craft_fabricate`, updating `'field_craft'` optional objectives, and pushing fresh HUD snapshot.
+   */
+  craftFieldItem(recipeId: FieldCraftRecipeId): boolean {
+    if (!this.player || !this.player.alive || this.finished) return false;
+    const recipe = FIELD_CRAFT_RECIPES.find((r) => r.id === recipeId);
+    if (!recipe) return false;
+
+    for (let i = 0; i < recipe.ingredients.length; i++) {
+      const ing = recipe.ingredients[i];
+      if (this.getTotalItemCount(ing.itemId) < ing.qty) {
+        this.audio.playSynthCue('dry_click', 0.5);
+        this.showToast('MISSING FABRICATION MATERIALS');
+        return false;
+      }
+    }
+
+    // Deduct ingredients preferring backpack first so Titanium Safe Lockbox stays protected!
+    for (let i = 0; i < recipe.ingredients.length; i++) {
+      const ing = recipe.ingredients[i];
+      let rem = ing.qty;
+
+      let bIdx = 0;
+      while (bIdx < this.player.backpack.length && rem > 0) {
+        const stack = this.player.backpack[bIdx];
+        if (stack.itemId !== ing.itemId) {
+          bIdx += 1;
+          continue;
+        }
+        const take = Math.min(stack.qty, rem);
+        stack.qty -= take;
+        rem -= take;
+        if (stack.qty <= 0) {
+          this.player.backpack.splice(bIdx, 1);
+        } else {
+          bIdx += 1;
+        }
+      }
+
+      for (let lIdx = 0; lIdx < this.player.lockbox.length && rem > 0; lIdx++) {
+        const stack = this.player.lockbox[lIdx];
+        if (!stack || stack.itemId !== ing.itemId) continue;
+        const take = Math.min(stack.qty, rem);
+        stack.qty -= take;
+        rem -= take;
+        if (stack.qty <= 0) {
+          this.player.lockbox[lIdx] = null;
+        }
+      }
+    }
+
+    let directApplySuffix = '';
+    if (recipe.grantConsumable) {
+      this.player.consumables[recipe.grantConsumable] =
+        (this.player.consumables[recipe.grantConsumable] ?? 0) + 1;
+    } else if (recipe.grantItem) {
+      const { itemId, qty } = recipe.grantItem;
+      if (!this.player.addLootToBackpack(itemId, qty)) {
+        // Bag is at 130% hard cap -> apply directly so fabricated item is never wasted!
+        for (let c = 0; c < qty; c++) {
+          if (itemId === 'ammo_tin') {
+            const res = this.player.applyAmmoTinEffect();
+            directApplySuffix = ` (+${res.roundsAdded} RDS LOADED)`;
+          } else if (itemId === 'armor_plate') {
+            const res = this.player.applyArmorPlateEffect();
+            directApplySuffix = ` (+${res.restored} ARMOR APPLIED)`;
+          } else if (!this.player.addItemToLockbox(itemId, 1)) {
+            this.player.backpack.push({ itemId, qty: 1 });
+          }
+        }
+      }
+    }
+
+    this.fieldCraftCount += 1;
+    this.player.noiseLevel = Math.max(this.player.noiseLevel, 15);
+    this.audio.playSynthCue('craft_fabricate', 0.75);
+    this.input.haptic?.('medium');
+    this.showToast(`FABRICATED: ${recipe.name.toUpperCase()}${directApplySuffix}`, 3.0);
+    this.evaluateOptionalObjectives(true);
+    this.callbacks.onHudUpdate(this.getSnapshot());
+    return true;
+  }
+
   setCustomWaypoint(worldX: number, worldZ: number): void {
     this.customWaypoint = { x: worldX, z: worldZ };
     this.audio.playSfx('ui_click', 0.7);
@@ -1119,6 +1295,15 @@ export class RaidManager {
     this.showToast('OUT OF MEDICAL SUPPLIES');
   }
 
+  private refundCancelledUsableItem(itemId: string): void {
+    if (!this.player) return;
+    if (!this.player.addLootToBackpack(itemId, 1)) {
+      if (!this.player.addItemToLockbox(itemId, 1)) {
+        this.player.backpack.push({ itemId, qty: 1 });
+      }
+    }
+  }
+
   private startUsableLootChannel(itemId: string): void {
     const p = this.player;
     if (!p) return;
@@ -1139,7 +1324,7 @@ export class RaidManager {
           );
         },
         onCancel: () => {
-          p.addLootToBackpack('armor_plate', 1);
+          this.refundCancelledUsableItem('armor_plate');
           this.showToast('PLATE SWAP CANCELLED');
         },
       });
@@ -1155,7 +1340,7 @@ export class RaidManager {
           this.showToast(`TRAUMA & BLEED CURED (+${res.healed} HP)`);
         },
         onCancel: () => {
-          p.addLootToBackpack('suture_kit', 1);
+          this.refundCancelledUsableItem('suture_kit');
           this.showToast('SUTURE CANCELLED');
         },
       });
@@ -1171,8 +1356,24 @@ export class RaidManager {
           this.showToast(`+${res.roundsAdded} ROUNDS LOADED (${res.weaponName.toUpperCase()})`);
         },
         onCancel: () => {
-          p.addLootToBackpack('ammo_tin', 1);
+          this.refundCancelledUsableItem('ammo_tin');
           this.showToast('AMMO UNPACK CANCELLED');
+        },
+      });
+    } else if (itemId === 'canned_rations') {
+      p.startAction({
+        kind: 'eat_ration',
+        label: 'CONSUMING RATIONS',
+        duration: 1.5,
+        onComplete: () => {
+          const res = p.applyRationEffect();
+          this.audio.playSfx('heal', 0.8);
+          this.input.haptic('light');
+          this.showToast(`+${res.healed} HP · +${res.staminaRestored} STAMINA // WELL-FED (25s)`);
+        },
+        onCancel: () => {
+          this.refundCancelledUsableItem('canned_rations');
+          this.showToast('RATION CANCELLED');
         },
       });
     }
@@ -1263,6 +1464,9 @@ export class RaidManager {
     this.timeSec += dt;
     this.raidTimeSec += dt;
     this.mapRevealedTimer = Math.max(0, this.mapRevealedTimer - dt);
+    this.stealthAlertCooldown = Math.max(0, this.stealthAlertCooldown - dt);
+    this.sprintAcousticPulseCd = Math.max(0, this.sprintAcousticPulseCd - dt);
+    this.acousticSpikeRadius = Math.max(0, this.acousticSpikeRadius - dt * 68);
     this.hitmarkerTimer = Math.max(0, this.hitmarkerTimer - dt);
     if (this.hitmarkerTimer <= 0) this.hitmarkerKind = 'none';
 
@@ -1291,17 +1495,20 @@ export class RaidManager {
 
     const input = this.input.consumeFrame();
 
-    // Compute nearest Harvester & threat for adaptive framing, cover checks & Aim Assist
+    // Compute nearest Harvester & threat for adaptive framing, cover checks, Aim Assist & patrol-to-combat stance
     let nearestHarv = 999;
     let nearestThreatPos: THREE.Vector3 | null = null;
     let nearestThreatDist = 999;
+    let maxTriPodAlert = 0;
     let anyTripodAlerted = false;
     const aimCandidates: AimAssistCandidate[] = [];
 
     for (let i = 0; i < this.tripods.length; i++) {
       const tp = this.tripods[i];
       if (!tp.alive) continue;
-      if (tp.getPlayerAlertLevel(this.player.pos) >= 0.4) anyTripodAlerted = true;
+      const alertLvl = tp.getPlayerAlertLevel(this.player.pos);
+      if (alertLvl > maxTriPodAlert) maxTriPodAlert = alertLvl;
+      if (alertLvl >= 0.4) anyTripodAlerted = true;
       const d = tp.pos.distanceTo(this.player.pos);
       if (tp.kind === 'harvester' && d < nearestHarv) nearestHarv = d;
       if (d < nearestThreatDist) {
@@ -1314,6 +1521,9 @@ export class RaidManager {
     for (let i = 0; i < this.rivals.length; i++) {
       const r = this.rivals[i];
       if (!r.alive) continue;
+      if (r.isTrackingPlayer()) {
+        maxTriPodAlert = Math.max(maxTriPodAlert, 0.6);
+      }
       const d = r.pos.distanceTo(this.player.pos);
       if (d < nearestThreatDist) {
         nearestThreatDist = d;
@@ -1349,11 +1559,13 @@ export class RaidManager {
             this.audio.playSynthCue('footstep', this.player.isSprinting ? 0.42 : 0.24);
           }
         },
-      }
+      },
+      maxTriPodAlert
     );
 
     // Handle 1.6s KIA death sequence completion cleanly
     if (!this.player.alive) {
+      this.audio.stopHarvesterPresence();
       this.closeLootDrawer();
       this.weather.update(dt, this.timeSec, this.player.pos, this.map.getHeightAt, this.map.colliders, this.sceneRenderer.camera.position);
       this.combatVfx.update(dt, this.map.getHeightAt);
@@ -1370,6 +1582,20 @@ export class RaidManager {
 
     this.tutorialMovedDist += this.player.pos.distanceTo(this.lastPlayerPos);
     this.lastPlayerPos.copy(this.player.pos);
+
+    // Open-street sprinting projects a 58-75m acoustic signature that alerts Stalkers & diverts roaming Harvesters!
+    if (this.player.isSprinting && this.player.isMoving && this.sprintAcousticPulseCd <= 0) {
+      this.sprintAcousticPulseCd = 0.65;
+      const sprintRadius = this.player.underRoof
+        ? Math.round(this.player.noiseLevel * 0.52)
+        : Math.max(58, Math.round(this.player.noiseLevel * 0.85));
+      this.alertNearestHarvesterMacro(
+        this.player.pos,
+        sprintRadius,
+        this.player.underRoof ? 9 : 19,
+        true
+      );
+    }
 
     // 2. AUTO-CLOSE QUICK-LOOT STRIP ON WALK-AWAY / ROLL / FIRE & PROGRESSIVE SEARCH REVEAL
     if (this.openLoot) {
@@ -1407,6 +1633,13 @@ export class RaidManager {
     if (input.reloadPressed) {
       if (this.player.startReload()) {
         this.audio.playSfx('reload', 0.84);
+      } else if (this.player.getActiveSlot().reserve <= 0 && this.player.getActiveSlot().mag < this.player.getActiveWeapon().magSize) {
+        this.audio.playSynthCue('dry_click', 0.65);
+        this.showToast(
+          this.player.getBagItemCount('ammo_tin') > 0
+            ? 'NO RESERVE AMMO — UNPACK AMMO TIN IN PACK [B]!'
+            : 'OUT OF RESERVE AMMO — SCAVENGE OR CRAFT AMMO IN PACK [B]!'
+        );
       }
     }
     if (input.healPressed) {
@@ -1435,7 +1668,16 @@ export class RaidManager {
         () => this.audio.playSynthCue('charge_whine', 0.75),
         () => {
           this.audio.playSynthCue('dry_click', 0.85);
-          this.showToast('MAGAZINE EMPTY — RELOADING');
+          if (this.player!.reloadTimer > 0) {
+            this.audio.playSfx('reload', 0.82);
+            this.showToast('MAGAZINE EMPTY — RELOADING');
+          } else {
+            this.showToast(
+              this.player!.getBagItemCount('ammo_tin') > 0
+                ? 'MAGAZINE EMPTY — UNPACK AMMO TIN OR SWAP WEAPON!'
+                : 'OUT OF AMMO — SCAVENGE OR FIELD-CRAFT AMMO IN PACK [B]!'
+            );
+          }
         }
       );
       if (fire) {
@@ -1453,7 +1695,11 @@ export class RaidManager {
           this.save,
           isTouch,
           (r, killer) => this.handleRivalDeath(r, killer),
-          (tp, killer) => this.handleTriPodDeath(tp, killer)
+          (tp, killer) => this.handleTriPodDeath(tp, killer),
+          (_pos, effRadius) => {
+            const projected = effRadius >= 58 ? Math.min(175, Math.round(effRadius * 1.48)) : Math.round(effRadius);
+            this.acousticSpikeRadius = Math.max(this.acousticSpikeRadius, projected);
+          }
         );
         this.input.haptic(
           fb.killed || fire.def.id === 'xr9'
@@ -1512,7 +1758,7 @@ export class RaidManager {
     };
     const allHumans: HumanTarget[] = [playerTarget, ...this.rivals];
 
-    // Update TriPods (Harvesters & Stalkers)
+    // Update TriPods (Harvesters & Stalkers) — 2005 War of the Worlds Spatial-Filtered Audio & Seismic Dread!
     for (let i = 0; i < this.tripods.length; i++) {
       const tp = this.tripods[i];
       tp.update(
@@ -1526,41 +1772,133 @@ export class RaidManager {
         this.blackoutMode,
         this.combatVfx,
         {
-          onStep: (footPos, isHarv) => {
-            this.audio.playSpatial(
-              'tripod_step',
+          onLegLift: (footPos, isHarv) => {
+            if (!isHarv || !this.player) return;
+            this.audio.playSpatialFiltered(
+              'tripod_leg_lift',
               footPos,
-              this.player!.pos,
-              this.player!.yaw,
-              isHarv ? 1.0 : 0.45,
-              isHarv ? 165 : 58
+              this.player.pos,
+              this.player.yaw,
+              185,
+              0.92,
+              {
+                underRoof: this.player.underRoof,
+                minLowpassHz: 240,
+                distanceCurvePow: 1.25,
+              }
             );
-            const dist = footPos.distanceTo(this.player!.pos);
-            if (isHarv && dist < 74) {
-              this.player!.addShake(Math.max(0, (1 - dist / 74) * 0.26));
-              this.pushAcousticPing(footPos, clamp(1 - dist / 74, 0.25, 1), 'tripod', 0.95);
+          },
+          onStep: (footPos, isHarv) => {
+            if (!this.player) return;
+            if (isHarv) {
+              this.audio.playSpatialFiltered(
+                'tripod_step',
+                footPos,
+                this.player.pos,
+                this.player.yaw,
+                275,
+                1.38,
+                {
+                  underRoof: this.player.underRoof,
+                  minLowpassHz: 145,
+                  distanceCurvePow: 1.18,
+                }
+              );
+            } else {
+              this.audio.playSpatialFiltered(
+                'tripod_step',
+                footPos,
+                this.player.pos,
+                this.player.yaw,
+                115,
+                0.52,
+                {
+                  underRoof: this.player.underRoof,
+                  minLowpassHz: 260,
+                  distanceCurvePow: 1.22,
+                }
+              );
+            }
+
+            const dist = footPos.distanceTo(this.player.pos);
+            if (isHarv) {
+              if (dist < 155) {
+                const trauma = Math.pow(1 - dist / 155, 1.3) * 0.44;
+                this.player.addShake(trauma);
+              }
+              if (dist < 70) {
+                this.input.haptic?.('heavy');
+              }
+              if (this.player.underRoof && dist < 88) {
+                this.audio.playSpatialFiltered(
+                  'tripod_house_rattle',
+                  this.player.pos,
+                  this.player.pos,
+                  this.player.yaw,
+                  95,
+                  Math.pow(1 - dist / 88, 1.25) * 0.9
+                );
+                this.combatVfx?.spawnCeilingDust(this.player.pos, 1 - dist / 95);
+              }
+              if (dist < 155) {
+                this.pushAcousticPing(footPos, clamp(1 - dist / 155, 0.2, 1.0), 'tripod', 1.0);
+              }
+            } else if (dist < 42) {
+              this.pushAcousticPing(footPos, clamp(1 - dist / 42, 0.18, 0.65), 'tripod', 0.7);
             }
           },
           onHorn: (pos, targetsPlayer) => {
-            // Spatial War-Horn carries across 260m of open-world avenues!
-            this.audio.playSpatial('tripod_horn', pos, this.player!.pos, this.player!.yaw, 1.15, 260);
-            const dist = pos.distanceTo(this.player!.pos);
-            if (targetsPlayer || dist < 44) {
-              this.player!.addShake(0.34);
-              this.player!.addSuppression(0.45);
+            if (!this.player) return;
+            // 2005 Contrabass War-Horn carries across 285m of open-world valleys & neighborhoods!
+            this.audio.playSpatialFiltered(
+              'tripod_horn',
+              pos,
+              this.player.pos,
+              this.player.yaw,
+              285,
+              1.45,
+              {
+                underRoof: this.player.underRoof,
+                minLowpassHz: 220,
+                distanceCurvePow: 1.08,
+              }
+            );
+            const dist = pos.distanceTo(this.player.pos);
+            if (targetsPlayer || dist < 52) {
+              this.player.addShake(targetsPlayer ? 0.36 : 0.28);
+              this.player.addSuppression(0.45);
             }
-            if (dist < 220) {
-              this.pushAcousticPing(pos, clamp(1 - dist / 220, 0.25, 1.0), 'tripod', 1.35);
+            if (dist < 250) {
+              this.pushAcousticPing(pos, clamp(1 - dist / 250, 0.22, 1.0), 'tripod', 1.4);
             }
-            if (targetsPlayer || dist < 30) {
+            if (targetsPlayer || dist < 32) {
               this.showRadio('PROXIMITY ALERT', 'HARVESTER WAR-HORN — TAKE HARD ROOF OR LOW COVER!', 4.5, true);
             }
           },
           onBeamStart: (pos, targetsPlayer) => {
-            this.audio.playSpatial('tripod_beam', pos, this.player!.pos, this.player!.yaw, 1.05, 185);
-            if (targetsPlayer || pos.distanceTo(this.player!.pos) < 62) {
+            if (!this.player) return;
+            this.audio.playSpatialFiltered(
+              'tripod_beam',
+              pos,
+              this.player.pos,
+              this.player.yaw,
+              210,
+              1.12,
+              {
+                underRoof: this.player.underRoof,
+                minLowpassHz: 260,
+                distanceCurvePow: 1.15,
+              }
+            );
+            if (targetsPlayer || pos.distanceTo(this.player.pos) < 65) {
               this.pushAcousticPing(pos, 1.0, 'tripod', 1.1);
             }
+          },
+          onBeamProximity: (distToBeam, beamDt) => {
+            if (!this.player || this.player.underRoof) return;
+            const prox = clamp(1 - distToBeam / 8.5, 0, 1);
+            this.player.addSuppression(prox * 0.55 * beamDt);
+            this.player.addShake(prox * 0.24 * beamDt);
           },
           onShriekStart: (pos, targetsPlayer) => {
             const dist = pos.distanceTo(this.player!.pos);
@@ -1584,9 +1922,21 @@ export class RaidManager {
                 nearestH = h;
               }
             }
-            if (nearestH) {
+            if (nearestH && this.player) {
               nearestH.receiveTelemetryRelay(targetPos, target);
-              this.audio.playSpatial('tripod_horn', nearestH.pos, this.player!.pos, this.player!.yaw, 1.1, 260);
+              this.audio.playSpatialFiltered(
+                'tripod_horn',
+                nearestH.pos,
+                this.player.pos,
+                this.player.yaw,
+                285,
+                1.45,
+                {
+                  underRoof: this.player.underRoof,
+                  minLowpassHz: 220,
+                  distanceCurvePow: 1.08,
+                }
+              );
               if (targetsPlayer) {
                 this.showRadio('PROXIMITY ALERT', 'Stalker relayed your sector — Harvester converging!', 4.2, true);
               }
@@ -1617,6 +1967,32 @@ export class RaidManager {
       );
     }
     this.legBatcher?.commit();
+
+    // Update continuous 55 Hz Harvester Presence & Searchlight Hum every active frame!
+    let liveNearestHarvTp: TriPodAI | null = null;
+    let liveNearestHarvDist = 999;
+    for (let i = 0; i < this.tripods.length; i++) {
+      const tp = this.tripods[i];
+      if (!tp.alive || tp.kind !== 'harvester') continue;
+      const d = tp.pos.distanceTo(this.player.pos);
+      if (d < liveNearestHarvDist) {
+        liveNearestHarvDist = d;
+        liveNearestHarvTp = tp;
+      }
+    }
+    if (liveNearestHarvTp) {
+      const dx = liveNearestHarvTp.pos.x - this.player.pos.x;
+      const dz = liveNearestHarvTp.pos.z - this.player.pos.z;
+      const horiz = Math.hypot(dx, dz);
+      const pan =
+        horiz > 0.1
+          ? clamp((dx * Math.cos(this.player.yaw) + dz * -Math.sin(this.player.yaw)) / horiz, -1, 1)
+          : 0;
+      const coneAlignment = liveNearestHarvTp.getSearchlightAlignment(this.player.pos);
+      this.audio.updateHarvesterPresence(liveNearestHarvDist, pan, coneAlignment, this.player.underRoof);
+    } else {
+      this.audio.updateHarvesterPresence(999, 0, 0, this.player.underRoof);
+    }
 
     // Check any rivals incinerated by Harvester Heat-Ray (fixes P0-10 & P1-4!)
     for (let i = 0; i < this.rivals.length; i++) {
@@ -1756,9 +2132,22 @@ export class RaidManager {
 
     // P1-7 fix: Immediately check player death BEFORE ticking extraction completion!
     if (!this.player.alive) {
+      this.audio.stopHarvesterPresence();
       this.callbacks.onHudUpdate(this.getSnapshot());
       return;
     }
+
+    // Check stealth concealment state transition -> fire subtle one-shot 'stealth_alert' on entering SPOTTED!
+    const liveConcealment = this.computeConcealmentState();
+    if (
+      liveConcealment === 'SPOTTED' &&
+      this.prevConcealmentState !== 'SPOTTED' &&
+      this.stealthAlertCooldown <= 0
+    ) {
+      this.stealthAlertCooldown = 2.2;
+      this.audio.playSynthCue('stealth_alert', 0.45);
+    }
+    this.prevConcealmentState = liveConcealment;
 
     // 6. ACTIVE EXTRACTION COUNTDOWN (pauses if out of zone OR hijacked by alive Choir jammer!)
     if (this.activeExtract) {
@@ -2167,7 +2556,10 @@ export class RaidManager {
 
     if (killerFaction === 'player') {
       if (tp.kind === 'harvester') this.kills.harvesters += 1;
-      else this.kills.stalkers += 1;
+      else {
+        this.kills.stalkers += 1;
+        this.evaluateOptionalObjectives();
+      }
     }
 
     if (tp.kind === 'harvester') {
@@ -2202,6 +2594,75 @@ export class RaidManager {
       }
     }
     return best;
+  }
+
+  /** Resolves the contextual `ContainerArchetype` from `crate.containerKind` or logical fallback. */
+  private resolveContainerArchetype(
+    c: ContextualLootContainer,
+    targetKind: 'crate' | 'vault' | 'supply_drop' | 'distress_cache' = 'crate'
+  ): ContainerArchetype {
+    if (c.containerKind && CONTAINER_ARCHETYPE_META[c.containerKind]) {
+      return c.containerKind;
+    }
+    if (targetKind === 'vault' || targetKind === 'supply_drop' || targetKind === 'distress_cache') {
+      return 'drop_team_case';
+    }
+    if (c.id.startsWith('salvage_')) return 'drop_team_case';
+    if (c.id.startsWith('pack_')) {
+      return c.rarity === 'military' ? 'police_locker' : 'civilian_duffel';
+    }
+    const nm = c.name || '';
+    if (c.rarity === 'medical' || /cabinet|med|pharm|first.?aid|triage|clinic/i.test(nm)) {
+      return 'medicine_cabinet';
+    }
+    if (/pantry|ration|kitchen|diner|bodega|grocery|fridge/i.test(nm)) {
+      return 'pantry_rations';
+    }
+    if (/trunk|tailgate|pickup|van|car|ambulance|convoy/i.test(nm)) {
+      return 'vehicle_trunk';
+    }
+    if (/toolbox|workbench|bench|garage|tool|substation/i.test(nm)) {
+      return 'workbench_toolbox';
+    }
+    if (/locker|police|precinct|guard|armory|checkpoint/i.test(nm)) {
+      return 'police_locker';
+    }
+    if (c.isObjective || c.rarity === 'military' || c.rarity === 'objective') {
+      return 'drop_team_case';
+    }
+    return 'civilian_duffel';
+  }
+
+  private formatContextualCratePromptLabel(
+    c: ContextualLootContainer,
+    archetype: ContainerArchetype
+  ): string {
+    if (c.isObjective || c.id.startsWith('pack_') || c.id.startsWith('salvage_')) {
+      return `${c.searched ? 'OPEN' : 'SEARCH'} ${c.name.toUpperCase()}`;
+    }
+    const meta = CONTAINER_ARCHETYPE_META[archetype];
+    const upperLabel = meta.label.toUpperCase();
+    if (c.searched) {
+      return archetype === 'vehicle_trunk' || archetype === 'police_locker'
+        ? `LOOT ${upperLabel}`
+        : `OPEN ${upperLabel}`;
+    }
+    switch (archetype) {
+      case 'medicine_cabinet':
+        return 'SEARCH MEDICINE CABINET';
+      case 'pantry_rations':
+        return 'CHECK PANTRY RATIONS';
+      case 'vehicle_trunk':
+        return 'OPEN VEHICLE TRUNK';
+      case 'workbench_toolbox':
+        return 'SEARCH WORKBENCH TOOLBOX';
+      case 'civilian_duffel':
+        return 'SEARCH CIVILIAN DUFFEL';
+      case 'police_locker':
+        return 'OPEN POLICE LOCKER';
+      case 'drop_team_case':
+        return 'SEARCH DROP-TEAM CASE';
+    }
   }
 
   private computeNearestInteractPrompt(): {
@@ -2336,20 +2797,28 @@ export class RaidManager {
       }
     }
 
-    // 5. Standard Crates & Fallen Packs (skip empty crates — fixes P1-7 prompt shadowing!)
+    // 5. Contextual Containers, Crates & Fallen Packs (skip empty crates — fixes P1-7 prompt shadowing!)
     for (let i = 0; i < this.map.crates.length; i++) {
-      const c = this.map.crates[i];
+      const c = this.map.crates[i] as ContextualLootContainer;
       if (c.items.length === 0) continue;
       const d = pPos.distanceTo(c.pos);
       if (d < 3.4 && d < bestDist) {
         bestDist = d;
         const isPack = c.id.startsWith('pack_');
+        const arch = this.resolveContainerArchetype(c, 'crate');
+        const meta = CONTAINER_ARCHETYPE_META[arch];
+        const searchSec = c.searchDuration ?? meta.searchSec;
+        const noiseDb = c.searchNoiseDb ?? meta.noiseDb;
         bestResult = {
           prompt: {
             kind: isPack ? 'pack' : 'crate',
             id: c.id,
-            label: `${c.searched ? 'OPEN' : 'SEARCH'} ${c.name.toUpperCase()}`,
-            sublabel: c.isObjective ? 'MISSION OBJECTIVE' : `${c.items.length} ITEM(S)`,
+            label: this.formatContextualCratePromptLabel(c, arch),
+            sublabel: c.isObjective
+              ? 'MISSION OBJECTIVE'
+              : c.searched
+              ? `${c.items.length} ITEM(S) · ${meta.label.toUpperCase()}`
+              : `${searchSec.toFixed(1)}s · ${noiseDb} dB · ${c.items.length} ITEM(S)`,
           },
           target: { kind: 'crate', ref: c },
         };
@@ -2401,6 +2870,24 @@ export class RaidManager {
     this.openContainerAnchor.copy(ref.pos);
     this.recordContainerLooted(ref.id);
 
+    const contextualRef = ref as ContextualLootContainer;
+    const archetype =
+      kind === 'vault'
+        ? 'drop_team_case'
+        : this.resolveContainerArchetype(contextualRef, kind);
+    const meta = CONTAINER_ARCHETYPE_META[archetype];
+    const searchSec = (kind !== 'vault' ? contextualRef.searchDuration : undefined) ?? meta.searchSec;
+    const noiseDb = (kind !== 'vault' ? contextualRef.searchNoiseDb : undefined) ?? meta.noiseDb;
+    this.openLootArchetype = archetype;
+    this.openLootNoiseDb = noiseDb;
+
+    if (!this.playerLootedContainersById.has(ref.id) && !ref.id.startsWith('pack_') && !ref.id.startsWith('salvage_')) {
+      this.playerLootedContainersById.set(ref.id, archetype);
+    }
+    if (kind === 'vault') {
+      this.openedVaultIds.add(ref.id);
+    }
+
     if (ref.lidMesh) {
       ref.lidMesh.rotation.x = -1.35; // Hinge crate/vault lid open (#17)
     }
@@ -2410,18 +2897,24 @@ export class RaidManager {
     }
 
     const total = ref.items.length;
-    if (alreadySearched || total <= 1) {
+    if (alreadySearched || total <= 0) {
       this.lootSearchDuration = 0;
       this.lootSearchElapsed = 0;
       this.lootRevealedCount = total;
       if (kind !== 'vault') (ref as LootContainer).searched = true;
     } else {
-      this.lootSearchDuration = Math.min(1.6, total * 0.42);
+      // Progressive contextual search duration (0.9s..1.5s) + 14..24 dB acoustic pulse!
+      this.lootSearchDuration = searchSec;
       this.lootSearchElapsed = 0;
-      this.lootRevealedCount = 1;
-      this.player.noiseLevel = Math.max(this.player.noiseLevel, 22);
+      this.lootRevealedCount = Math.min(total, 1);
+      this.player.noiseLevel = Math.max(this.player.noiseLevel, noiseDb);
+      const pulseRadius = noiseDb * (this.player.underRoof ? 0.52 : 0.85);
+      for (let i = 0; i < this.tripods.length; i++) {
+        this.tripods[i].alertToNoise(ref.pos, pulseRadius, noiseDb >= 22 ? 12 : 7, true, false);
+      }
     }
 
+    this.evaluateOptionalObjectives();
     this.audio.playSfx('loot_open', 0.82);
     // On desktop, release Pointer Lock so player can click Quick-Loot buttons without losing movement!
     this.input.exitPointerLock();
@@ -2473,6 +2966,7 @@ export class RaidManager {
         maxAnchorDist: 4.0,
         onComplete: () => {
           term.hacked = true;
+          this.hackedTerminalIds.add(term.id);
           if (term.screenMat) {
             term.screenMat.emissive.setHex(0x2ef586);
             term.screenMat.emissiveIntensity = 3.2;
@@ -2509,7 +3003,7 @@ export class RaidManager {
             }
           }
 
-          // Reveal ALL TriPods, Locked Vaults, Terminals & Distress Caches across the whole 480m Tactical Map for 60s!
+          // Reveal ALL TriPods, Locked Vaults, Terminals & Distress Caches across the whole Tactical Map for 60s!
           if (term.revealsMap !== false) {
             this.mapRevealedTimer = 60.0;
           }
@@ -2531,6 +3025,7 @@ export class RaidManager {
             lurePos = new THREE.Vector3(farthestNode.x, 0, farthestNode.z);
           }
           this.alertNearestHarvesterMacro(lurePos, 190, 48, false);
+          this.evaluateOptionalObjectives();
 
           this.showRadio(
             'TERMINAL OVERRIDE COMPLETE',
@@ -2548,6 +3043,7 @@ export class RaidManager {
     if (target.kind === 'vault') {
       const vault = target.ref;
       if (!vault.locked) {
+        this.openedVaultIds.add(vault.id);
         this.openContainerDrawer('vault', vault, vault.opened);
         return;
       }
@@ -2565,9 +3061,11 @@ export class RaidManager {
           } else {
             // Loud breach diverts nearest Harvester from across city blocks (175m+ pull!) & alerts Stalkers!
             this.alertNearestHarvesterMacro(vault.pos, 120, 52, true);
+            this.acousticSpikeRadius = Math.max(this.acousticSpikeRadius, 145);
             this.audio.playSynthCue('armor_break', 0.85);
           }
           vault.locked = false;
+          this.openedVaultIds.add(vault.id);
           if (vault.ledMat) vault.ledMat.emissive.setHex(0x2ef586);
           this.input.haptic('medium');
           this.openContainerDrawer('vault', vault, true);
@@ -2610,6 +3108,7 @@ export class RaidManager {
         this.weather?.spawnExtractionBeaconSmoke(ex.pos);
         // Loud extraction siren pulls nearest Harvester across neighborhoods & alerts Stalkers!
         this.alertNearestHarvesterMacro(ex.pos, 145, 50, true);
+        this.acousticSpikeRadius = Math.max(this.acousticSpikeRadius, 155);
         this.showRadio(
           objDone ? 'EXTRACTION WINCH LIVE' : 'EARLY EXFIL LIVE (OBJECTIVE INCOMPLETE)',
           objDone
@@ -2624,15 +3123,178 @@ export class RaidManager {
   }
 
   // ===========================================================================
-  // OBJECTIVES, NEIGHBORHOOD POI DISCOVERY, PROLOGUE TUTORIAL & SNAPSHOT
+  // OBJECTIVES, STEALTH TELEMETRY, NEIGHBORHOOD POI DISCOVERY & SNAPSHOT
   // ===========================================================================
 
   private getItemCount(itemId: string): number {
-    if (!this.player) return 0;
-    let n = 0;
-    for (const s of this.player.backpack) if (s.itemId === itemId) n += s.qty;
-    for (const s of this.player.lockbox) if (s && s.itemId === itemId) n += s.qty;
-    return n;
+    return this.getTotalItemCount(itemId);
+  }
+
+  /** Computes live player ConcealmentState ('HIDDEN' | 'CONCEALED' | 'EXPOSED' | 'SPOTTED'). */
+  private computeConcealmentState(): ConcealmentState {
+    if (!this.player) return 'CONCEALED';
+    const p = this.player;
+
+    let maxPlayerAwareness = 0;
+    for (let i = 0; i < this.tripods.length; i++) {
+      const tp = this.tripods[i];
+      if (!tp.alive) continue;
+      const alertPct = tp.getPlayerAlertLevel(p.pos) * 100;
+      if (tp.isBeamLockingPlayer(p.pos) || alertPct >= 55) {
+        return 'SPOTTED';
+      }
+      if (alertPct > maxPlayerAwareness) {
+        maxPlayerAwareness = alertPct;
+      }
+    }
+    if (maxPlayerAwareness >= 55) {
+      return 'SPOTTED';
+    }
+    for (let i = 0; i < this.rivals.length; i++) {
+      if (this.rivals[i].isTrackingPlayer()) {
+        return 'SPOTTED';
+      }
+    }
+    if (p.lastDamageTakenAge < 2.2) {
+      return 'SPOTTED';
+    }
+
+    // Open-street sprinting, loud gunfire, Thermal Sweep exposure, or elevated TriPod tracking -> EXPOSED
+    if (
+      (p.isSprinting && !p.underRoof) ||
+      p.noiseLevel >= 48 ||
+      p.lastLoudShotAge < 2.2 ||
+      maxPlayerAwareness >= 34 ||
+      (this.thermalSweepActive && !p.underRoof)
+    ) {
+      return 'EXPOSED';
+    }
+
+    // HIDDEN when underRoof or inCover with low harvesterAlert (< 18) and quiet discipline
+    if ((p.underRoof || p.inCover) && maxPlayerAwareness < 18 && !p.isSprinting && p.noiseLevel <= 26) {
+      return 'HIDDEN';
+    }
+
+    // CONCEALED when crouched/quiet or sheltered indoors with moderate caution
+    if (p.isCrouching || p.underRoof || p.inCover) {
+      return 'CONCEALED';
+    }
+
+    // Standing upright in the open street
+    return 'EXPOSED';
+  }
+
+  private computeStealthTelemetry(): {
+    stealthNoisePct: number;
+    stealthHearingRadiusM: number;
+    concealmentState: ConcealmentState;
+    nearestHarvesterDistM: number;
+  } {
+    if (!this.player) {
+      return {
+        stealthNoisePct: 8,
+        stealthHearingRadiusM: 6.8,
+        concealmentState: 'CONCEALED',
+        nearestHarvesterDistM: 999,
+      };
+    }
+    const p = this.player;
+    const stealthNoisePct = Math.round(clamp(p.noiseLevel, 0, 100));
+    const baseHearing = p.noiseLevel * (p.underRoof ? 0.52 : 0.85);
+    const spikeHearing = this.acousticSpikeRadius * (p.underRoof ? 0.65 : 1.0);
+    const stealthHearingRadiusM = Math.round(Math.max(baseHearing, spikeHearing) * 10) / 10;
+
+    let nearestHarv = 999;
+    for (let i = 0; i < this.tripods.length; i++) {
+      const tp = this.tripods[i];
+      if (!tp.alive || tp.kind !== 'harvester') continue;
+      const d = tp.pos.distanceTo(p.pos);
+      if (d < nearestHarv) nearestHarv = d;
+    }
+
+    return {
+      stealthNoisePct,
+      stealthHearingRadiusM,
+      concealmentState: this.computeConcealmentState(),
+      nearestHarvesterDistM: nearestHarv < 998 ? Math.round(nearestHarv) : 999,
+    };
+  }
+
+  /**
+   * Evaluates all 7 `OptionalObjectiveType`s for `chapter.optionalObjectives`, firing a celebratory
+   * chime + `OPTIONAL COMPLETE: +X SC` toast the moment each optional contract completes.
+   */
+  private evaluateOptionalObjectives(preserveExistingToast = false): OptionalObjectiveProgress[] {
+    const defs = this.chapter?.optionalObjectives ?? [];
+    if (defs.length === 0) return [];
+
+    const hackedTerms = Math.max(
+      this.hackedTerminalIds.size,
+      this.map ? this.map.terminals.filter((t) => t.hacked).length : 0
+    );
+    const openedVaults = Math.max(
+      this.openedVaultIds.size,
+      this.map ? this.map.vaults.filter((v) => v.opened).length : 0
+    );
+
+    const out: OptionalObjectiveProgress[] = [];
+    for (let i = 0; i < defs.length; i++) {
+      const def = defs[i];
+      let rawCount = 0;
+      switch (def.type) {
+        case 'loot_containers':
+          rawCount = Math.max(this.playerLootedContainersById.size, this.playerOpenedContainerIds.size);
+          break;
+        case 'loot_archetype':
+          if (def.containerArchetype) {
+            for (const arch of this.playerLootedContainersById.values()) {
+              if (arch === def.containerArchetype) rawCount += 1;
+            }
+          } else {
+            rawCount = this.playerLootedContainersById.size;
+          }
+          break;
+        case 'hack_terminals':
+          rawCount = hackedTerms;
+          break;
+        case 'open_vaults':
+          rawCount = openedVaults;
+          break;
+        case 'discover_pois':
+          rawCount = this.discoveredPoiIds.size;
+          break;
+        case 'kill_stalkers':
+          rawCount = this.kills.stalkers;
+          break;
+        case 'field_craft':
+          rawCount = this.fieldCraftCount;
+          break;
+      }
+
+      const alreadyCompleted = this.completedOptionalIds.has(def.id);
+      const completed = alreadyCompleted || rawCount >= def.targetCount;
+      if (completed && !alreadyCompleted) {
+        this.completedOptionalIds.add(def.id);
+        if (this.active && !this.finished) {
+          this.audio.playSynthCue('kill_chime', 0.68);
+          if (preserveExistingToast && this.statusToast) {
+            this.showToast(`${this.statusToast.text} · OPTIONAL COMPLETE: +${def.bonusScrip} SC`, 3.6);
+          } else {
+            this.showToast(`OPTIONAL COMPLETE: +${def.bonusScrip} SC — ${def.label.toUpperCase()}`, 3.6);
+          }
+        }
+      }
+
+      out.push({
+        id: def.id,
+        label: def.label,
+        current: completed ? def.targetCount : clamp(rawCount, 0, def.targetCount),
+        target: def.targetCount,
+        completed,
+        bonusScrip: def.bonusScrip,
+      });
+    }
+    return out;
   }
 
   private areMainObjectivesDone(): boolean {
@@ -2708,6 +3370,7 @@ export class RaidManager {
         ttl: 4.0,
       };
       this.audio.playSynthCue('kill_chime', 0.46);
+      this.evaluateOptionalObjectives();
     }
   }
 
@@ -3047,7 +3710,7 @@ export class RaidManager {
         secondaryWeaponName: null,
         magAmmo: 15,
         magSize: 15,
-        reserveAmmo: 75,
+        reserveAmmo: 30,
         isReloading: false,
         reloadProgress: 0,
         isAds: false,
@@ -3087,7 +3750,7 @@ export class RaidManager {
         playerY: 0,
         playerZ: 0,
         playerYaw: 0,
-        mapSize: 320,
+        mapSize: 380,
         mapLayout: EMPTY_LAYOUT,
         radarBlips: [],
         worldMarkers: [],
@@ -3113,6 +3776,13 @@ export class RaidManager {
         buildingsLootedCount: 0,
         totalCratesCount: 0,
         openedCratesCount: 0,
+        stealthNoisePct: 8,
+        stealthHearingRadiusM: 6.8,
+        concealmentState: 'CONCEALED',
+        nearestHarvesterDistM: 999,
+        wellFedRemainingSec: 0,
+        optionalObjectives: [],
+        craftableRecipeIds: [],
       };
     }
 
@@ -3121,6 +3791,9 @@ export class RaidManager {
     const activeWep = p.getActiveWeapon();
     const secSlot = p.getSecondarySlot();
     const objSum = this.getObjectiveSummary();
+    const optionalObjectives = this.evaluateOptionalObjectives();
+    const craftableRecipeIds = this.computeCraftableRecipeIds();
+    const stealth = this.computeStealthTelemetry();
 
     let maxAlertLevel = 0;
     let beamLock = false;
@@ -3179,6 +3852,8 @@ export class RaidManager {
             ? clamp(this.lootSearchElapsed / this.lootSearchDuration, 0, 1)
             : 1,
         revealedCount: this.lootRevealedCount,
+        containerKind: this.openLootArchetype,
+        searchNoiseDb: this.openLootNoiseDb,
       };
     }
 
@@ -3298,6 +3973,14 @@ export class RaidManager {
       buildingsLootedCount: this.lootedBuildingIndices.size,
       totalCratesCount: this.initialCrateIds.size,
       openedCratesCount: this.getOpenedCratesCount(),
+
+      stealthNoisePct: stealth.stealthNoisePct,
+      stealthHearingRadiusM: stealth.stealthHearingRadiusM,
+      concealmentState: stealth.concealmentState,
+      nearestHarvesterDistM: stealth.nearestHarvesterDistM,
+      wellFedRemainingSec: p.wellFedTimer > 0 ? Math.ceil(p.wellFedTimer) : 0,
+      optionalObjectives,
+      craftableRecipeIds,
     };
   }
 
@@ -3307,10 +3990,15 @@ export class RaidManager {
 
   private completeRaid(extracted: boolean, customReason?: string): void {
     if (this.finished || !this.chapter || !this.player) return;
+    const optProgress = this.evaluateOptionalObjectives();
+    const optionalObjectivesCompleted = optProgress.filter((o) => o.completed).length;
+    const rawOptionalScrip = optProgress.reduce((sum, o) => sum + (o.completed ? o.bonusScrip : 0), 0);
+
     this.finished = true;
     this.active = false;
     this.input.setActive(false);
     this.input.exitPointerLock();
+    this.audio.stopHarvesterPresence();
     this.audio.setSuppression(0);
     this.audio.setRainActive(false);
     void this.audio.setMusicMood('shelter');
@@ -3318,10 +4006,12 @@ export class RaidManager {
     const objDone = this.areMainObjectivesDone();
     const earlyExfil = extracted && !objDone;
     const mult = this.blackoutMode ? 1.8 : 1.0;
+    const optionalBonusScrip = extracted ? Math.round(rawOptionalScrip * mult) : 0;
 
     let scripEarned = 0;
     if (extracted) {
       scripEarned += Math.round((objDone ? this.chapter.rewardScrip : 150) * mult);
+      scripEarned += optionalBonusScrip;
       scripEarned += this.explorationScripBonus;
       scripEarned +=
         this.kills.harvesters * 450 +
@@ -3348,6 +4038,8 @@ export class RaidManager {
       kills: { ...this.kills },
       logsFound: [...this.logsFound],
       objectiveComplete: objDone,
+      optionalObjectivesCompleted,
+      optionalBonusScrip,
       deathReason: customReason || this.player.deathReason,
     };
 
@@ -3369,6 +4061,12 @@ export class RaidManager {
     this.playerOpenedContainerIds.clear();
     this.lootedBuildingIndices.clear();
     this.containerToBuildingIdx.clear();
+    this.playerLootedContainersById.clear();
+    this.hackedTerminalIds.clear();
+    this.openedVaultIds.clear();
+    this.fieldCraftCount = 0;
+    this.completedOptionalIds.clear();
+    this.acousticSpikeRadius = 0;
     this.distressCache = {
       triggered: false,
       pos: new THREE.Vector3(),
@@ -3421,6 +4119,7 @@ export class RaidManager {
     }
 
     this.sceneRenderer.resetPooledLights();
+    this.audio.stopHarvesterPresence();
     this.audio.setSuppression(0);
     this.audio.setRainActive(false);
   }
@@ -3429,6 +4128,7 @@ export class RaidManager {
     this.finished = true;
     this.input.setActive(false);
     this.input.exitPointerLock();
+    this.audio.stopHarvesterPresence();
     this.cleanupActiveRaid();
   }
 }
