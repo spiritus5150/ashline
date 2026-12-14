@@ -1,10 +1,11 @@
-const CACHE_NAME = 'ashline-v3';
+const CACHE_NAME = 'ashline-v4';
 const CORE_ASSETS = [
   './',
   './index.html',
   './manifest.webmanifest',
   './assets/art/title_keyart.jpg',
   './assets/art/chapter_bunker.jpg',
+  './assets/art/chapter_suburbs.jpg',
   './assets/art/chapter_overpass.jpg',
   './assets/art/chapter_avenue.jpg',
   './assets/art/chapter_depot.jpg',
@@ -13,10 +14,15 @@ const CORE_ASSETS = [
   './assets/icons/apple-touch-icon.png',
   './assets/icons/icon-192.png',
   './assets/icons/icon-512.png',
+  './assets/sfx/tripod_horn.mp3',
+  './assets/sfx/tripod_step.mp3',
+  './assets/sfx/tripod_leg_lift.mp3',
+  './assets/sfx/tripod_house_rattle.mp3',
 ];
 
 const MEDIA_EXT_RE = /\.(glb|gltf|mp3|ogg|wav|jpg|jpeg|png|webp|svg|woff2?)$/i;
 const SHELL_EXT_RE = /\.(html|js|mjs|css|webmanifest|json)$/i;
+const LEGACY_CACHES = new Set(['ashline-v1', 'ashline-v2', 'ashline-v3']);
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -39,7 +45,13 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches
       .keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
+      .then((keys) =>
+        Promise.all(
+          keys
+            .filter((k) => k !== CACHE_NAME || LEGACY_CACHES.has(k))
+            .map((k) => caches.delete(k))
+        )
+      )
       .then(() => self.clients.claim())
   );
 });
