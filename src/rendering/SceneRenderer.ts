@@ -191,11 +191,11 @@ const CHAPTER_ATMOSPHERE: Record<ChapterId, ChapterAtmosphereSpec> = {
     skyHorizon: '#64778a',
     fogColorLow: '#2b3642',
     fogColorHigh: '#586b7d',
-    fogDensityLow: 0.0145,
-    fogDensityHigh: 0.0058,
-    fogHeightScale: 0.14,
+    fogDensityLow: 0.0062,
+    fogDensityHigh: 0.0028,
+    fogHeightScale: 0.135,
     fogBaseHeight: -0.4,
-    fogMaxOpacity: 0.86,
+    fogMaxOpacity: 0.85,
     wetness: 0.92,
     sunColor: 0xd8e4f2,
     sunIntensity: 1.72,
@@ -211,11 +211,11 @@ const CHAPTER_ATMOSPHERE: Record<ChapterId, ChapterAtmosphereSpec> = {
     skyHorizon: '#596d80',
     fogColorLow: '#24313d',
     fogColorHigh: '#4f6274',
-    fogDensityLow: 0.0165,
-    fogDensityHigh: 0.0064,
-    fogHeightScale: 0.15,
+    fogDensityLow: 0.007,
+    fogDensityHigh: 0.0032,
+    fogHeightScale: 0.145,
     fogBaseHeight: -0.35,
-    fogMaxOpacity: 0.88,
+    fogMaxOpacity: 0.87,
     wetness: 0.98,
     sunColor: 0xcfe0f0,
     sunIntensity: 1.62,
@@ -231,11 +231,11 @@ const CHAPTER_ATMOSPHERE: Record<ChapterId, ChapterAtmosphereSpec> = {
     skyHorizon: '#705a4d',
     fogColorLow: '#332924',
     fogColorHigh: '#634f43',
-    fogDensityLow: 0.016,
-    fogDensityHigh: 0.0062,
+    fogDensityLow: 0.0068,
+    fogDensityHigh: 0.0031,
     fogHeightScale: 0.13,
     fogBaseHeight: -0.3,
-    fogMaxOpacity: 0.87,
+    fogMaxOpacity: 0.86,
     wetness: 0.78,
     sunColor: 0xe8d9ca,
     sunIntensity: 1.68,
@@ -251,11 +251,11 @@ const CHAPTER_ATMOSPHERE: Record<ChapterId, ChapterAtmosphereSpec> = {
     skyHorizon: '#674e58',
     fogColorLow: '#2d242e',
     fogColorHigh: '#5b444e',
-    fogDensityLow: 0.017,
-    fogDensityHigh: 0.0068,
+    fogDensityLow: 0.0072,
+    fogDensityHigh: 0.0034,
     fogHeightScale: 0.125,
     fogBaseHeight: -0.6,
-    fogMaxOpacity: 0.88,
+    fogMaxOpacity: 0.87,
     wetness: 0.84,
     sunColor: 0xdcd0da,
     sunIntensity: 1.58,
@@ -271,10 +271,10 @@ const CHAPTER_ATMOSPHERE: Record<ChapterId, ChapterAtmosphereSpec> = {
     skyHorizon: '#7c4030',
     fogColorLow: '#2e1d19',
     fogColorHigh: '#6b3628',
-    fogDensityLow: 0.018,
-    fogDensityHigh: 0.0072,
-    fogHeightScale: 0.11,
-    fogBaseHeight: -4.2,
+    fogDensityLow: 0.0076,
+    fogDensityHigh: 0.0035,
+    fogHeightScale: 0.105,
+    fogBaseHeight: -5.0,
     fogMaxOpacity: 0.88,
     wetness: 0.72,
     sunColor: 0xedd2c2,
@@ -371,11 +371,11 @@ export class SceneRenderer {
 
     this.scene = new THREE.Scene();
     // Standard FogExp2 stays on scene for unpatched translucent particles / CombatVFX / sky blend
-    this.scene.fog = new THREE.FogExp2('#1c242d', 0.0085);
+    this.scene.fog = new THREE.FogExp2('#1c242d', 0.0046);
     this.scene.environmentIntensity = 1.18;
 
     const { w, h } = this.measureViewport();
-    this.camera = new THREE.PerspectiveCamera(62, w / h, 0.22, 420);
+    this.camera = new THREE.PerspectiveCamera(62, w / h, 0.22, 520);
 
     // Dual-layer procedural storm sky dome (toneMapped: true ensures exact sRGB parity with MeshStandardMaterial!)
     this.skyMat = new THREE.ShaderMaterial({
@@ -387,8 +387,9 @@ export class SceneRenderer {
       fog: false,
       toneMapped: true,
     });
-    this.skyDome = new THREE.Mesh(new THREE.SphereGeometry(340, 28, 18), this.skyMat);
+    this.skyDome = new THREE.Mesh(new THREE.SphereGeometry(470, 28, 18), this.skyMat);
     this.skyDome.frustumCulled = false;
+    this.skyDome.renderOrder = -1000;
     this.scene.add(this.skyDome);
 
     // Overcast storm lighting: Hemisphere + Shadow-casting Key + Backlit Rim
@@ -616,8 +617,8 @@ export class SceneRenderer {
     const lowFogCol = blackoutMode ? '#10151d' : spec.fogColorLow;
     const highFogCol = blackoutMode ? '#222b38' : spec.fogColorHigh;
 
-    // Keep Three.js scene.fog aligned for unpatched particle/VFX materials
-    this.scene.fog = new THREE.FogExp2(lowFogCol, chapter.fogDensity * 0.72 * fogMult);
+    // Keep Three.js scene.fog aligned for unpatched particle/VFX materials across 180-280m sightlines
+    this.scene.fog = new THREE.FogExp2(lowFogCol, chapter.fogDensity * 0.48 * fogMult);
 
     this.skyMat.uniforms.uTopColor.value.set(blackoutMode ? '#0e141d' : spec.skyTop);
     this.skyMat.uniforms.uHorizonColor.value.set(blackoutMode ? '#273242' : spec.skyHorizon);

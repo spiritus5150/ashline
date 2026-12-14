@@ -3693,10 +3693,822 @@ def build_tripod_leg_segment():
 
 
 # ==============================================================================
+# 7. OPEN-WORLD NEIGHBORHOOD ARCHITECTURE & STREET LANDMARKS (6 NEW ASSETS)
+#    All coordinates authored directly in glTF Y-up space via _gltf_box/_gltf_strut
+#    (glTF (gx, gy, gz) <-> Blender (gx, -gz, gy)) for pixel-exact collider parity!
+# ==============================================================================
+
+def _gltf_box(
+    bm: bmesh.types.BMesh,
+    x0: float, x1: float,
+    y0: float, y1: float,
+    z0: float, z1: float,
+    rot=(0.0, 0.0, 0.0),
+    bevel: float = 0.0,
+    mat_idx: int = 0,
+):
+    """Create a box from exact glTF (X, Y-up, Z) bounds [x0..x1] x [y0..y1] x [z0..z1]."""
+    cx = (x0 + x1) * 0.5
+    cy = -(z0 + z1) * 0.5
+    cz = (y0 + y1) * 0.5
+    return add_box_bm(
+        bm,
+        size=(abs(x1 - x0), abs(z1 - z0), abs(y1 - y0)),
+        loc=(cx, cy, cz),
+        rot=rot,
+        bevel=bevel,
+        mat_idx=mat_idx,
+    )
+
+
+def _gltf_cyl(
+    bm: bmesh.types.BMesh,
+    r1: float,
+    r2: float,
+    depth: float,
+    gx: float,
+    gy: float,
+    gz: float,
+    segs: int = 8,
+    rot=(0.0, 0.0, 0.0),
+    cap: bool = True,
+    mat_idx: int = 0,
+):
+    """Create a cylinder centered at glTF (gx, gy, gz)."""
+    return add_cylinder_bm(
+        bm, r1, r2, depth, segs=segs, loc=(gx, -gz, gy), rot=rot, cap=cap, mat_idx=mat_idx
+    )
+
+
+def _gltf_strut(
+    bm: bmesh.types.BMesh,
+    p0: tuple[float, float, float],
+    p1: tuple[float, float, float],
+    w: float,
+    d: float,
+    mat_idx: int = 0,
+):
+    """Connect two glTF 3D points with a rectangular steel strut/rafter."""
+    bp0 = Vector((p0[0], -p0[2], p0[1]))
+    bp1 = Vector((p1[0], -p1[2], p1[1]))
+    diff = bp1 - bp0
+    length = diff.length
+    if length < 1e-5:
+        return []
+    mid = (bp0 + bp1) * 0.5
+    rot = diff.normalized().to_track_quat("Z", "Y").to_euler("XYZ")
+    return add_box_bm(bm, size=(w, d, length), loc=mid, rot=rot, mat_idx=mat_idx)
+
+
+def _gltf_recess(x0: float, x1: float, y0: float, y1: float, z0: float, z1: float, fac: float):
+    """Convert a glTF (X, Y-up, Z) recess AO box to Blender (X, Y, Z-up) recess_zones format."""
+    return (x0, x1, -z1, -z0, y0, y1, fac)
+
+
+# ------------------------------------------------------------------------------
+# E1. BUILDING HOUSE ENTERABLE (~10.6m W(X) x 7.6m H(Y) x 9.6m D(Z), 800-1,400 tris)
+#     Two-story ruined suburban/residential townhouse:
+#     - Flush ground floor & porch (y=0..0.10m)
+#     - Wide front porch doorway on +Z (x in [-1.40, +1.40], 2.80m W x 2.80m H)
+#     - Rear backyard exit on -Z (x in [-1.30, +1.30], 2.60m W x 2.75m H)
+#     - Interior kitchen counter/half-wall low cover (y=0.10..1.10m)
+#     - Solid ground ceiling slab at y=3.35..3.72m (blocksOverhead shelter!)
+#     - Storm-damaged pitched corrugated gable roof + exterior brick chimney
+# ------------------------------------------------------------------------------
+def build_building_house_enterable():
+    clear_scene(arch=True)
+    recess = [
+        _gltf_recess(-4.45, 4.45, 0.0, 3.45, -4.25, 2.85, 0.74),
+        _gltf_recess(-4.80, 4.80, 0.0, 3.30, 3.15, 4.80, 0.84),
+    ]
+
+    # --- 1. Structural Concrete: foundation, flush floor/porch, ceiling slab, columns, counter, trim ---
+    bm_c = bmesh.new()
+    # Flush ground floor slab & front porch deck (threshold = 0.10m <= 0.15m!)
+    _gltf_box(bm_c, -4.80, 4.80, 0.00, 0.10, -4.60, 4.80)
+    # Flush rear backyard stoop threshold
+    _gltf_box(bm_c, -1.65, 1.65, 0.00, 0.08, -4.80, -4.60)
+    # Foundation plinth skirt on exterior walls (y=0.10..0.48, side skirts butt cleanly between front/rear!)
+    _gltf_box(bm_c, -4.86, -1.40, 0.10, 0.48, 2.74, 3.26)
+    _gltf_box(bm_c, 1.40, 4.86, 0.10, 0.48, 2.74, 3.26)
+    _gltf_box(bm_c, -4.86, -1.30, 0.10, 0.48, -4.66, -4.14)
+    _gltf_box(bm_c, 1.30, 4.86, 0.10, 0.48, -4.66, -4.14)
+    _gltf_box(bm_c, -4.86, -4.34, 0.10, 0.48, -4.14, 2.74)
+    _gltf_box(bm_c, 4.34, 4.86, 0.10, 0.48, -4.14, 2.74)
+
+    # Solid Ground Ceiling / 2nd-Floor Slab at y = 3.35..3.72m (airtight TriPod overhead shelter!)
+    _gltf_box(bm_c, -4.96, 4.96, 3.35, 3.72, -4.74, 3.34)
+    # 4 Front Porch Support Posts (x = +/-4.55, +/-1.65 -> 3.02m clear front porch opening!)
+    for px in (-4.55, -1.65, 1.65, 4.55):
+        _gltf_box(bm_c, px - 0.15, px + 0.15, 0.10, 3.12, 4.47, 4.77)
+    # Front porch header beam (sits cleanly atop porch posts at y=3.12..3.38)
+    _gltf_box(bm_c, -4.84, 4.84, 3.12, 3.38, 4.46, 4.78)
+
+    # Interior Dividing Half-Wall / Kitchen Counter (low cover height = 1.10m!)
+    _gltf_box(bm_c, 0.60, 4.35, 0.10, 1.02, -1.38, -0.78)
+    _gltf_box(bm_c, 0.56, 4.35, 1.02, 1.10, -1.44, -0.72)  # countertop lip
+    _gltf_box(bm_c, 0.60, 1.25, 0.10, 1.10, -2.45, -1.44)  # L-return breakfast bar
+
+    # Doorway stone lintels & ground-floor window sills/lintels
+    _gltf_box(bm_c, -1.55, 1.55, 2.90, 3.10, 2.70, 3.28)
+    _gltf_box(bm_c, -1.45, 1.45, 2.85, 3.05, -4.68, -4.10)
+    for wx in (-3.05, 3.05):
+        _gltf_box(bm_c, wx - 0.96, wx + 0.96, 0.92, 1.04, 3.14, 3.34)
+        _gltf_box(bm_c, wx - 0.96, wx + 0.96, 2.54, 2.68, 3.14, 3.30)
+    # 2nd-story window sills & lintels (front +Z and rear -Z)
+    for wx in (-2.85, 0.0, 2.85):
+        _gltf_box(bm_c, wx - 0.82, wx + 0.82, 4.12, 4.24, 3.16, 3.34)
+        _gltf_box(bm_c, wx - 0.82, wx + 0.82, 5.36, 5.48, 3.16, 3.30)
+        _gltf_box(bm_c, wx - 0.82, wx + 0.82, 4.12, 4.24, -4.74, -4.56)
+        _gltf_box(bm_c, wx - 0.82, wx + 0.82, 5.36, 5.48, -4.74, -4.56)
+    # Chimney coping cap (y=7.36..7.48) topped by twin flue pots reaching exact H_y = 7.60m
+    _gltf_box(bm_c, 4.62, 5.30, 7.34, 7.48, -1.78, -0.32)
+
+    new_mesh_obj("House_Concrete", bm_c, "pbr_concrete", smooth=False, uv_scale=0.28, recess_zones=recess)
+
+    # --- 2. Brick Ruin Walls (ground walls with wide openings + 2nd floor piers + chimney + gables) ---
+    bm_b = bmesh.new()
+    # Ground Front Wall (+Z: z in [+2.75, +3.20]) — Open Doorway x in [-1.40, +1.40], y in [0.10, 2.90]
+    _gltf_box(bm_b, -4.80, -3.95, 0.48, 3.35, 2.75, 3.20)
+    _gltf_box(bm_b, -3.95, -2.15, 0.48, 0.98, 2.75, 3.20)  # left window sill wall
+    _gltf_box(bm_b, -3.95, -2.15, 2.56, 3.35, 2.75, 3.20)  # left window header
+    _gltf_box(bm_b, -2.15, -1.40, 0.48, 3.35, 2.75, 3.20)
+    _gltf_box(bm_b, -1.40, 1.40, 3.10, 3.35, 2.75, 3.20)   # front doorway brick header above concrete lintel
+    _gltf_box(bm_b, 1.40, 2.15, 0.48, 3.35, 2.75, 3.20)
+    _gltf_box(bm_b, 2.15, 3.95, 0.48, 0.98, 2.75, 3.20)    # right window sill wall
+    _gltf_box(bm_b, 2.15, 3.95, 2.56, 3.35, 2.75, 3.20)    # right window header
+    _gltf_box(bm_b, 3.95, 4.80, 0.48, 3.35, 2.75, 3.20)
+
+    # Ground Rear Wall (-Z: z in [-4.60, -4.15]) — Open Backyard Exit x in [-1.30, +1.30], y in [0.10, 2.85]
+    _gltf_box(bm_b, -4.80, -1.30, 0.48, 3.35, -4.60, -4.15)
+    _gltf_box(bm_b, 1.30, 4.80, 0.48, 3.35, -4.60, -4.15)
+    _gltf_box(bm_b, -1.30, 1.30, 3.05, 3.35, -4.60, -4.15)
+
+    # Ground Side Walls (-X & +X solid, strictly between front & rear walls z in [-4.15, +2.75]!)
+    _gltf_box(bm_b, -4.80, -4.35, 0.48, 3.35, -4.15, 2.75)
+    _gltf_box(bm_b, 4.35, 4.80, 0.48, 3.35, -4.15, 2.75)
+
+    # Exterior Stepped Brick Chimney on +X wall (proud at x in [+4.80, +5.26], y up to 7.34m)
+    _gltf_box(bm_b, 4.80, 5.26, 0.10, 4.95, -1.72, -0.38)
+    _gltf_box(bm_b, 4.80, 5.20, 4.95, 7.34, -1.62, -0.48)
+
+    # Upper 2nd Story Brick Walls (y in [3.72, 5.60]) with 3 recessed front/rear window bays
+    for z0, z1 in ((2.75, 3.20), (-4.60, -4.15)):
+        _gltf_box(bm_b, -4.80, 4.80, 3.72, 4.20, z0, z1)   # lower spandrel
+        _gltf_box(bm_b, -4.80, 4.80, 5.38, 5.60, z0, z1)   # upper spandrel
+        for x0, x1 in ((-4.80, -3.60), (-2.10, -0.75), (0.75, 2.10), (3.60, 4.80)):
+            _gltf_box(bm_b, x0, x1, 4.20, 5.38, z0, z1)
+    # Upper Side Walls (-X & +X, strictly between front/rear z in [-4.15, +2.75] — zero corner z-fighting!)
+    for x0, x1 in ((-4.80, -4.35), (4.35, 4.80)):
+        _gltf_box(bm_b, x0, x1, 3.72, 4.20, -4.15, 2.75)
+        _gltf_box(bm_b, x0, x1, 5.38, 5.60, -4.15, 2.75)
+        for z0, z1 in ((-4.15, -3.20), (-1.65, 0.15), (1.70, 2.75)):
+            _gltf_box(bm_b, x0, x1, 4.20, 5.38, z0, z1)
+
+    # Triangular Brick Gable End Walls on -X and +X (Blender Y = -glTF Z: -3.20 to +4.60, ridge at Y=+0.70)
+    gable_prof = [(-3.20, 5.60), (4.60, 5.60), (0.70, 7.22)]
+    add_prism_bm(bm_b, gable_prof, 0.44, axis="X", loc=(-4.58, 0.0, 0.0))
+    add_prism_bm(bm_b, gable_prof, 0.44, axis="X", loc=(4.58, 0.0, 0.0))
+
+    new_mesh_obj("House_Brick", bm_b, "pbr_brick_ruin", smooth=False, uv_scale=0.30, recess_zones=recess)
+
+    # --- 3. Recessed Upper Window Facade Core (opaque dark broken/boarded window panes) ---
+    bm_w = bmesh.new()
+    _gltf_box(bm_w, -4.28, 4.28, 3.82, 5.56, -4.08, 2.68)
+    new_mesh_obj("House_Windows", bm_w, "pbr_window_facade", smooth=False, ground_ao=False, uv_scale=0.32, tint=(0.86, 0.89, 0.92))
+
+    # --- 4. Pitched Storm-Damaged Corrugated Gable Roof + Front Porch Awning ---
+    bm_cor = bmesh.new()
+    # Ridge along X at glTF Z=-0.70 (Blender Y=+0.70), Y=7.28; eaves at Z=-4.80 and Z=+3.40, Y=5.55
+    half_span = 4.10
+    rise = 1.73
+    slope_len = math.hypot(half_span, rise)
+    slope_ang = math.atan2(rise, half_span)
+    mid_y = (5.55 + 7.28) * 0.5
+
+    # Rear (-Z, Blender +Y) slope: intact 2-panel corrugated sheets spanning x in [-5.25, +5.25] (non-overlapping!)
+    add_box_bm(bm_cor, size=(5.40, slope_len, 0.14), loc=(-2.55, 2.75, mid_y), rot=(-slope_ang, 0.0, 0.0))
+    add_box_bm(bm_cor, size=(5.10, slope_len, 0.14), loc=(2.70, 2.75, mid_y + 0.03), rot=(-slope_ang + 0.02, 0.0, 0.0))
+
+    # Front (+Z, Blender -Y) slope: intact right/center (x in [-1.65, +5.25]), storm-torn hole on upper-left!
+    add_box_bm(bm_cor, size=(6.90, slope_len, 0.14), loc=(1.80, -1.35, mid_y), rot=(slope_ang, 0.0, 0.0))
+    # Lower-left surviving front roof panel (x in [-4.40, -1.65], cleanly abutting -X rake strip!)
+    add_box_bm(bm_cor, size=(2.75, slope_len * 0.50, 0.14), loc=(-3.025, -2.35, 5.98), rot=(slope_ang, 0.0, 0.0))
+    # Narrow surviving edge strip along -X rake (x in [-5.25, -4.40])
+    add_box_bm(bm_cor, size=(0.85, slope_len, 0.14), loc=(-4.825, -1.35, mid_y), rot=(slope_ang, 0.0, 0.0))
+
+    # Front Porch Lean-To Corrugated Roof (glTF Z = +3.18..+4.80, Y = 3.68 -> 3.24)
+    p_len = math.hypot(1.64, 0.44)
+    p_ang = math.atan2(0.44, 1.64)
+    add_box_bm(bm_cor, size=(10.10, p_len, 0.12), loc=(0.0, -3.98, 3.46), rot=(p_ang, 0.0, 0.0))
+
+    new_mesh_obj("House_Corrugated", bm_cor, "pbr_corrugated", smooth=False, uv_scale=0.30, recess_zones=recess)
+
+    # --- 5. Rusted Metal: Porch Railings, Boarded Shutters, Exposed Rafters, Gutters & Flue Pots ---
+    bm_m = bmesh.new()
+    # Flanking Front Porch Railings ONLY (leaves x in [-1.65, +1.65] 100% open for entry!)
+    for x0, x1 in ((-4.40, -1.80), (1.80, 4.40)):
+        _gltf_box(bm_m, x0, x1, 0.92, 0.98, 4.58, 4.66)
+        _gltf_box(bm_m, x0, x1, 0.48, 0.53, 4.59, 4.65)
+        bx = (x0 + x1) * 0.5
+        _gltf_box(bm_m, bx - 0.03, bx + 0.03, 0.10, 0.92, 4.59, 4.65)
+    # Side porch rails at x = +/-4.55
+    for sx in (-4.55, 4.55):
+        _gltf_box(bm_m, sx - 0.04, sx + 0.04, 0.92, 0.98, 3.26, 4.47)
+        _gltf_box(bm_m, sx - 0.03, sx + 0.03, 0.48, 0.53, 3.26, 4.47)
+
+    # Ground front window details: shattered mullions on left (-3.05), angled barricade boards on right (+3.05)
+    for mx in (-3.50, -2.60):
+        _gltf_box(bm_m, mx - 0.03, mx + 0.03, 1.00, 2.56, 2.94, 3.00)
+    _gltf_box(bm_m, 2.08, 4.02, 1.32, 1.54, 3.20, 3.28, rot=(0.0, 0.08, 0.0))
+    _gltf_box(bm_m, 2.08, 4.02, 1.88, 2.10, 3.20, 3.28, rot=(0.0, -0.06, 0.0))
+    # Boarded upper window planks on 2 upper front windows
+    _gltf_box(bm_m, -3.65, -2.05, 4.52, 4.74, 3.20, 3.28, rot=(0.0, -0.09, 0.0))
+    _gltf_box(bm_m, 2.05, 3.65, 4.82, 5.04, 3.20, 3.28, rot=(0.0, 0.07, 0.0))
+
+    # Exposed Steel/Timber Roof Rafters & Ridge Beam visible through storm-torn roof hole!
+    _gltf_box(bm_m, -5.20, 5.20, 7.18, 7.36, -0.82, -0.58)  # ridge beam cap
+    for rx in (-4.10, -3.30, -2.50, -1.75):
+        _gltf_strut(bm_m, (rx, 7.22, -0.70), (rx, 5.60, 3.28), 0.11, 0.15)
+    # Purlins across the torn roof hole (inset 2cm from corrugated edges)
+    _gltf_box(bm_m, -4.38, -1.67, 6.62, 6.72, 0.50, 0.62)
+    _gltf_box(bm_m, -4.38, -1.67, 6.14, 6.24, 1.72, 1.84)
+
+    # Front eaves gutter + downspout on -X/+Z corner + twin chimney flue pots (reaching 7.60m!)
+    _gltf_box(bm_m, -5.05, 5.05, 3.16, 3.28, 4.76, 4.84)
+    _gltf_cyl(bm_m, 0.055, 0.055, 3.10, -4.74, 1.65, 4.72, segs=6)
+    _gltf_cyl(bm_m, 0.09, 0.08, 0.16, 4.96, 7.52, -1.32, segs=6)
+    _gltf_cyl(bm_m, 0.09, 0.08, 0.16, 4.96, 7.52, -0.78, segs=6)
+
+    new_mesh_obj("House_Metal", bm_m, "pbr_rusted_metal", smooth=False, uv_scale=0.34, recess_zones=recess)
+    export_glb("building_house_enterable.glb")
+
+
+# ------------------------------------------------------------------------------
+# E2. BUILDING CLINIC ENTERABLE (~13.8m W(X) x 8.6m H(Y) x 11.2m D(Z), 1,000-1,600 tris)
+#     Ruined neighborhood medical clinic / pharmacy:
+#     - Shattered double-glass lobby entrance on +Z (x in [-1.90, +1.90], 3.80m W x 3.14m H)
+#     - Side ambulance bay doorway on -X (z in [-1.40, +1.40], 2.80m W x 3.14m H)
+#     - Interior reception desk (1.12m low cover) + 2 rear exam bay partitions (>=2.7m clearances)
+#     - Solid ground ceiling slab at y=3.55..4.02m (blocksOverhead shelter!)
+#     - Glowing pbr_emissive_emerald clinic cross sign above entrance + rooftop AC chillers
+# ------------------------------------------------------------------------------
+def build_building_clinic_enterable():
+    clear_scene(arch=True)
+    recess = [_gltf_recess(-5.95, 5.95, 0.0, 3.60, -4.55, 4.55, 0.74)]
+
+    # --- 1. Modernist Civic Concrete Shell, Slabs, Canopies, Reception & Exam Partitions ---
+    bm_c = bmesh.new()
+    # Flush ground floor slab & entry aprons (non-overlapping at Z=+5.00 and X=-6.40!)
+    _gltf_box(bm_c, -6.40, 6.40, 0.00, 0.08, -5.00, 5.00)
+    _gltf_box(bm_c, -2.50, 2.50, 0.00, 0.06, 5.00, 5.80)
+    _gltf_box(bm_c, -6.90, -6.40, 0.00, 0.06, -1.80, 1.80)
+
+    # Solid Ground Ceiling Slab at y = 3.55..4.02m (solid overhead TriPod shelter!)
+    _gltf_box(bm_c, -6.62, 6.62, 3.55, 4.02, -5.18, 5.18)
+
+    # Front Ground Wall (+Z: z in [+4.50, +5.00]) — 3.80m Lobby Entrance x in [-1.90, +1.90]
+    # Piers stop cleanly at y=3.22 under continuous header lintel y=3.22..3.55 (zero coplanar overlap!)
+    _gltf_box(bm_c, -6.40, -5.60, 0.08, 3.22, 4.50, 5.00)  # corner pier L
+    _gltf_box(bm_c, 5.60, 6.40, 0.08, 3.22, 4.50, 5.00)    # corner pier R
+    _gltf_box(bm_c, -2.50, -1.90, 0.08, 3.22, 4.50, 5.00)  # lobby jamb L
+    _gltf_box(bm_c, 1.90, 2.50, 0.08, 3.22, 4.50, 5.00)    # lobby jamb R
+    _gltf_box(bm_c, -5.60, -2.50, 0.08, 1.02, 4.50, 5.00)  # shattered lobby display kick-wall L
+    _gltf_box(bm_c, 2.50, 5.60, 0.08, 1.02, 4.50, 5.00)    # shattered lobby display kick-wall R
+    _gltf_box(bm_c, -6.40, 6.40, 3.22, 3.55, 4.50, 5.00)   # front header lintel
+
+    # Left Ground Wall (-X: x in [-6.40, -5.90], z in [-4.50, +4.50] strictly between front/rear!)
+    _gltf_box(bm_c, -6.40, -5.90, 0.08, 3.55, -4.50, -1.40)
+    _gltf_box(bm_c, -6.40, -5.90, 0.08, 3.55, 1.40, 4.50)
+    _gltf_box(bm_c, -6.40, -5.90, 3.22, 3.55, -1.40, 1.40)  # ambulance bay lintel (2.80m W x 3.14m H!)
+
+    # Rear Ground Wall (-Z: z in [-5.00, -4.50]) solid full width
+    _gltf_box(bm_c, -6.40, 6.40, 0.08, 3.55, -5.00, -4.50)
+
+    # Right Ground Wall (+X: x in [+5.90, +6.40], z in [-4.50, +4.50] strictly between front/rear!)
+    _gltf_box(bm_c, 5.90, 6.40, 0.08, 2.05, -4.50, 4.50)
+    _gltf_box(bm_c, 5.90, 6.40, 3.12, 3.55, -4.50, 4.50)
+    for z0, z1 in ((-4.50, -3.50), (-0.65, 0.65), (3.50, 4.50)):
+        _gltf_box(bm_c, 5.90, 6.40, 2.05, 3.12, z0, z1)
+
+    # Interior Reception Desk (1.12m low cover, >= 2.70m walkable clearances on all sides!)
+    _gltf_box(bm_c, -1.60, 1.60, 0.08, 1.04, 0.22, 0.88)
+    _gltf_box(bm_c, -1.65, 1.65, 1.04, 1.12, 0.18, 0.92)   # desk lip
+    _gltf_box(bm_c, 0.95, 1.60, 0.08, 1.12, -0.40, 0.18)   # right L-return wing
+
+    # 2 Interior Exam Bay Partitions / Pillars (clearances >= 2.70m to walls & reception desk!)
+    _gltf_box(bm_c, -3.20, -2.50, 0.08, 3.55, -4.50, -3.10)
+    _gltf_box(bm_c, 2.50, 3.20, 0.08, 3.55, -4.50, -3.10)
+
+    # Cantilevered +Z Lobby Canopy & -X Ambulance Bay Overhang (butt cleanly to ceiling slab!)
+    _gltf_box(bm_c, -3.70, 3.70, 3.42, 3.84, 5.18, 6.00)
+    _gltf_box(bm_c, -6.90, -6.62, 3.42, 3.84, -2.40, 2.40)
+
+    # 2nd Floor Clinical Wing (y = 4.02..7.18m): horizontal ribbon spandrels (non-overlapping corners!)
+    for z0, z1 in ((4.50, 5.00), (-5.00, -4.50)):
+        _gltf_box(bm_c, -6.40, 6.40, 4.02, 4.86, z0, z1)
+        _gltf_box(bm_c, -6.40, 6.40, 6.46, 7.18, z0, z1)
+    for x0, x1 in ((-6.40, -5.90), (5.90, 6.40)):
+        _gltf_box(bm_c, x0, x1, 4.02, 4.86, -4.50, 4.50)
+        _gltf_box(bm_c, x0, x1, 6.46, 7.18, -4.50, 4.50)
+    # Corner piers & modernist vertical sun-shade pilasters (y=4.86..6.46 strictly between spandrels!)
+    for px in (-6.18, -3.85, -1.65, 1.65, 3.85, 6.18):
+        w = 0.56 if abs(px) > 5.5 else 0.36
+        _gltf_box(bm_c, px - w * 0.5, px + w * 0.5, 4.86, 6.46, 4.52, 5.14)
+        _gltf_box(bm_c, px - w * 0.5, px + w * 0.5, 4.86, 6.46, -5.12, -4.52)
+    for pz in (-2.40, 0.0, 2.40):
+        _gltf_box(bm_c, -6.54, -5.92, 4.86, 6.46, pz - 0.18, pz + 0.18)
+        _gltf_box(bm_c, 5.92, 6.54, 4.86, 6.46, pz - 0.18, pz + 0.18)
+
+    # Roof Slab + Architectural +X Cornice Fin (spans exact X in [-6.90, +6.90] = 13.80m!)
+    _gltf_box(bm_c, -6.68, 6.90, 7.18, 7.56, -5.20, 5.22)
+    # Rooftop Parapet Walls (non-overlapping corners + blasted -X/+Z corner + elevated clinic bulkhead!)
+    _gltf_box(bm_c, -2.50, 2.50, 7.56, 8.42, 4.66, 5.08)   # elevated central clinic sign parapet
+    _gltf_box(bm_c, 2.50, 6.45, 7.56, 7.98, 4.66, 5.05)
+    _gltf_box(bm_c, -6.45, 6.45, 7.56, 7.98, -5.05, -4.66)
+    _gltf_box(bm_c, -6.45, -6.04, 7.56, 7.98, -4.66, 1.90)  # stops short at blasted -X/+Z corner!
+    _gltf_box(bm_c, 6.04, 6.45, 7.56, 7.98, -4.66, 4.66)
+
+    new_mesh_obj("Clinic_Concrete", bm_c, "pbr_concrete", smooth=False, uv_scale=0.28, recess_zones=recess)
+
+    # --- 2. Recessed Clinic Window Facade (2nd floor ribbon windows + +X high clinic strip) ---
+    bm_w = bmesh.new()
+    _gltf_box(bm_w, -5.92, 5.92, 4.88, 6.44, -4.52, 4.52)
+    _gltf_box(bm_w, 5.98, 6.16, 2.07, 3.10, -3.50, 3.50)
+    new_mesh_obj("Clinic_Windows", bm_w, "pbr_window_facade", smooth=False, ground_ao=False, uv_scale=0.30, tint=(0.82, 0.88, 0.92))
+
+    # --- 3. Dark Alloy: Clinic Cross Lightbox, Corner Blade Sign, Reception Terminal & HVAC Grilles ---
+    bm_d = bmesh.new()
+    # Main medical cross lightbox backing above +Z entrance (tilted gently for weathered look)
+    _gltf_box(bm_d, -1.18, 1.18, 6.18, 8.30, 5.10, 5.30, rot=(0.0, 0.035, 0.0))
+    # Corner projecting vertical pharmacy blade sign housing on -X/+Z
+    _gltf_box(bm_d, -6.88, -6.46, 4.52, 6.72, 4.55, 4.82)
+    # Reception desk terminal monitor silhouette (within desk footprint)
+    _gltf_box(bm_d, -0.55, 0.15, 1.12, 1.48, 0.42, 0.56)
+    # Rooftop AC louver caps
+    _gltf_box(bm_d, -3.20, -1.20, 8.42, 8.54, -2.50, -0.70)
+    _gltf_box(bm_d, 1.30, 3.10, 8.30, 8.40, -1.90, -0.30)
+    new_mesh_obj("Clinic_DarkAlloy", bm_d, "pbr_dark_alloy", smooth=False, uv_scale=0.35)
+
+    # --- 4. Rusted Metal: Shattered Lobby Mullions, Ambulance Hood/Bollards, Rooftop AC & Rebar ---
+    bm_m = bmesh.new()
+    # Shattered front lobby glass mullions & transom bar
+    for mx in (-4.60, -3.50, 3.50, 4.60):
+        _gltf_box(bm_m, mx - 0.04, mx + 0.04, 1.02, 3.22, 4.72, 4.80)
+    _gltf_box(bm_m, -1.90, 1.90, 3.14, 3.22, 4.70, 4.82)
+    # Ambulance bay roll-up shutter hood & protective crash bollards (clear of 2.8m x 3.14m opening!)
+    _gltf_cyl(bm_m, 0.22, 0.22, 3.10, -6.54, 3.46, 0.0, segs=8, rot=(math.pi * 0.5, 0.0, 0.0))
+    for bz in (-1.78, 1.78):
+        _gltf_cyl(bm_m, 0.11, 0.11, 0.90, -6.72, 0.45, bz, segs=8)
+    # Rooftop HVAC AC Chiller Units & Ducting (peaking at exact H_y = 8.60m!)
+    _gltf_box(bm_m, -3.35, -1.05, 7.56, 8.42, -2.65, -0.55)
+    _gltf_box(bm_m, 1.15, 3.25, 7.56, 8.30, -2.05, -0.15)
+    _gltf_cyl(bm_m, 0.34, 0.34, 0.36, -2.20, 8.42, -1.60, segs=8)  # fan cowl reaches 8.60m!
+    _gltf_box(bm_m, -1.05, 1.15, 7.64, 8.02, -1.70, -1.25)        # connecting HVAC duct
+    _gltf_cyl(bm_m, 0.14, 0.14, 0.95, 3.95, 8.04, -3.10, segs=8)  # medical exhaust stack
+    # Rebar cluster protruding from blasted -X/+Z parapet corner
+    _add_rebar_cluster(
+        bm_m,
+        [(-6.22, -2.10, 7.80), (-5.50, -4.85, 7.75), (-3.80, -4.85, 7.78), (-2.65, -4.85, 7.90)],
+        Vector((-0.45, -0.55, 0.22)),
+        length=0.85,
+        seed=62,
+    )
+    new_mesh_obj("Clinic_Metal", bm_m, "pbr_rusted_metal", smooth=False, uv_scale=0.34, recess_zones=recess)
+
+    # --- 5. Emissive Emerald: Iconic Clinic Cross Sign + Corner Blade + Entrance Triage Strip ---
+    bm_e = bmesh.new()
+    # 3D Glowing Medical Cross on front lightbox (non-coplanar bars: vertical slightly prouder by 1.5cm!)
+    _gltf_box(bm_e, -0.26, 0.26, 6.40, 8.08, 5.30, 5.41, rot=(0.0, 0.035, 0.0))
+    _gltf_box(bm_e, -0.84, 0.84, 6.98, 7.50, 5.31, 5.395, rot=(0.0, 0.035, 0.0))
+    # Corner blade sign emerald strip (front & rear faces, clear of alloy box!)
+    _gltf_box(bm_e, -6.82, -6.52, 4.72, 6.52, 4.50, 4.87)
+    # Entrance triage glow bar under +Z canopy
+    _gltf_box(bm_e, -1.65, 1.65, 3.36, 3.42, 5.76, 5.88)
+    new_mesh_obj("Clinic_Emissive", bm_e, "pbr_emissive_emerald", smooth=False, ground_ao=False, uv_scale=0.35)
+
+    export_glb("building_clinic_enterable.glb")
+
+
+# ------------------------------------------------------------------------------
+# E3. BUILDING GAS STATION (~16.4m W(X) x 6.4m H(Y) x 13.4m D(Z), 900-1,500 tris)
+#     Post-apocalyptic roadside gas station & convenience mart:
+#     - Front half (+Z): cantilevered drive-under fuel canopy (y=4.60..5.65m),
+#       broken amber neon fascia strip, 4 concrete/steel columns, 2 pump islands (1.35m low cover)
+#     - Rear half (-Z): enterable convenience store kiosk (11.0m W x 5.5m D,
+#       3.2m front opening facing +Z, interior checkout counter, solid roof slab y=3.5m)
+# ------------------------------------------------------------------------------
+def build_building_gas_station():
+    clear_scene(arch=True)
+    recess = [
+        _gltf_recess(-5.15, 5.15, 0.0, 3.55, -6.35, -1.55, 0.74),
+        _gltf_recess(-8.00, 8.00, 0.0, 4.65, -0.20, 6.60, 0.86),
+    ]
+
+    # --- 1. Concrete: Kiosk Shell, Roof Slab, Checkout Counter, Apron, Island Curbs & Plinths ---
+    bm_c = bmesh.new()
+    # Kiosk floor slab + forecourt concrete apron (ultra-flush, non-overlapping at z=-1.20!)
+    _gltf_box(bm_c, -5.50, 5.50, 0.00, 0.08, -6.70, -1.20)
+    _gltf_box(bm_c, -8.00, 8.00, 0.00, 0.05, -1.20, 6.55)
+
+    # Convenience Store Kiosk Walls (11.0m W: x in [-5.50, +5.50], 5.5m D: z in [-6.70, -1.20])
+    # Front wall (+Z: z in [-1.60, -1.20]) — 3.20m Wide Entrance x in [-1.60, +1.60], y in [0.08, 3.05]
+    # Piers stop cleanly at y=3.05 under continuous header lintel y=3.05..3.48 (zero coplanar overlap!)
+    _gltf_box(bm_c, -5.50, -4.95, 0.08, 3.05, -1.60, -1.20)
+    _gltf_box(bm_c, 4.95, 5.50, 0.08, 3.05, -1.60, -1.20)
+    _gltf_box(bm_c, -2.05, -1.60, 0.08, 3.05, -1.60, -1.20)
+    _gltf_box(bm_c, 1.60, 2.05, 0.08, 3.05, -1.60, -1.20)
+    _gltf_box(bm_c, -4.95, -2.05, 0.08, 1.00, -1.60, -1.20)  # left kick-wall
+    _gltf_box(bm_c, 2.05, 4.95, 0.08, 1.00, -1.60, -1.20)    # right kick-wall
+    _gltf_box(bm_c, -5.50, 5.50, 3.05, 3.48, -1.60, -1.20)   # front header lintel
+    # Solid Left (-X), Right (+X), and Rear (-Z) kiosk walls (non-overlapping corners!)
+    _gltf_box(bm_c, -5.50, -5.10, 0.08, 3.48, -6.70, -1.60)
+    _gltf_box(bm_c, 5.10, 5.50, 0.08, 3.48, -6.70, -1.60)
+    _gltf_box(bm_c, -5.10, 5.10, 0.08, 3.48, -6.70, -6.30)
+
+    # Solid Kiosk Roof Slab at y = 3.48..3.88m (blocksOverhead shelter!) + non-overlapping parapet
+    _gltf_box(bm_c, -5.72, 5.72, 3.48, 3.88, -6.70, -1.02)
+    _gltf_box(bm_c, -5.56, 5.56, 3.88, 4.30, -1.42, -1.16)
+    _gltf_box(bm_c, -5.56, 2.80, 3.88, 4.26, -6.66, -6.40)
+    _gltf_box(bm_c, -5.56, -5.30, 3.88, 4.26, -6.40, -1.42)
+    _gltf_box(bm_c, 5.30, 5.56, 3.88, 4.26, -4.90, -1.42)
+
+    # Interior Kiosk Checkout Counter (1.12m low cover) + Right Merch Shelf (1.20m low cover)
+    _gltf_box(bm_c, -4.10, -1.20, 0.08, 1.04, -4.48, -3.78)
+    _gltf_box(bm_c, -4.15, -1.15, 1.04, 1.12, -4.52, -3.74)
+    _gltf_box(bm_c, 2.40, 4.70, 0.08, 1.20, -4.48, -3.86)
+
+    # 2 Fuel Pump Island Raised Curbs (x = +/-3.80, z in [+1.20, +5.20]) + 4 Column Crash Plinths
+    for ix in (-3.80, 3.80):
+        _gltf_box(bm_c, ix - 0.65, ix + 0.65, 0.05, 0.22, 1.20, 5.20)
+        for cz in (1.65, 4.75):
+            _gltf_box(bm_c, ix - 0.36, ix + 0.36, 0.22, 0.90, cz - 0.36, cz + 0.36)
+
+    new_mesh_obj("Gas_Concrete", bm_c, "pbr_concrete", smooth=False, uv_scale=0.28, recess_zones=recess)
+
+    # --- 2. Corrugated Fuel Canopy Roof Deck + Kiosk Awning ---
+    bm_cor = bmesh.new()
+    # Main drive-under canopy corrugated ceiling & roof deck (y = 4.66..5.54, x = +/-7.92, z = -0.02..+6.42)
+    _gltf_box(bm_cor, -7.92, 7.92, 4.66, 5.54, -0.02, 6.42)
+    # Storm-loosened hanging corrugated corner sheet on +X/+Z roof edge (safely at y >= 4.54m!)
+    _gltf_box(bm_cor, 6.20, 7.90, 4.64, 4.74, 5.10, 6.40, rot=(0.08, 0.04, 0.0))
+    # Kiosk front rain canopy
+    _gltf_box(bm_cor, -5.50, 5.50, 3.24, 3.40, -1.20, -0.45, rot=(0.10, 0.0, 0.0))
+    new_mesh_obj("Gas_Corrugated", bm_cor, "pbr_corrugated", smooth=False, uv_scale=0.28, recess_zones=recess)
+
+    # --- 3. Rusted Metal: 4 Canopy Columns, Perimeter Fascia, Underside Girders, Sign Crest & Kiosk HVAC ---
+    bm_m = bmesh.new()
+    # 4 Steel Canopy Support Columns + Capitals (stop cleanly at y=4.54 beneath underside girders!)
+    for ix in (-3.80, 3.80):
+        for cz in (1.65, 4.75):
+            _gltf_box(bm_m, ix - 0.23, ix + 0.23, 0.90, 4.38, cz - 0.23, cz + 0.23)
+            _gltf_box(bm_m, ix - 0.42, ix + 0.42, 4.38, 4.54, cz - 0.42, cz + 0.42)
+        # Protective crash pipe bollards at front & back ends of each pump island
+        for bz in (1.28, 5.12):
+            _gltf_box(bm_m, ix - 0.48, ix + 0.48, 0.94, 1.04, bz - 0.05, bz + 0.05)
+            for ox in (-0.44, 0.44):
+                _gltf_box(bm_m, ix + ox - 0.05, ix + ox + 0.05, 0.22, 0.94, bz - 0.05, bz + 0.05)
+
+    # Canopy Perimeter Fascia Frame (exact 16.40m W: [-8.20..+8.20], 7.00m D: [-0.30..+6.70], y=4.60..5.65)
+    _gltf_box(bm_m, -8.16, 8.16, 4.60, 5.65, 6.42, 6.66)    # front fascia
+    _gltf_box(bm_m, -8.16, 8.16, 4.60, 5.65, -0.26, -0.02)  # rear fascia
+    _gltf_box(bm_m, -8.16, -7.92, 4.60, 5.65, -0.02, 6.42)  # left fascia
+    _gltf_box(bm_m, 7.92, 8.16, 4.60, 5.65, -0.02, 6.42)    # right fascia
+    # Exposed underside structural I-beam girders spanning across the 4 columns (y=4.54..4.66)
+    for gz in (1.65, 4.75):
+        _gltf_box(bm_m, -7.92, 7.92, 4.54, 4.66, gz - 0.16, gz + 0.16)
+    for gx in (-3.80, 3.80):
+        _gltf_box(bm_m, gx - 0.16, gx + 0.16, 4.54, 4.66, -0.02, 1.49)
+        _gltf_box(bm_m, gx - 0.16, gx + 0.16, 4.54, 4.66, 1.81, 4.59)
+        _gltf_box(bm_m, gx - 0.16, gx + 0.16, 4.54, 4.66, 4.91, 6.42)
+
+    # Tall Weathered Roadside Brand Sign Crest on front-left canopy (peaks at exact H_y = 6.40m!)
+    _gltf_box(bm_m, -7.60, -3.20, 5.65, 6.36, 6.38, 6.64, rot=(0.0, 0.018, 0.0))
+
+    # Kiosk storefront window mullions & rooftop AC unit
+    for mx in (-3.95, -2.95, 2.95, 3.95):
+        _gltf_box(bm_m, mx - 0.04, mx + 0.04, 1.00, 3.05, -1.42, -1.34)
+    _gltf_box(bm_m, -2.60, -0.70, 3.88, 4.86, -5.30, -3.70)
+    _gltf_cyl(bm_m, 0.28, 0.28, 0.30, -1.65, 5.01, -4.50, segs=8)
+
+    new_mesh_obj("Gas_Metal", bm_m, "pbr_rusted_metal", smooth=False, uv_scale=0.32, recess_zones=recess)
+
+    # --- 4. Dark Alloy: 4 Weathered Fuel Dispensers (1.35m low cover!) + Exterior Ice Chest ---
+    bm_d = bmesh.new()
+    for ix in (-3.80, 3.80):
+        for pz in (2.60, 3.80):
+            # Main pump chassis (y = 0.22..1.24) + top meter cap collar (1.24..1.35 = exact 1.35m low cover!)
+            _gltf_box(bm_d, ix - 0.42, ix + 0.42, 0.22, 1.24, pz - 0.34, pz + 0.34)
+            _gltf_box(bm_d, ix - 0.45, ix + 0.45, 1.24, 1.35, pz - 0.37, pz + 0.37)
+            # Side fuel hose nozzle cradle
+            _gltf_box(bm_d, ix + 0.42, ix + 0.50, 0.62, 1.12, pz - 0.12, pz + 0.12)
+    # Exterior ice-chest / vending cover box against kiosk +X wall (x in [+5.50, +6.22])
+    _gltf_box(bm_d, 5.50, 6.22, 0.05, 1.12, -3.50, -1.65)
+    # Kiosk cash register on checkout counter
+    _gltf_box(bm_d, -2.50, -1.95, 1.12, 1.40, -4.25, -3.88)
+    new_mesh_obj("Gas_DarkAlloy", bm_d, "pbr_dark_alloy", smooth=False, uv_scale=0.34)
+
+    # --- 5. Window Facade: Partial Surviving Kiosk Corner Glass + Pump Meter Glass ---
+    bm_w = bmesh.new()
+    _gltf_box(bm_w, -4.95, -4.00, 1.00, 3.05, -1.44, -1.36)
+    _gltf_box(bm_w, 4.00, 4.95, 1.00, 3.05, -1.44, -1.36)
+    new_mesh_obj("Gas_Windows", bm_w, "pbr_window_facade", smooth=False, ground_ao=False, uv_scale=0.32, tint=(0.82, 0.86, 0.90))
+
+    # --- 6. Emissive Amber: Broken Neon Fascia Strip, Pump Price Displays & Kiosk Entrance Sign ---
+    bm_e = bmesh.new()
+    # Front (+Z) broken neon segments (exact outer Z=+6.70, X=+/-8.20, proud of fascia at 6.66!)
+    _gltf_box(bm_e, -8.12, -3.15, 5.04, 5.20, 6.66, 6.70)
+    _gltf_box(bm_e, -1.35, 2.75, 5.00, 5.16, 6.66, 6.70, rot=(0.0, -0.045, 0.0))
+    _gltf_box(bm_e, 4.65, 8.12, 5.04, 5.20, 6.66, 6.70)
+    # Left (-X), Right (+X), Rear (-Z) surviving broken neon strips (proud of fascia!)
+    _gltf_box(bm_e, -8.20, -8.16, 5.04, 5.20, -0.02, 3.10)
+    _gltf_box(bm_e, -8.20, -8.16, 5.04, 5.20, 4.25, 6.42)
+    _gltf_box(bm_e, 8.16, 8.20, 5.04, 5.20, 1.30, 6.42)
+    _gltf_box(bm_e, -6.50, 1.40, 5.04, 5.20, -0.30, -0.26)
+    # Flickering amber price displays on front pump of each island
+    _gltf_box(bm_e, -4.22, -3.38, 0.92, 1.14, 4.14, 4.18)
+    _gltf_box(bm_e, 3.38, 4.22, 0.92, 1.14, 4.14, 4.18)
+    # Kiosk convenience mart glowing header strip over the 3.2m front door
+    _gltf_box(bm_e, -1.55, 1.55, 3.38, 3.52, -0.52, -0.44)
+    new_mesh_obj("Gas_Emissive", bm_e, "pbr_emissive_amber", smooth=False, ground_ao=False, uv_scale=0.35)
+
+    export_glb("building_gas_station.glb")
+
+
+# ------------------------------------------------------------------------------
+# E4. BUILDING GARAGE ENTERABLE (~11.6m W(X) x 5.6m H(Y) x 9.4m D(Z), 700-1,200 tris)
+#     Neighborhood auto-repair / industrial workshop:
+#     - Twin wide open service bays on +Z (3.60m wide each: [-4.20..-0.60] & [+0.60..+4.20])
+#       separated by a 1.20m central concrete pillar ([-0.60..+0.60])
+#     - Side exit door on +X (2.40m wide: z in [-1.20, +1.20], y in [0.08, 2.85])
+#     - Interior workbench (-X wall) + freestanding steel rack cover (1.15m low cover)
+#     - Solid pitched corrugated roof shelter at y=4.20..5.60m (blocksOverhead!)
+# ------------------------------------------------------------------------------
+def build_building_garage_enterable():
+    clear_scene(arch=True)
+    recess = [_gltf_recess(-5.10, 5.10, 0.0, 4.25, -4.00, 4.00, 0.76)]
+
+    # --- 1. Concrete: Floor Slab, Twin-Bay Front Piers, Rear/Side Walls & Clerestory Pilasters ---
+    bm_c = bmesh.new()
+    # Flush workshop floor slab + twin front bay threshold aprons (non-overlapping at z=4.40!)
+    _gltf_box(bm_c, -5.50, 5.50, 0.00, 0.08, -4.40, 4.40)
+    _gltf_box(bm_c, -4.25, -0.55, 0.00, 0.05, 4.40, 4.70)
+    _gltf_box(bm_c, 0.55, 4.25, 0.00, 0.05, 4.40, 4.70)
+
+    # Front Wall (+Z: z in [+3.95, +4.40]) — Twin 3.60m Open Service Bays!
+    # Piers stop cleanly at y=3.62 under continuous header lintel y=3.62..4.20 (zero overlap!)
+    _gltf_box(bm_c, -5.50, -4.20, 0.08, 3.62, 3.95, 4.40)  # Left corner pier
+    _gltf_box(bm_c, -0.60, 0.60, 0.08, 3.62, 3.95, 4.40)   # Central bay divider pillar
+    _gltf_box(bm_c, 4.20, 5.50, 0.08, 3.62, 3.95, 4.40)    # Right corner pier
+    _gltf_box(bm_c, -5.50, 5.50, 3.62, 4.20, 3.95, 4.40)   # Continuous front bay lintel
+
+    # Right Wall (+X: x in [+5.05, +5.50], z in [-3.95, +3.95] strictly between front/rear!)
+    _gltf_box(bm_c, 5.05, 5.50, 0.08, 4.20, -3.95, -1.20)
+    _gltf_box(bm_c, 5.05, 5.50, 0.08, 4.20, 1.20, 3.95)
+    _gltf_box(bm_c, 5.05, 5.50, 2.85, 4.20, -1.20, 1.20)   # 2.40m Side Exit Door lintel!
+
+    # Left Wall (-X: x in [-5.50, -5.05], z in [-3.95, +3.95] strictly between front/rear!)
+    _gltf_box(bm_c, -5.50, -5.05, 0.08, 2.35, -3.95, 3.95)
+    _gltf_box(bm_c, -5.50, -5.05, 3.45, 4.20, -3.95, 3.95)
+    for z0, z1 in ((-3.95, -3.55), (-0.45, 0.45), (3.55, 3.95)):
+        _gltf_box(bm_c, -5.50, -5.05, 2.35, 3.45, z0, z1)
+
+    # Rear Wall (-Z: z in [-4.40, -3.95]) — full width solid lower dado + 3 clerestory bays
+    _gltf_box(bm_c, -5.50, 5.50, 0.08, 2.35, -4.40, -3.95)
+    _gltf_box(bm_c, -5.50, 5.50, 3.45, 4.20, -4.40, -3.95)
+    for x0, x1 in ((-5.50, -4.65), (-2.05, -1.35), (1.35, 2.05), (4.65, 5.50)):
+        _gltf_box(bm_c, x0, x1, 2.35, 3.45, -4.40, -3.95)
+
+    # Exterior protective corner concrete bumpers flanking bays
+    for bx in (-4.42, -0.38, 0.38, 4.42):
+        _gltf_box(bm_c, bx - 0.16, bx + 0.16, 0.05, 0.85, 4.40, 4.62)
+
+    new_mesh_obj("Garage_Concrete", bm_c, "pbr_concrete", smooth=False, uv_scale=0.28, recess_zones=recess)
+
+    # --- 2. Solid Pitched Corrugated Roof + Gable Ends + Side Door Canopy ---
+    bm_cor = bmesh.new()
+    eave_y, ridge_y = 4.20, 5.56
+    half_d = 4.68
+    slope_len = math.hypot(half_d, ridge_y - eave_y)
+    slope_ang = math.atan2(ridge_y - eave_y, half_d)
+    mid_y = (eave_y + ridge_y) * 0.5
+    # Unbroken solid corrugated roof slopes spanning exact X in [-5.80, +5.80] (11.60m) & Z in [-4.70, +4.70] (9.40m)
+    add_box_bm(bm_cor, size=(11.60, slope_len, 0.14), loc=(0.0, -half_d * 0.5, mid_y), rot=(slope_ang, 0.0, 0.0))
+    add_box_bm(bm_cor, size=(11.60, slope_len, 0.14), loc=(0.0, half_d * 0.5, mid_y), rot=(-slope_ang, 0.0, 0.0))
+    # Triangular gable infill walls at X = +/-5.38
+    gable_prof = [(-4.40, eave_y), (4.40, eave_y), (0.0, ridge_y - 0.05)]
+    add_prism_bm(bm_cor, gable_prof, 0.24, axis="X", loc=(-5.38, 0.0, 0.0))
+    add_prism_bm(bm_cor, gable_prof, 0.24, axis="X", loc=(5.38, 0.0, 0.0))
+    # +X side exit door rain hood sloping down toward +X (rot around Blender +Y > 0 dips +X downward!)
+    _gltf_box(bm_cor, 5.44, 5.80, 2.98, 3.10, -1.50, 1.50, rot=(0.0, 0.16, 0.0))
+
+    new_mesh_obj("Garage_Corrugated", bm_cor, "pbr_corrugated", smooth=False, uv_scale=0.30, recess_zones=recess)
+
+    # --- 3. Rusted Metal: Rolled-Up Bay Shutters, Roof Portal Trusses, Workbench & Steel Rack Cover ---
+    bm_m = bmesh.new()
+    # Twin Rolled-Up Bay Shutter Drums + Half-Rolled Slatted Shutter Curtains & Jamb Channels
+    for bx, bottom_y in ((-2.40, 3.25), (2.40, 3.15)):
+        _gltf_cyl(bm_m, 0.24, 0.24, 3.74, bx, 3.76, 4.46, segs=8, rot=(0.0, math.pi * 0.5, 0.0))
+        _gltf_box(bm_m, bx - 1.80, bx + 1.80, bottom_y, 3.62, 4.18, 4.30)  # shutter curtain (clear >= 3.07m!)
+    for jx in (-4.22, -0.58, 0.58, 4.22):
+        _gltf_box(bm_m, jx - 0.06, jx + 0.06, 0.08, 3.62, 4.16, 4.34)
+
+    # 4 Interior Steel Roof Portal Trusses (y = 4.12..5.46m) + Ridge Beam
+    for tx in (-4.85, -1.65, 1.65, 4.85):
+        _gltf_box(bm_m, tx - 0.10, tx + 0.10, 4.08, 4.22, -3.95, 3.95)  # bottom tie chord
+        _gltf_strut(bm_m, (tx, 4.22, -3.95), (tx, 5.44, 0.0), 0.14, 0.18)
+        _gltf_strut(bm_m, (tx, 4.22, 3.95), (tx, 5.44, 0.0), 0.14, 0.18)
+        _gltf_box(bm_m, tx - 0.07, tx + 0.07, 4.22, 5.40, -0.07, 0.07)  # king post
+    _gltf_box(bm_m, -5.25, 5.25, 5.34, 5.50, -0.10, 0.10)  # ridge beam
+
+    # Interior Heavy Workshop Workbench along -X wall (1.05m low cover: x in [-5.00, -4.15], z in [-3.40, +0.60])
+    _gltf_box(bm_m, -5.00, -4.15, 0.94, 1.05, -3.40, 0.60)  # steel tabletop
+    _gltf_box(bm_m, -4.96, -4.22, 0.30, 0.40, -3.35, 0.55)  # lower shelf
+    for lz in (-3.32, -1.40, 0.52):
+        _gltf_box(bm_m, -4.98, -4.88, 0.08, 0.94, lz - 0.05, lz + 0.05)
+        _gltf_box(bm_m, -4.28, -4.18, 0.08, 0.94, lz - 0.05, lz + 0.05)
+
+    # Interior Freestanding Tactical Steel Parts Rack Cover (1.15m low cover: x in [-0.40, +2.20], z in [-2.00, -1.25])
+    _gltf_box(bm_m, -0.40, 2.20, 1.04, 1.15, -2.00, -1.25)  # top steel deck
+    _gltf_box(bm_m, -0.36, 2.16, 0.54, 0.64, -1.96, -1.29)  # mid shelf
+    _gltf_box(bm_m, -0.36, 2.16, 0.12, 0.22, -1.96, -1.29)  # lower shelf
+    for rx in (-0.36, 0.90, 2.16):
+        for rz in (-1.96, -1.29):
+            _gltf_box(bm_m, rx - 0.04, rx + 0.04, 0.08, 1.04, rz - 0.04, rz + 0.04)
+
+    # Exterior compressed-air tank tucked cleanly inside -5.80m eave + roof exhaust stack
+    _gltf_cyl(bm_m, 0.18, 0.18, 1.38, -5.62, 0.72, -3.10, segs=8)
+    _gltf_cyl(bm_m, 0.14, 0.14, 0.72, -3.10, 5.20, -1.60, segs=8)
+
+    new_mesh_obj("Garage_Metal", bm_m, "pbr_rusted_metal", smooth=False, uv_scale=0.33, recess_zones=recess)
+
+    # --- 4. High Workshop Clerestory Windows (-X & -Z walls, inset 2cm from concrete sills/lintels) ---
+    bm_w = bmesh.new()
+    _gltf_box(bm_w, -5.36, -5.18, 2.37, 3.43, -3.55, 3.55)
+    _gltf_box(bm_w, -4.65, 4.65, 2.37, 3.43, -4.26, -4.08)
+    new_mesh_obj("Garage_Windows", bm_w, "pbr_window_facade", smooth=False, ground_ao=False, uv_scale=0.32, tint=(0.84, 0.88, 0.92))
+
+    # --- 5. Dark Alloy: Rolling Tool Chest, Engine Block Cover Weight & Overhead Shop Lights ---
+    bm_d = bmesh.new()
+    _gltf_box(bm_d, -4.92, -4.24, 0.08, 0.94, -2.95, -1.75)  # tool chest tucked under workbench
+    _gltf_box(bm_d, 0.15, 1.05, 0.64, 1.04, -1.88, -1.36)    # heavy crate/engine core in steel rack
+    for lx in (-2.40, 2.40):
+        _gltf_box(bm_d, lx - 0.85, lx + 0.85, 3.96, 4.08, -0.35, -0.10)  # overhead shop-light housings
+    new_mesh_obj("Garage_DarkAlloy", bm_d, "pbr_dark_alloy", smooth=False, uv_scale=0.34)
+
+    export_glb("building_garage_enterable.glb")
+
+
+# ------------------------------------------------------------------------------
+# E5. YARD FENCE SEGMENT (6.00m W(X) x 1.85m H(Y) x 0.35m D(Z), 120-240 tris)
+#     Weathered neighborhood concrete-post & corrugated/rusted boundary wall
+#     with subtle broken gaps — engineered for InstancedMesh batching along blocks!
+# ------------------------------------------------------------------------------
+def build_yard_fence_segment():
+    clear_scene(arch=True)
+
+    # --- 1. Concrete: Footing Curbs (between posts, zero overlap!) + 3 Posts w/ Stepped Caps ---
+    bm_c = bmesh.new()
+    _gltf_box(bm_c, -2.76, -0.11, 0.00, 0.28, -0.13, 0.13)  # left bay bottom curb
+    _gltf_box(bm_c, 0.11, 2.76, 0.00, 0.28, -0.13, 0.13)    # right bay bottom curb
+    for px in (-2.87, 0.00, 2.87):
+        _gltf_box(bm_c, px - 0.11, px + 0.11, 0.00, 1.74, -0.15, 0.15)  # post shaft
+        _gltf_box(bm_c, px - 0.13, px + 0.13, 1.74, 1.85, -0.175, 0.175)  # stepped cap (exact 1.85m H, 0.35m D!)
+    new_mesh_obj("YardFence_Concrete", bm_c, "pbr_concrete", smooth=False, uv_scale=0.30)
+
+    # --- 2. Corrugated Weathered Fence Panels (with subtle broken sightline gaps!) ---
+    bm_cor = bmesh.new()
+    # Left bay ([-2.76..-0.11]): intact sheet + slightly sagging lower sheet leaving a weathered top notch
+    _gltf_box(bm_cor, -2.76, -1.46, 0.26, 1.72, -0.02, 0.04)
+    _gltf_box(bm_cor, -1.42, -0.12, 0.26, 1.54, -0.03, 0.03, rot=(0.04, 0.02, 0.0))
+    # Right bay ([+0.11..+2.76]): intact sheet + slightly warped sheet leaving a narrow 0.18m vertical crack
+    _gltf_box(bm_cor, 0.12, 1.34, 0.26, 1.70, -0.02, 0.04)
+    _gltf_box(bm_cor, 1.52, 2.76, 0.26, 1.66, -0.04, 0.02, rot=(-0.05, -0.02, 0.0))
+    new_mesh_obj("YardFence_Corrugated", bm_cor, "pbr_corrugated", smooth=False, uv_scale=0.32)
+
+    # --- 3. Rusted Metal: Horizontal Angle-Iron Backing Rails, Top Tension Wire & Exposed Struts ---
+    bm_m = bmesh.new()
+    _gltf_box(bm_m, -2.80, 2.80, 0.62, 0.70, -0.10, -0.04)  # lower horizontal rail
+    _gltf_box(bm_m, -2.80, 2.80, 1.42, 1.50, -0.10, -0.04)  # upper horizontal rail
+    _gltf_box(bm_m, -2.86, 2.86, 1.78, 1.82, -0.02, 0.02)   # top security wire / tie bar
+    # Bent rusted angle struts visible across the broken gaps
+    _gltf_box(bm_m, -0.82, -0.74, 0.66, 1.74, -0.09, -0.03, rot=(0.0, 0.08, 0.0))
+    _gltf_box(bm_m, 1.40, 1.47, 0.28, 1.56, -0.08, -0.02, rot=(0.0, -0.06, 0.0))
+    new_mesh_obj("YardFence_Metal", bm_m, "pbr_rusted_metal", smooth=False, uv_scale=0.35)
+
+    export_glb("yard_fence_segment.glb")
+
+
+# ------------------------------------------------------------------------------
+# E6. ROAD SIGN GANTRY (16.0m W(X) x 8.2m H(Y) x 1.8m D(Z), 250-450 tris)
+#     Towering weathered steel highway/boulevard overhead truss sign gantry:
+#     - Truss columns at x = +/-7.60m (14.40m clear drive span across 2-lane avenue!)
+#     - Clear drive-under headroom y = 0.00..6.20m
+#     - Overhead Warren steel box-truss bridge + tilted emerald highway signboards
+# ------------------------------------------------------------------------------
+def build_road_sign_gantry():
+    clear_scene(arch=True)
+
+    # --- 1. Concrete Highway Crash Footing Pedestals at x = +/-7.60m ---
+    bm_c = bmesh.new()
+    for sx in (-7.60, 7.60):
+        _gltf_box(bm_c, sx - 0.40, sx + 0.40, 0.00, 0.78, -0.90, 0.90)  # exact 16.00m W x 1.80m D!
+    new_mesh_obj("GantrySign_Concrete", bm_c, "pbr_concrete", smooth=False, uv_scale=0.28)
+
+    # --- 2. Rusted Metal: Twin Lattice Truss Masts + Overhead Box-Truss Bridge (288 tris) ---
+    bm_m = bmesh.new()
+    for sx in (-7.60, 7.60):
+        # Twin vertical steel mast chords at z = +/-0.52 (cap 3cm proud above top chord at y=7.55)
+        for sz in (-0.52, 0.52):
+            _gltf_box(bm_m, sx - 0.11, sx + 0.11, 0.78, 7.55, sz - 0.11, sz + 0.11)
+        # 2 horizontal mast cross-ties + 1 diagonal X-brace per leg
+        for ty in (3.10, 6.28):
+            _gltf_box(bm_m, sx - 0.08, sx + 0.08, ty - 0.08, ty + 0.08, -0.41, 0.41)
+        _gltf_strut(bm_m, (sx, 0.85, -0.50), (sx, 3.10, 0.50), 0.11, 0.11)
+        _gltf_strut(bm_m, (sx, 3.10, 0.50), (sx, 6.26, -0.50), 0.11, 0.11)
+
+    # 4 Overhead Longitudinal Box-Truss Chords (y = 6.30 & 7.42 -> clear headroom >= 6.20m!)
+    for ty in (6.30, 7.42):
+        for sz in (-0.50, 0.50):
+            _gltf_box(bm_m, -7.85, 7.85, ty - 0.10, ty + 0.10, sz - 0.10, sz + 0.10)
+
+    # Warren diagonal truss bracing on front & rear faces (8 struts + 2 center verticals)
+    for sz in (-0.50, 0.50):
+        _gltf_strut(bm_m, (-7.50, 6.34, sz), (-3.80, 7.38, sz), 0.11, 0.11)
+        _gltf_strut(bm_m, (-3.80, 7.38, sz), (0.00, 6.34, sz), 0.11, 0.11)
+        _gltf_strut(bm_m, (0.00, 6.34, sz), (3.80, 7.38, sz), 0.11, 0.11)
+        _gltf_strut(bm_m, (3.80, 7.38, sz), (7.50, 6.34, sz), 0.11, 0.11)
+    # 2 top cross-ties bridging front & rear chords
+    for tx in (-3.80, 3.80):
+        _gltf_box(bm_m, tx - 0.08, tx + 0.08, 7.34, 7.48, -0.50, 0.50)
+
+    new_mesh_obj("GantrySign_Metal", bm_m, "pbr_rusted_metal", smooth=False, uv_scale=0.32)
+
+    # --- 3. Dark Alloy: Highway Signboard Frames & Top Overhanging Sign Lamp Hoods (48 tris) ---
+    bm_d = bmesh.new()
+    # Left highway signboard frame (intact, facing +Z)
+    _gltf_box(bm_d, -6.10, -0.70, 6.28, 8.12, 0.58, 0.72)
+    # Right highway signboard frame (storm-damaged sag tilted by -0.060 rad -> top reaches 8.20m, bottom >= 6.25m!)
+    _gltf_box(bm_d, 0.95, 5.75, 6.40, 8.06, 0.58, 0.72, rot=(0.0, -0.060, 0.0))
+    # Overhanging top sign lamp hoods along upper front edge (z up to +0.90m, y <= 8.16m!)
+    _gltf_box(bm_d, -5.00, -1.80, 8.04, 8.12, 0.72, 0.90)
+    _gltf_box(bm_d, 1.70, 4.90, 7.98, 8.06, 0.72, 0.90, rot=(0.0, -0.060, 0.0))
+    new_mesh_obj("GantrySign_DarkAlloy", bm_d, "pbr_dark_alloy", smooth=False, ground_ao=False, uv_scale=0.35)
+
+    # --- 4. Painted Chassis: Weathered Non-Emissive Highway Green Sign Panels (24 tris) ---
+    bm_p = bmesh.new()
+    _gltf_box(bm_p, -5.96, -0.84, 6.40, 8.00, 0.71, 0.77)
+    _gltf_box(bm_p, 1.09, 5.61, 6.52, 7.94, 0.71, 0.77, rot=(0.0, -0.060, 0.0))
+    panels_obj = new_mesh_obj(
+        "GantrySign_Panels", bm_p, "pbr_painted_chassis", smooth=False, ground_ao=False, uv_scale=0.35
+    )
+    # Apply exact unclamped dark linear highway-green vertex tint (0.07, 0.22, 0.14) preserving baked AO
+    for item in panels_obj.data.color_attributes[0].data:
+        c = item.color
+        item.color = (c[0] * 0.07, c[1] * 0.22, c[2] * 0.14, 1.0)
+
+    # --- 5. Painted Chassis: Faded Weathered Off-White/Ash Route Legend & Trim Strips (48 tris) ---
+    bm_l = bmesh.new()
+    # Left signboard route destination & sub-route legend bars
+    _gltf_box(bm_l, -5.48, -1.32, 7.34, 7.50, 0.76, 0.80)
+    _gltf_box(bm_l, -5.48, -2.60, 6.84, 6.96, 0.76, 0.80)
+    # Right signboard route destination & sub-route legend bars (matched to -0.060 rad sag tilt)
+    _gltf_box(bm_l, 1.54, 5.14, 7.375, 7.525, 0.76, 0.80, rot=(0.0, -0.060, 0.0))
+    _gltf_box(bm_l, 1.565, 4.065, 6.902, 7.012, 0.76, 0.80, rot=(0.0, -0.060, 0.0))
+    new_mesh_obj(
+        "GantrySign_Legend",
+        bm_l,
+        "pbr_painted_chassis",
+        smooth=False,
+        ground_ao=False,
+        uv_scale=0.35,
+        tint=(0.48, 0.50, 0.46),
+    )
+
+    # --- 6. Emissive Amber: Two Subtle 0.14m Hazard Beacon Lamps Tucked Under Top Sign Hoods (24 tris) ---
+    bm_a = bmesh.new()
+    _gltf_box(bm_a, -3.47, -3.33, 7.90, 8.04, 0.78, 0.89)
+    _gltf_box(bm_a, 3.234, 3.374, 7.840, 7.980, 0.78, 0.89, rot=(0.0, -0.060, 0.0))
+    new_mesh_obj("GantrySign_Beacons", bm_a, "pbr_emissive_amber", smooth=False, ground_ao=False, uv_scale=0.35)
+
+    export_glb("road_sign_gantry.glb")
+
+
+# ==============================================================================
 # MAIN BUILD ENTRYPOINT
 # ==============================================================================
 def main():
+    import sys
+
     os.makedirs(OUT_DIR, exist_ok=True)
+    expansion_builders = [
+        build_building_house_enterable,
+        build_building_clinic_enterable,
+        build_building_gas_station,
+        build_building_garage_enterable,
+        build_yard_fence_segment,
+        build_road_sign_gantry,
+    ]
     builders = [
         # 1. Hero & Enterable Architecture (7 + 1 compat alias)
         build_building_storefront_enterable,
@@ -3745,11 +4557,25 @@ def main():
         build_tripod_knee_joint,
         build_tripod_foot_claw,
         build_tripod_leg_segment,
+        # 7. Open-World Neighborhood Enterable Buildings & Street Landmarks (6)
+        *expansion_builders,
     ]
-    for fn in builders:
+
+    cli_args = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
+    if "--only-expansion" in cli_args:
+        selected = expansion_builders
+    elif "--only" in cli_args:
+        idx = cli_args.index("--only")
+        patterns = [p.strip() for p in cli_args[idx + 1].split(",") if p.strip()]
+        selected = [fn for fn in builders if any(p in fn.__name__ for p in patterns)]
+    else:
+        selected = builders
+
+    for fn in selected:
         fn()
-    print(f"\n[ASHLINE] Built all {len(builders)} AAA Blender 4.0 GLB assets cleanly!")
+    print(f"\n[ASHLINE] Built {len(selected)} AAA Blender 4.0 GLB assets cleanly!")
 
 
 if __name__ == "__main__":
     main()
+

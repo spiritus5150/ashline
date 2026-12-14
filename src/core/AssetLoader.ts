@@ -11,16 +11,20 @@ import {
 } from '../rendering/WorldShaders';
 
 export type ModelKey =
-  // 1. Hero & Enterable Architecture (7 + compat alias)
+  // 1. Hero & Enterable Architecture (11 + compat alias)
   | 'building_storefront_enterable'
   | 'building_apartment_shell'
   | 'building_warehouse_enterable'
+  | 'building_house_enterable'
+  | 'building_clinic_enterable'
+  | 'building_gas_station'
+  | 'building_garage_enterable'
   | 'overpass_deck_segment'
   | 'cathedral_arch_bay'
   | 'cathedral_facade_west'
   | 'subway_entrance'
   | 'ruined_building'
-  // 2. Vehicles, Cover, Industrial, Clutter & Landmarks (14)
+  // 2. Vehicles, Cover, Industrial, Clutter & Landmarks (16)
   | 'ruined_car'
   | 'abandoned_bus'
   | 'shipping_container'
@@ -29,6 +33,8 @@ export type ModelKey =
   | 'concrete_barricade'
   | 'gantry_crane_frame'
   | 'quarantine_wall_segment'
+  | 'yard_fence_segment'
+  | 'road_sign_gantry'
   | 'streetlight_pole'
   | 'traffic_pole'
   | 'burn_barrel'
@@ -145,16 +151,20 @@ const ALL_TEXTURE_SET_KEYS: TextureSetKey[] = [
 ];
 
 const ALL_MODEL_KEYS: ModelKey[] = [
-  // Hero & Enterable Architecture
+  // Hero & Enterable Architecture (11 + compat alias)
   'building_storefront_enterable',
   'building_apartment_shell',
   'building_warehouse_enterable',
+  'building_house_enterable',
+  'building_clinic_enterable',
+  'building_gas_station',
+  'building_garage_enterable',
   'overpass_deck_segment',
   'cathedral_arch_bay',
   'cathedral_facade_west',
   'subway_entrance',
   'ruined_building',
-  // Vehicles, Cover, Industrial, Clutter & Landmarks
+  // Vehicles, Cover, Industrial, Clutter & Landmarks (16)
   'ruined_car',
   'abandoned_bus',
   'shipping_container',
@@ -163,6 +173,8 @@ const ALL_MODEL_KEYS: ModelKey[] = [
   'concrete_barricade',
   'gantry_crane_frame',
   'quarantine_wall_segment',
+  'yard_fence_segment',
+  'road_sign_gantry',
   'streetlight_pole',
   'traffic_pole',
   'burn_barrel',
@@ -354,7 +366,7 @@ class AssetLoader {
       // Build the 21 shared PBR materials with Height Fog & Wet Puddle shaders
       this.buildSharedMaterialRegistry();
 
-      // Phase 2: Load all 41 GLB templates and remap every material slot to the shared registry
+      // Phase 2: Load all 47 GLB templates and remap every material slot to the shared registry
       const loadGlb = (key: ModelKey): Promise<void> => {
         if (this.models.has(key)) {
           step(`3D Mesh: ${key}`);

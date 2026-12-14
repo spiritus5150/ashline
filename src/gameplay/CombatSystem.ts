@@ -26,6 +26,17 @@ export interface ShotFeedback {
 const UP_VEC = new THREE.Vector3(0, 1, 0);
 const RIGHT_FALLBACK = new THREE.Vector3(1, 0, 0);
 
+// Reusable scratch vectors to minimize per-shot GC churn alongside zero-alloc SpatialColliderGrid
+const _coneRight = new THREE.Vector3();
+const _coneUp = new THREE.Vector3();
+const _aimCamPos = new THREE.Vector3();
+const _aimCamDir = new THREE.Vector3();
+const _scratchHead = new THREE.Vector3();
+const _scratchBody = new THREE.Vector3();
+const _scratchTo = new THREE.Vector3();
+const _scratchBestDir = new THREE.Vector3();
+const _scratchPelletDir = new THREE.Vector3();
+
 function sampleConeDirection(
   baseDir: THREE.Vector3,
   spreadRad: number,
@@ -35,18 +46,26 @@ function sampleConeDirection(
     return out.copy(baseDir);
   }
   const ref = Math.abs(baseDir.y) > 0.96 ? RIGHT_FALLBACK : UP_VEC;
-  const right = new THREE.Vector3().crossVectors(baseDir, ref).normalize();
-  const up = new THREE.Vector3().crossVectors(right, baseDir).normalize();
+  _coneRight.crossVectors(baseDir, ref).normalize();
+  _coneUp.crossVectors(_coneRight, baseDir).normalize();
   const angle = Math.random() * Math.PI * 2;
   const radius = Math.sqrt(Math.random()) * spreadRad;
   return out
     .copy(baseDir)
-    .addScaledVector(right, Math.cos(angle) * radius)
-    .addScaledVector(up, Math.sin(angle) * radius)
+    .addScaledVector(_coneRight, Math.cos(angle) * radius)
+    .addScaledVector(_coneUp, Math.sin(angle) * radius)
     .normalize();
 }
 
 export class CombatSystem {
+  /** Open-world engagement range supporting 260m Harvester weakpoint shots across avenues & craters. */
+  static getEffectiveRange(def: WeaponDef): number {
+    if (def.id === 'xr9') return Math.max(def.range, 260);
+    if (def.id === 'm24') return Math.max(def.range, 240);
+    if (def.id === 'k47') return Math.max(def.range, 135);
+    return def.range;
+  }
+
   static raySphereDist(
     origin: THREE.Vector3,
     dir: THREE.Vector3,
@@ -81,10 +100,10 @@ export class CombatSystem {
     tripods: TriPodAI[],
     getHeightAt: (x: number, z: number) => number
   ): THREE.Vector3 {
-    const camPos = camera.position.clone();
-    const camDir = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion).normalize();
+    _aimCamPos.copy(camera.position);
+    _aimCamDir.set(0, 0, -1).applyQuaternion(camera.quaternion).normalize();
 
-    const worldHit = raycastWorld(camPos, camDir, maxRange, colliders, getHeightAt);
+    const worldHit = raycastWorld(_aimCamPos, _aimCamDir, maxRange, colliders, getHeightAt);
     let bestDist = worldHit ? worldHit.distance : maxRange;
 
     // Test alive Rivals (head + torso)
@@ -93,32 +112,32 @@ export class CombatSystem {
       if (!r.alive) continue;
       const headY = r.pos.y + (r.isCrouching ? 1.02 : 1.56);
       const bodyY = r.pos.y + (r.isCrouching ? 0.65 : 1.04);
-      const tH = this.raySphereDist(camPos, camDir, new THREE.Vector3(r.pos.x, headY, r.pos.z), 0.32, bestDist);
+      const tH = this.raySphereDist(_aimCamPos, _aimCamDir, _scratchHead.set(r.pos.x, headY, r.pos.z), 0.32, bestDist);
       if (tH !== null && tH < bestDist) bestDist = tH;
-      const tB = this.raySphereDist(camPos, camDir, new THREE.Vector3(r.pos.x, bodyY, r.pos.z), 0.52, bestDist);
+      const tB = this.raySphereDist(_aimCamPos, _aimCamDir, _scratchBody.set(r.pos.x, bodyY, r.pos.z), 0.52, bestDist);
       if (tB !== null && tB < bestDist) bestDist = tB;
     }
 
-    // Test alive TriPods (weakpoints + hull)
+    // Test alive TriPods (weakpoints + hull, out to 260m for Harvesters!)
     for (let i = 0; i < tripods.length; i++) {
       const tp = tripods[i];
       if (!tp.alive) continue;
       const radii = tp.getWeakpointRadii();
-      const tEye = this.raySphereDist(camPos, camDir, tp.eyeWorldPos, radii.eye, bestDist);
+      const tEye = this.raySphereDist(_aimCamPos, _aimCamDir, tp.eyeWorldPos, radii.eye, bestDist);
       if (tEye !== null && tEye < bestDist) bestDist = tEye;
-      const tVent = this.raySphereDist(camPos, camDir, tp.ventWorldPos, radii.vent, bestDist);
+      const tVent = this.raySphereDist(_aimCamPos, _aimCamDir, tp.ventWorldPos, radii.vent, bestDist);
       if (tVent !== null && tVent < bestDist) bestDist = tVent;
       for (let k = 0; k < tp.kneeWorldPositions.length; k++) {
-        const tKnee = this.raySphereDist(camPos, camDir, tp.kneeWorldPositions[k], radii.knee, bestDist);
+        const tKnee = this.raySphereDist(_aimCamPos, _aimCamDir, tp.kneeWorldPositions[k], radii.knee, bestDist);
         if (tKnee !== null && tKnee < bestDist) bestDist = tKnee;
       }
-      const tHull = this.raySphereDist(camPos, camDir, tp.hullWorldPos, radii.hull, bestDist);
+      const tHull = this.raySphereDist(_aimCamPos, _aimCamDir, tp.hullWorldPos, radii.hull, bestDist);
       if (tHull !== null && tHull < bestDist) bestDist = tHull;
     }
 
     // Clamp minimum focal distance so muzzle never shoots backward when hugging cover
     const safeDist = Math.max(3.2, bestDist);
-    return camPos.addScaledVector(camDir, safeDist);
+    return new THREE.Vector3().copy(_aimCamPos).addScaledVector(_aimCamDir, safeDist);
   }
 
   /**
@@ -141,18 +160,19 @@ export class CombatSystem {
     const maxBendRad = ((mode === 'standard' ? 1.5 : 0.85) * Math.PI) / 180;
 
     let bestDot = searchCos;
-    let bestDirTo: THREE.Vector3 | null = null;
+    let hasBest = false;
 
-    const checkPoint = (pt: THREE.Vector3) => {
-      const to = pt.clone().sub(muzzle);
-      const d = to.length();
-      if (d < 2.0 || d > 110) return;
-      to.multiplyScalar(1 / d);
-      const dot = to.dot(baseDir);
+    const checkPoint = (pt: THREE.Vector3, maxD: number) => {
+      _scratchTo.subVectors(pt, muzzle);
+      const d = _scratchTo.length();
+      if (d < 2.0 || d > maxD) return;
+      _scratchTo.multiplyScalar(1 / d);
+      const dot = _scratchTo.dot(baseDir);
       if (dot > bestDot) {
         if (hasLineOfSight(muzzle, pt, colliders, getHeightAt)) {
           bestDot = dot;
-          bestDirTo = to;
+          _scratchBestDir.copy(_scratchTo);
+          hasBest = true;
         }
       }
     };
@@ -160,21 +180,22 @@ export class CombatSystem {
     for (let i = 0; i < rivals.length; i++) {
       const r = rivals[i];
       if (!r.alive) continue;
-      checkPoint(new THREE.Vector3(r.pos.x, r.pos.y + (r.isCrouching ? 0.72 : 1.15), r.pos.z));
-      checkPoint(new THREE.Vector3(r.pos.x, r.pos.y + (r.isCrouching ? 1.02 : 1.56), r.pos.z));
+      checkPoint(_scratchBody.set(r.pos.x, r.pos.y + (r.isCrouching ? 0.72 : 1.15), r.pos.z), 115);
+      checkPoint(_scratchHead.set(r.pos.x, r.pos.y + (r.isCrouching ? 1.02 : 1.56), r.pos.z), 115);
     }
     for (let i = 0; i < tripods.length; i++) {
       const tp = tripods[i];
       if (!tp.alive) continue;
-      checkPoint(tp.eyeWorldPos);
-      checkPoint(tp.ventWorldPos);
+      const maxTpDist = tp.kind === 'harvester' ? 260 : 140;
+      checkPoint(tp.eyeWorldPos, maxTpDist);
+      checkPoint(tp.ventWorldPos, maxTpDist);
     }
 
-    if (!bestDirTo) return baseDir;
+    if (!hasBest) return baseDir;
     const ang = Math.acos(Math.max(-1, Math.min(1, bestDot)));
     if (ang <= 1e-4) return baseDir;
     const blend = Math.min(1, maxBendRad / ang);
-    return baseDir.clone().lerp(bestDirTo, blend).normalize();
+    return baseDir.clone().lerp(_scratchBestDir, blend).normalize();
   }
 
   static executePlayerShot(
@@ -196,13 +217,14 @@ export class CombatSystem {
   ): ShotFeedback {
     audio.playSfx(def.sfxKey, 0.92, 0.05);
 
+    const effRange = this.getEffectiveRange(def);
     const muzzle = player.getMuzzlePosition(colliders);
     const ejectPos = player.getEjectPosition();
-    const aimPoint = this.resolveCameraAimPoint(camera, def.range, colliders, rivals, tripods, getHeightAt);
+    const aimPoint = this.resolveCameraAimPoint(camera, effRange, colliders, rivals, tripods, getHeightAt);
     let baseDir = aimPoint.sub(muzzle).normalize();
 
     // Prevent extreme angle flip if aimPoint sits right beside muzzle
-    const camFwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion).normalize();
+    const camFwd = _aimCamDir.set(0, 0, -1).applyQuaternion(camera.quaternion).normalize();
     if (baseDir.dot(camFwd) < 0.4) {
       baseDir.copy(camFwd);
     }
@@ -229,10 +251,10 @@ export class CombatSystem {
     const tracerColor = def.id === 'xr9' ? 0x5eeeff : def.id === 'm24' ? 0xffe296 : 0xffcb6b;
 
     for (let p = 0; p < def.pellets; p++) {
-      const dir = sampleConeDirection(baseDir, spreadRad, new THREE.Vector3());
+      const dir = sampleConeDirection(baseDir, spreadRad, _scratchPelletDir);
 
-      const worldHit = raycastWorld(muzzle, dir, def.range, colliders, getHeightAt);
-      let bestDist = worldHit ? worldHit.distance : def.range;
+      const worldHit = raycastWorld(muzzle, dir, effRange, colliders, getHeightAt);
+      let bestDist = worldHit ? worldHit.distance : effRange;
 
       type PelletHit =
         | { kind: 'rival'; r: RivalSquadAI; crit: boolean; pt: THREE.Vector3; normal: THREE.Vector3 }
@@ -250,21 +272,21 @@ export class CombatSystem {
       for (let i = 0; i < rivals.length; i++) {
         const r = rivals[i];
         if (!r.alive) continue;
-        const headCenter = new THREE.Vector3(r.pos.x, r.pos.y + (r.isCrouching ? 1.02 : 1.56), r.pos.z);
-        const bodyCenter = new THREE.Vector3(r.pos.x, r.pos.y + (r.isCrouching ? 0.65 : 1.04), r.pos.z);
+        _scratchHead.set(r.pos.x, r.pos.y + (r.isCrouching ? 1.02 : 1.56), r.pos.z);
+        _scratchBody.set(r.pos.x, r.pos.y + (r.isCrouching ? 0.65 : 1.04), r.pos.z);
 
-        const tHead = this.raySphereDist(muzzle, dir, headCenter, 0.30, bestDist);
+        const tHead = this.raySphereDist(muzzle, dir, _scratchHead, 0.30, bestDist);
         if (tHead !== null && tHead < bestDist) {
           bestDist = tHead;
           const pt = muzzle.clone().addScaledVector(dir, tHead);
-          hitTarget = { kind: 'rival', r, crit: true, pt, normal: pt.clone().sub(headCenter).normalize() };
+          hitTarget = { kind: 'rival', r, crit: true, pt, normal: pt.clone().sub(_scratchHead).normalize() };
           continue;
         }
-        const tBody = this.raySphereDist(muzzle, dir, bodyCenter, 0.48, bestDist);
+        const tBody = this.raySphereDist(muzzle, dir, _scratchBody, 0.48, bestDist);
         if (tBody !== null && tBody < bestDist) {
           bestDist = tBody;
           const pt = muzzle.clone().addScaledVector(dir, tBody);
-          hitTarget = { kind: 'rival', r, crit: false, pt, normal: pt.clone().sub(bodyCenter).normalize() };
+          hitTarget = { kind: 'rival', r, crit: false, pt, normal: pt.clone().sub(_scratchBody).normalize() };
         }
       }
 
@@ -284,7 +306,7 @@ export class CombatSystem {
           wpHit = { kind: 'tripod', tp, wp: 'eye', kneeIdx: -1, pt, normal: pt.clone().sub(tp.eyeWorldPos).normalize() };
         }
 
-        const tVent = this.raySphereDist(muzzle, dir, tp.ventWorldPos, radii.vent, bestDist);
+        const tVent = this.raySphereDist(muzzle, dir, tp.ventWorldPos, radii.vent, wpHitDist);
         if (tVent !== null && tVent < wpHitDist) {
           wpHitDist = tVent;
           const pt = muzzle.clone().addScaledVector(dir, tVent);
@@ -408,9 +430,22 @@ export class CombatSystem {
       }
     }
 
-    // Broadcast gunshot acoustics to TriPods & audio visualizer
+    // Broadcast gunshot acoustics to TriPods: nearest Harvester gets 175m+ macro pull while sibling Harvester holds its sector!
+    let nearestHarv: TriPodAI | null = null;
+    let nearestHarvDist = Infinity;
     for (let i = 0; i < tripods.length; i++) {
-      tripods[i].alertToNoise(player.pos, noiseRadius, def.id === 'm9s' ? 8 : 34, true);
+      const tp = tripods[i];
+      if (!tp.alive || tp.kind !== 'harvester') continue;
+      const d = Math.hypot(tp.pos.x - player.pos.x, tp.pos.z - player.pos.z);
+      if (d < nearestHarvDist) {
+        nearestHarvDist = d;
+        nearestHarv = tp;
+      }
+    }
+    for (let i = 0; i < tripods.length; i++) {
+      const tp = tripods[i];
+      const allowMacro = tp.kind !== 'harvester' || tp === nearestHarv;
+      tp.alertToNoise(player.pos, noiseRadius, def.id === 'm9s' ? 8 : 34, true, allowMacro);
     }
     onNoiseEmit?.(player.pos, noiseRadius, 'gun');
 

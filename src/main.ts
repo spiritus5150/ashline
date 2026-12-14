@@ -541,6 +541,21 @@ async function bootstrap(): Promise<void> {
       }
     }
     if (activeRaid && !confirmOpen && !settingsOpen) {
+      if (
+        e.code === 'KeyZ' &&
+        !e.repeat &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        raidHud.isMapOpen()
+      ) {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
+          e.preventDefault();
+          raidHud.toggleMapZoom();
+          return;
+        }
+      }
       raidHud.handleKeyboardToggles(e);
     }
   });

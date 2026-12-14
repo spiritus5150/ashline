@@ -66,6 +66,12 @@ export class BriefingOverlay {
       hazardBadges.push(`<span class="badge-chip hazard">☠ APEX: ${chapter.bossName}</span>`);
     }
 
+    const districtCount = chapter.neighborhoodCount ?? chapter.pois.length;
+    const enterablePart = chapter.enterableCount
+      ? ` · ${chapter.enterableCount} ENTERABLE BUILDINGS`
+      : '';
+    const scaleTelemetry = `${chapter.mapSize}×${chapter.mapSize}m · ${districtCount} DISTRICTS${enterablePart}`;
+
     this.el.innerHTML = `
       <div class="briefing-card">
         <div class="briefing-main">
@@ -79,6 +85,9 @@ export class BriefingOverlay {
               </div>
               <div class="mono" style="font-size:9.5px; color:#c6d2de;">
                 ${chapter.subtitle}
+              </div>
+              <div class="mono" style="font-size:9px; color:var(--cyan); letter-spacing:0.05em; margin-top:2px;">
+                ${scaleTelemetry}
               </div>
             </div>
           </div>
@@ -99,7 +108,7 @@ export class BriefingOverlay {
 
             <div>
               <div class="mono" style="font-size:9.5px; color:var(--text-muted); letter-spacing:0.1em; margin-bottom:4px;">
-                RECON POIs (${chapter.mapSize}m × ${chapter.mapSize}m SECTOR)
+                RECON DISTRICTS (${scaleTelemetry})
               </div>
               <div style="display:flex; flex-wrap:wrap; gap:4px;">${poiHtml}</div>
             </div>

@@ -832,7 +832,7 @@ export class PlayerController {
     for (let i = 0; i < candidates.length; i++) {
       const c = candidates[i];
       const dist = camera.position.distanceTo(c.pos);
-      if (dist < 1.5 || dist > 95) continue;
+      if (dist < 1.5 || dist > 145) continue;
 
       this._vAimProj.copy(c.pos).project(camera);
       if (this._vAimProj.z < -1 || this._vAimProj.z > 1) continue;
@@ -1057,18 +1057,19 @@ export class PlayerController {
     this._vForward.set(-Math.sin(this.yaw), 0, -Math.cos(this.yaw));
     this._vRight.set(Math.cos(this.yaw), 0, -Math.sin(this.yaw));
 
-    // Encumbrance & Adrenaline modifiers
+    // Encumbrance & Adrenaline modifiers (meaningful full-bag tension across 320m-480m cities!)
     const encTier = this.getEncumbranceTier();
     const adrenaline = this.adrenalineTimer > 0;
     const limpActive = this.legTrauma && !adrenaline;
     const weightSpeedMult = adrenaline
       ? 1.15
       : encTier === 'overburdened'
-      ? 0.74
+      ? 0.72
       : encTier === 'loaded'
-      ? 0.9
+      ? 0.87
       : 1.0;
-    const sprintDrainMult = encTier === 'loaded' ? 1.25 : 1.0;
+    const sprintDrainMult = encTier === 'loaded' ? 1.32 : 1.0;
+    const encRegenMult = encTier === 'overburdened' ? 0.68 : encTier === 'loaded' ? 0.82 : 1.0;
     const rollStaminaCost = encTier === 'overburdened' && !adrenaline ? 34 : 24;
 
     // Dive-Roll (clears crouch cleanly via inputManager.setCrouch(false) — fixes P1-2!)
@@ -1136,26 +1137,33 @@ export class PlayerController {
         !limpActive &&
         (encTier !== 'overburdened' || adrenaline);
 
-      let speed = 5.4;
+      let speed = 5.15;
       if (canSprint) {
         // Sprinting cancels channeled actions cleanly (#7)
         if (this.activeAction) this.cancelAction();
-        speed = 8.4;
+        speed = 8.25;
         this.isSprinting = true;
         this.sprintLocked = input.sprintLocked;
-        this.stamina = Math.max(0, this.stamina - 19 * sprintDrainMult * dt);
+        this.stamina = Math.max(0, this.stamina - 16.5 * sprintDrainMult * dt);
         if (this.stamina < 4) {
           this.staminaExhausted = true;
         }
       } else {
-        if (this.isCrouching) speed = 3.15;
+        if (this.isCrouching) speed = 3.2;
         else if (this.isAds) speed = 3.55;
         if (limpActive) speed *= 0.72;
         if (this.activeAction) speed *= 0.55;
 
-        // Clean stamina regen in ALL non-sprinting states (standing, crouched, ADS!)
-        const baseRegen = this.isCrouching || !moving ? 27 : 20;
-        const regenRate = baseRegen * (adrenaline ? 1.5 : 1.0);
+        // Crisp stamina regen out of combat (~25/s light non-sprint) while keeping firefights & loaded bags tense
+        const inCombat = this.lastLoudShotAge < 4.0 || this.suppression > 0.15;
+        const baseRegen = inCombat
+          ? this.isCrouching || !moving
+            ? 22
+            : 17
+          : this.isCrouching || !moving
+          ? 28
+          : 25;
+        const regenRate = baseRegen * encRegenMult * (adrenaline ? 1.5 : 1.0);
         this.stamina = Math.min(this.maxStamina, this.stamina + regenRate * dt);
         if (this.staminaExhausted && this.stamina >= 25) {
           this.staminaExhausted = false;

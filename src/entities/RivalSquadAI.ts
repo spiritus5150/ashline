@@ -168,6 +168,9 @@ export class RivalSquadAI implements HumanTarget {
 
   // Combat & tactical state
   private homePos = new THREE.Vector3();
+  private districtId: string | null = null;
+  private districtAnchor = new THREE.Vector3();
+  private districtRadius = 32;
   private patrolTarget = new THREE.Vector3();
   private patrolWait = 0;
   private fireCd = 0;
@@ -188,6 +191,9 @@ export class RivalSquadAI implements HumanTarget {
   private isSprinting = false;
   private activeActionKind: PlayerActionKind | null = null;
   private activeActionProgress = 0;
+  private cachedCoverSpot: THREE.Vector3 | null = null;
+  private coverSearchCd = 0;
+  private isCulledFar = false;
 
   // Scratch vectors
   private readonly _v0 = new THREE.Vector3();
@@ -215,6 +221,7 @@ export class RivalSquadAI implements HumanTarget {
       this.pos.y = getHeightAt(this.pos.x, this.pos.z);
     }
     this.homePos.copy(this.pos);
+    this.districtAnchor.copy(this.pos);
     this.patrolTarget.copy(this.pos);
 
     const mult = blackoutMode ? 1.24 : 1.0;
@@ -248,6 +255,17 @@ export class RivalSquadAI implements HumanTarget {
     this.rig.attachWeapon(builtGun.group, this.weaponId);
 
     scene.add(this.root);
+  }
+
+  /** Anchors this rival to a neighborhood POI district for open-world scavenging/garrison ecology. */
+  setDistrictAnchor(districtId: string, anchor: THREE.Vector3, radius: number): void {
+    this.districtId = districtId;
+    this.districtAnchor.copy(anchor);
+    this.districtRadius = clamp(radius, 18, 64);
+  }
+
+  getDistrictId(): string | null {
+    return this.districtId;
   }
 
   getMuzzleWorldPos(out?: THREE.Vector3): THREE.Vector3 {
@@ -519,35 +537,40 @@ export class RivalSquadAI implements HumanTarget {
       onThrowFlushFlare?: (origin: THREE.Vector3, targetPos: THREE.Vector3) => void;
       onHijackStateChange?: (hijacking: boolean, completed: boolean, rival: RivalSquadAI) => void;
       onRadioBark?: (sender: string, text: string) => void;
-    }
+    },
+    distressCachePos: THREE.Vector3 | null = null
   ): void {
-    // Distance-cull far rival details/weapons in storm fog to stay lean on mobile draw calls (Blocker #1B)
+    // CRITICAL DRAW-CALL BUDGET (<= 140 total!):
+    // Hide far rival SkinnedMesh (> 105m) & weapon (> 52m) while keeping macro neighborhood ecology alive!
     const distToPlayer = Math.hypot(this.pos.x - playerCtx.pos.x, this.pos.z - playerCtx.pos.z);
-    this.root.visible = distToPlayer < 88;
+    this.isCulledFar = distToPlayer > 105;
+    this.root.visible = !this.isCulledFar;
     if (this.weaponVisualMesh) {
-      this.weaponVisualMesh.visible = this.alive && distToPlayer < 48;
+      this.weaponVisualMesh.visible = this.alive && distToPlayer <= 52;
     }
 
-    // Physical multi-joint death collapse update (plays out cleanly for 1.3s!)
+    // Physical multi-joint death collapse update (plays out cleanly for 1.35s when visible!)
     if (!this.alive) {
       if (this.deathTimer < 1.35) {
         this.deathTimer += dt;
         this.root.position.copy(this.pos);
         this.root.rotation.y = this.yaw + Math.PI;
-        this.rig.update({
-          dt,
-          timeSec,
-          velX: 0,
-          velZ: 0,
-          yaw: this.yaw,
-          pitch: 0,
-          alive: false,
-          deathElapsed: this.deathTimer,
-          deathHitLocalX: this.deathHitLocalX,
-          deathHitLocalZ: this.deathHitLocalZ,
-          deathWasHeadshot: this.deathWasHeadshot,
-          groundHeightAt: getHeightAt,
-        });
+        if (!this.isCulledFar) {
+          this.rig.update({
+            dt,
+            timeSec,
+            velX: 0,
+            velZ: 0,
+            yaw: this.yaw,
+            pitch: 0,
+            alive: false,
+            deathElapsed: this.deathTimer,
+            deathHitLocalX: this.deathHitLocalX,
+            deathHitLocalZ: this.deathHitLocalZ,
+            deathWasHeadshot: this.deathWasHeadshot,
+            groundHeightAt: getHeightAt,
+          });
+        }
       }
       return;
     }
@@ -557,6 +580,7 @@ export class RivalSquadAI implements HumanTarget {
     this.fireCd = Math.max(0, this.fireCd - dt);
     this.staggerTimer = Math.max(0, this.staggerTimer - dt);
     this.flushFlareCd = Math.max(0, this.flushFlareCd - dt);
+    this.coverSearchCd = Math.max(0, this.coverSearchCd - dt);
     this.lkpTimer = Math.max(0, this.lkpTimer - dt);
     if (this.lkpTimer <= 0) this.lastKnownEnemyPos = null;
     this.lastLoudShotAge += dt;
@@ -574,13 +598,14 @@ export class RivalSquadAI implements HumanTarget {
       return;
     }
 
-    // 1. THERMAL SWEEP OR IMMINENT HARVESTER BEAM -> SPRINT TO SHELTER ZONE!
+    // 1. THERMAL SWEEP OR ROAMING HARVESTER ENTERING STREET -> FLEE INDOORS UNDER SOLID ROOF!
     let threateningHarvester: TriPodAI | null = null;
+    const harvStreetWarnDist = this.faction === 'ash_runner' ? 46 : 36;
     for (let i = 0; i < tripods.length; i++) {
       const tp = tripods[i];
       if (!tp.alive || tp.kind !== 'harvester') continue;
       const d = Math.hypot(tp.pos.x - this.pos.x, tp.pos.z - this.pos.z);
-      if (d < 34 || (tp.isBeamLocking() && d < 52)) {
+      if (d < harvStreetWarnDist || (tp.isBeamLocking() && d < 64)) {
         threateningHarvester = tp;
         break;
       }
@@ -595,6 +620,15 @@ export class RivalSquadAI implements HumanTarget {
       this.aiState = 'flee';
       this.isHijacking = false;
       this.panicLevel = 1.0;
+
+      // Already safely indoors under a roof? Hunker down inside until the Harvester passes!
+      if (this.underRoof) {
+        this.isCrouching = true;
+        if (threateningHarvester) this.facePoint(threateningHarvester.pos, dt * 4);
+        this.syncRig(dt, timeSec, prevX, prevZ, getHeightAt, colliders);
+        return;
+      }
+
       const sh = this.findNearestShelter(shelters);
       if (sh) {
         const dSh = Math.hypot(sh.center.x - this.pos.x, sh.center.z - this.pos.z);
@@ -611,7 +645,7 @@ export class RivalSquadAI implements HumanTarget {
           .subVectors(this.pos, threateningHarvester.pos)
           .setY(0)
           .normalize()
-          .multiplyScalar(18)
+          .multiplyScalar(20)
           .add(this.pos);
         this.isSprinting = true;
         this.steerToward(away, 5.7, dt, colliders, mapHalfSize, getHeightAt);
@@ -645,7 +679,7 @@ export class RivalSquadAI implements HumanTarget {
       } else {
         this.isHijacking = false;
         this.isSprinting = true;
-        this.steerToward(activeLoudExtractPos, 5.4, dt, colliders, mapHalfSize, getHeightAt);
+        this.steerToward(activeLoudExtractPos, 5.5, dt, colliders, mapHalfSize, getHeightAt);
         this.syncRig(dt, timeSec, prevX, prevZ, getHeightAt, colliders);
         return;
       }
@@ -657,10 +691,10 @@ export class RivalSquadAI implements HumanTarget {
       }
     }
 
-    // 3. SENSE VISIBLE HOSTILE HUMANS & STALKERS (Strict LOS — zero shooting through walls! P1-3!)
+    // 3. SENSE VISIBLE HOSTILE HUMANS & STALKERS (Strict LOS via 25x faster SpatialColliderGrid!)
     this._vEye.set(this.pos.x, this.pos.y + 1.48, this.pos.z);
     let enemyHuman: HumanTarget | null = null;
-    let bestHumanDist = this.faction === 'iron_choir' ? 48 : 40;
+    let bestHumanDist = this.faction === 'iron_choir' ? 50 : 42;
 
     for (let i = 0; i < allHumans.length; i++) {
       const h = allHumans[i];
@@ -796,7 +830,11 @@ export class RivalSquadAI implements HumanTarget {
             this.isPeeking = !this.isPeeking;
             this.peekTimer = this.isPeeking ? 1.5 : 1.35;
           }
-          const coverSpot = this.findLowCoverNear(this.pos, enemyHuman.pos, colliders, 12);
+          if (this.coverSearchCd <= 0) {
+            this.coverSearchCd = 0.55;
+            this.cachedCoverSpot = this.findLowCoverNear(this.pos, enemyHuman.pos, colliders, 12);
+          }
+          const coverSpot = this.cachedCoverSpot;
           if (coverSpot && coverSpot.distanceTo(this.pos) > 1.8) {
             this.steerToward(coverSpot, 4.1, dt, colliders, mapHalfSize, getHeightAt, enemyHuman.pos);
           } else if (dist > 24) {
@@ -838,7 +876,7 @@ export class RivalSquadAI implements HumanTarget {
       return;
     }
 
-    // 7. NON-COMBAT FACTION BEHAVIORS (LKP Investigate, Supply Drop contest, Flares, Scavenge, Patrol)
+    // 7. NON-COMBAT NEIGHBORHOOD ECOLOGY (LKP, Flares, Supply Drop / Distress Cache / Extract Contest, Scavenge, Garrison)
     if (this.lastKnownEnemyPos) {
       const dLkp = Math.hypot(this.lastKnownEnemyPos.x - this.pos.x, this.lastKnownEnemyPos.z - this.pos.z);
       if (dLkp > 3.2) {
@@ -846,36 +884,71 @@ export class RivalSquadAI implements HumanTarget {
       } else {
         this.lastKnownEnemyPos = null;
       }
-    } else if (flares.length > 0 && this.pos.distanceTo(flares[0].pos) < 36) {
+    } else if (flares.length > 0 && this.pos.distanceTo(flares[0].pos) < 38) {
       const dFl = this.pos.distanceTo(flares[0].pos);
       if (dFl > 5.0) {
         this.steerToward(flares[0].pos, 3.5, dt, colliders, mapHalfSize, getHeightAt);
       }
-    } else if (supplyDropPos && this.pos.distanceTo(supplyDropPos) < 65 && this.pos.distanceTo(supplyDropPos) > 5.5) {
-      // Both factions converge to contest active Supply Pod Drop!
-      this.steerToward(supplyDropPos, this.faction === 'iron_choir' ? 4.3 : 4.0, dt, colliders, mapHalfSize, getHeightAt);
-    } else if (this.faction === 'iron_choir' && activeLoudExtractPos) {
-      // Non-hijacker Choir squadmates converge to provide overwatch around active extraction!
+    } else if (
+      supplyDropPos &&
+      this.pos.distanceTo(supplyDropPos) < (this.faction === 'iron_choir' ? 165 : 92) &&
+      this.pos.distanceTo(supplyDropPos) > 6.0
+    ) {
+      // Iron Choir squads & nearby Ash-Runners march to contest active Supply Pod Drop!
+      this.steerToward(
+        supplyDropPos,
+        this.faction === 'iron_choir' ? 4.4 : 4.0,
+        dt,
+        colliders,
+        mapHalfSize,
+        getHeightAt
+      );
+    } else if (
+      distressCachePos &&
+      this.pos.distanceTo(distressCachePos) < (this.faction === 'iron_choir' ? 95 : 85) &&
+      this.pos.distanceTo(distressCachePos) > 6.5
+    ) {
+      // Nearby neighborhood scavengers / patrols converge on newly broadcast Distress Caches!
+      this.steerToward(
+        distressCachePos,
+        this.faction === 'iron_choir' ? 4.1 : 3.8,
+        dt,
+        colliders,
+        mapHalfSize,
+        getHeightAt
+      );
+    } else if (
+      this.faction === 'iron_choir' &&
+      activeLoudExtractPos &&
+      Math.hypot(activeLoudExtractPos.x - this.pos.x, activeLoudExtractPos.z - this.pos.z) < 210
+    ) {
+      // Non-hijacker Iron Choir squadmates converge across neighborhoods to contest active extraction!
       const dEx = Math.hypot(activeLoudExtractPos.x - this.pos.x, activeLoudExtractPos.z - this.pos.z);
       if (dEx > 12) {
-        this.steerToward(activeLoudExtractPos, 4.6, dt, colliders, mapHalfSize, getHeightAt);
+        this.steerToward(activeLoudExtractPos, 4.7, dt, colliders, mapHalfSize, getHeightAt);
       }
     } else if (this.faction === 'ash_runner') {
-      // Ash-Runner Scavenging State (crouch & channel 2.4s loot!)
+      // Ash-Runner Neighborhood House/Clinic Scavenging State (crouch & channel 2.4s loot!)
       this.aiState = 'scavenge';
       let nearestCrate: LootContainer | null = null;
-      let minD = 42;
+      let minScore = 66;
       for (let i = 0; i < containers.length; i++) {
         const c = containers[i];
         if (c.opened || c.isObjective || c.items.length === 0) continue;
-        const d = Math.hypot(c.pos.x - this.pos.x, c.pos.z - this.pos.z);
-        if (d < minD) {
-          minD = d;
+        const dMe = Math.hypot(c.pos.x - this.pos.x, c.pos.z - this.pos.z);
+        if (dMe > 62) continue;
+        const dDist = Math.hypot(c.pos.x - this.districtAnchor.x, c.pos.z - this.districtAnchor.z);
+        if (dDist > this.districtRadius + 30) continue;
+        // Prefer crates inside our neighborhood block
+        const effScore = dMe + dDist * 0.15;
+        if (effScore < minScore) {
+          minScore = effScore;
           nearestCrate = c;
         }
       }
       if (nearestCrate) {
-        if (minD > 2.2) {
+        const dCrate = Math.hypot(nearestCrate.pos.x - this.pos.x, nearestCrate.pos.z - this.pos.z);
+        if (dCrate > 2.2) {
           this.scavengeTimer = 0;
           this.scavengeCrateId = null;
           this.steerToward(nearestCrate.pos, 3.7, dt, colliders, mapHalfSize, getHeightAt);
@@ -903,7 +976,7 @@ export class RivalSquadAI implements HumanTarget {
         this.runPatrol(dt, colliders, mapHalfSize, getHeightAt);
       }
     } else {
-      // Iron Choir disciplined perimeter patrol around home post
+      // Iron Choir disciplined perimeter patrol around assigned armory / FOB / university district
       this.runPatrol(dt, colliders, mapHalfSize, getHeightAt);
     }
 
@@ -918,21 +991,22 @@ export class RivalSquadAI implements HumanTarget {
   ): void {
     this.aiState = 'patrol';
     const dPt = Math.hypot(this.patrolTarget.x - this.pos.x, this.patrolTarget.z - this.pos.z);
-    if (dPt < 2.2) {
+    if (dPt < 2.6) {
       this.patrolWait -= dt;
       if (this.patrolWait <= 0) {
-        this.patrolWait = 2.5 + Math.random() * 2.5;
+        this.patrolWait = 2.4 + Math.random() * 2.8;
         const ang = Math.random() * Math.PI * 2;
-        const rad = 5 + Math.random() * 9;
-        const limit = mapHalfSize - 6;
+        const maxR = clamp(this.districtRadius * 0.72, 12, 32);
+        const rad = 8 + Math.random() * Math.max(6, maxR - 8);
+        const limit = mapHalfSize - 8;
         this.patrolTarget.set(
-          clamp(this.homePos.x + Math.cos(ang) * rad, -limit, limit),
+          clamp(this.districtAnchor.x + Math.cos(ang) * rad, -limit, limit),
           this.pos.y,
-          clamp(this.homePos.z + Math.sin(ang) * rad, -limit, limit)
+          clamp(this.districtAnchor.z + Math.sin(ang) * rad, -limit, limit)
         );
       }
     } else {
-      this.steerToward(this.patrolTarget, 2.8, dt, colliders, mapHalfSize, getHeightAt);
+      this.steerToward(this.patrolTarget, this.faction === 'iron_choir' ? 3.0 : 2.9, dt, colliders, mapHalfSize, getHeightAt);
     }
   }
 
@@ -996,6 +1070,10 @@ export class RivalSquadAI implements HumanTarget {
 
     this.root.position.copy(this.pos);
     this.root.rotation.y = this.yaw + Math.PI;
+
+    // Skip expensive 24-bone IK when SkinnedMesh is distance-culled (> 105m) while preserving live macro patrol!
+    if (this.isCulledFar) return;
+
     this.rig.update({
       dt,
       timeSec,

@@ -53,8 +53,8 @@ interface LegacyEffect {
 const MAX_RAIN_STREAKS = 840;
 const MAX_SPLASHES = 88;
 const MAX_ASH_EMBERS = 180;
-const MAX_FIRE_TONGUES = 80;
-const MAX_FIRE_SMOKE = 96;
+const MAX_FIRE_TONGUES = 144;
+const MAX_FIRE_SMOKE = 160;
 const EXTRACT_SMOKE_COUNT = 14;
 const FLARE_LIGHT_SLOT = 2;
 const PRIMARY_FIRE_LIGHT_SLOT = 3;
@@ -614,6 +614,7 @@ export class WeatherFX {
       ry -= this.rainSpeeds[i] * dt;
       rx -= 3.6 * dt;
 
+      if (rx < -23) rx += 46;
       if (ry < 0) {
         ry = 20 + Math.random() * 5;
         rx = (Math.random() - 0.5) * 46;
@@ -647,8 +648,10 @@ export class WeatherFX {
     for (let i = 0; i < sc; i++) {
       const sp = this.splashes[i];
       sp.age += dt;
-      if (sp.age >= sp.maxAge) {
-        sp.age = 0;
+      const outOfRange =
+        Math.abs(sp.x - playerPos.x) > 22 || Math.abs(sp.z - playerPos.z) > 22;
+      if (sp.age >= sp.maxAge || outOfRange) {
+        sp.age = outOfRange ? Math.random() * sp.maxAge * 0.6 : 0;
         sp.maxAge = 0.24 + Math.random() * 0.2;
         sp.x = playerPos.x + (Math.random() - 0.5) * 32;
         sp.z = playerPos.z + (Math.random() - 0.5) * 32;
@@ -676,6 +679,10 @@ export class WeatherFX {
       let ax = this.ashOffsets[i * 3] + Math.sin(timeSec * 0.85 + i) * 1.15 * dt;
       let ay = this.ashOffsets[i * 3 + 1] + (0.6 + (i % 5) * 0.14) * dt;
       let az = this.ashOffsets[i * 3 + 2] + Math.cos(timeSec * 0.72 + i) * 0.9 * dt;
+      if (ax > 22) ax -= 44;
+      else if (ax < -22) ax += 44;
+      if (az > 22) az -= 44;
+      else if (az < -22) az += 44;
       if (ay > 14) {
         ay = 0.15;
         ax = (Math.random() - 0.5) * 44;
@@ -693,11 +700,21 @@ export class WeatherFX {
     }
     this.ashMesh.instanceMatrix.needsUpdate = true;
 
-    // --- 4. Update instanced fire tongues & rising dark ash smoke plumes ---
+    // --- 4. Update instanced fire tongues & rising dark ash smoke plumes (2 draw calls total) ---
+    const fireMaxDistSq = 250 * 250;
     if (this.fireParticles.length > 0) {
       for (let i = 0; i < this.fireParticles.length; i++) {
         const fp = this.fireParticles[i];
         const site = this.fireSites[fp.siteIdx];
+        const ddx = site.pos.x - playerPos.x;
+        const ddz = site.pos.z - playerPos.z;
+        if (ddx * ddx + ddz * ddz > fireMaxDistSq) {
+          this._dummy.position.copy(site.pos);
+          this._dummy.scale.setScalar(0);
+          this._dummy.updateMatrix();
+          this.fireMesh.setMatrixAt(i, this._dummy.matrix);
+          continue;
+        }
         const wave = Math.sin(timeSec * fp.speed + fp.phase);
         const wave2 = Math.cos(timeSec * (fp.speed * 1.43) + fp.phase * 1.7);
         const fx = site.pos.x + fp.offsetX + wave * 0.08;
@@ -720,6 +737,15 @@ export class WeatherFX {
       for (let i = 0; i < this.smokeParticles.length; i++) {
         const sp = this.smokeParticles[i];
         const site = this.fireSites[sp.siteIdx];
+        const ddx = site.pos.x - playerPos.x;
+        const ddz = site.pos.z - playerPos.z;
+        if (ddx * ddx + ddz * ddz > fireMaxDistSq) {
+          this._dummy.position.copy(site.pos);
+          this._dummy.scale.setScalar(0);
+          this._dummy.updateMatrix();
+          this.smokeMesh.setMatrixAt(i, this._dummy.matrix);
+          continue;
+        }
         const cyc = (timeSec * sp.speed + sp.phase) % 1.0;
         const rise = cyc * (6.5 * site.scale);
         const sx = site.pos.x + sp.driftX * cyc * 3.0 + Math.sin(timeSec + i) * 0.35 * cyc;
@@ -739,8 +765,25 @@ export class WeatherFX {
       this.smokeMesh.instanceMatrix.needsUpdate = true;
     }
 
-    // Subtle organic flicker on MapBuilder's primary fire pooled light (slot 3)
-    if (this.sceneRenderer && this.primaryFirePos) {
+    // Track nearest fire site across 480m world on pre-allocated pooled light slot 3 (ZERO new PointLights!)
+    if (this.sceneRenderer && this.fireSites.length > 0) {
+      let bestSite = this.fireSites[0];
+      let bestDistSq = Infinity;
+      for (let i = 0; i < this.fireSites.length; i++) {
+        const s = this.fireSites[i];
+        const dx = s.pos.x - playerPos.x;
+        const dz = s.pos.z - playerPos.z;
+        const d2 = dx * dx + dz * dz;
+        if (d2 < bestDistSq) {
+          bestDistSq = d2;
+          bestSite = s;
+        }
+      }
+      if (!this.primaryFirePos) this.primaryFirePos = bestSite.pos.clone();
+      else this.primaryFirePos.copy(bestSite.pos);
+      this.primaryFireBaseIntensity =
+        bestSite.kind === 'crater' ? 11.5 : bestSite.kind === 'vehicle' ? 7.4 : 5.4;
+
       const flicker =
         this.primaryFireBaseIntensity +
         Math.sin(timeSec * 13.5) * 0.95 +
@@ -750,7 +793,7 @@ export class WeatherFX {
         this.primaryFirePos,
         0xff621a,
         Math.max(2.0, flicker),
-        26
+        bestSite.kind === 'crater' ? 32 : 26
       );
     }
 

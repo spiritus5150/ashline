@@ -133,6 +133,8 @@ export class ShelterHubUI {
         const ch = CHAPTERS[cid];
         const unlocked = save.unlockedChapters.includes(cid);
         const done = save.completedChapters.includes(cid);
+        const districts = ch.neighborhoodCount ?? ch.pois.length;
+        const enterableShort = ch.enterableCount ? ` · ${ch.enterableCount} BLDGS` : '';
         const tags: string[] = [];
         if (ch.hasThermalSweep) tags.push('SWEEP');
         if (ch.hasSupplyDrop) tags.push('DROP');
@@ -145,6 +147,9 @@ export class ShelterHubUI {
                 ${ch.numberLabel} ${done ? '✓' : unlocked ? '' : '🔒'}
               </div>
               <div style="font-family:var(--font-display); font-size:14px; letter-spacing:0.06em; line-height:1.15;">${ch.title}</div>
+              <div class="mono" style="font-size:8.8px; color:var(--cyan); opacity:0.92; white-space:nowrap;">
+                ${ch.mapSize}×${ch.mapSize}m · ${districts} DIST${enterableShort}
+              </div>
               <div class="mono" style="font-size:9.5px; color:var(--text-muted);">
                 ${ch.harvesters}H · ${ch.stalkers}S · +${ch.rewardScrip} SC
               </div>
@@ -159,6 +164,10 @@ export class ShelterHubUI {
           </div>
         `;
       }).join('');
+
+      const selDistricts = sel.neighborhoodCount ?? sel.pois.length;
+      const selEnterable = sel.enterableCount ? ` · ${sel.enterableCount} ENTERABLE BUILDINGS` : '';
+      const selScaleTelemetry = `${sel.mapSize}×${sel.mapSize}m · ${selDistricts} DISTRICTS${selEnterable}`;
 
       const poiTags = sel.pois
         .map(
@@ -182,7 +191,10 @@ export class ShelterHubUI {
                 <span class="panel-title">${sel.title} — ${sel.subtitle}</span>
                 ${hazardPills.join('')}
               </div>
-              <div class="mono" style="font-size:10.5px; color:#c8d4e0; margin-top:4px;">
+              <div class="mono" style="font-size:10px; color:var(--cyan); margin-top:3px;">
+                OPEN-WORLD SECTOR: ${selScaleTelemetry}
+              </div>
+              <div class="mono" style="font-size:10.5px; color:#c8d4e0; margin-top:3px;">
                 KIT: ${primName} + ${WEAPONS[save.loadout.sidearm].name} | ${armorDef.name} (${armorDef.maxArmor} ARM) | LOCKBOX ${lockboxUsed}/${lockboxCap} | STASH ${stashCount} ITEMS
               </div>
               <div class="mono" style="font-size:10px; color:var(--text-muted); margin-top:2px;">

@@ -4,6 +4,7 @@ import { assetLoader, ModelKey } from '../core/AssetLoader';
 import { WorldCollider } from '../rendering/MapBuilder';
 import { ActiveFlare } from '../rendering/WeatherFX';
 import { CombatVFX } from '../rendering/CombatVFX';
+import { PatrolGraphNode } from '../types/game';
 import {
   hasLineOfSight,
   raycastWorld,
@@ -450,7 +451,30 @@ export class TriPodAI {
   private shriekRingTimer = 0;
   private stalkerFireCd = 0;
   private hornCooldown = 2.6; // 2.5s+ spawn grace prevents Frame-1 Horn spam (Blocker #4B)
+  private spawnGraceTimer = 2.6;
   private steamAccum = 0;
+
+  // Cross-city PatrolGraph macro roaming, peer de-confliction & intersection 360° sweep
+  private patrolGraph: PatrolGraphNode[] = [];
+  private patrolNodeMap = new Map<string, PatrolGraphNode>();
+  private currentNodeId: string | null = null;
+  private targetNodeId: string | null = null;
+  private prevNodeId: string | null = null;
+  private recentNodeIds: string[] = [];
+  private nodeVisitCounts = new Map<string, number>();
+  private patrolTargetPos = new THREE.Vector3();
+  private peerId: string;
+  private peerTripods: TriPodAI[] = [];
+  private intersectionSweepTimer = 0;
+  private intersectionSweepDuration = 4.2;
+  private intersectionSweepDir: 1 | -1 = 1;
+  private stalkerDoorwayScanTimer = 0;
+  private stalkerStuckTimer = 0;
+  private lastStalkerProgressPos = new THREE.Vector3();
+  private investigateTravelTimer = 0;
+  private investigateSweepTimer = 0;
+  private investigateSweepDir: 1 | -1 = 1;
+  private pendingDivertHorn = false;
 
   // Shared leg batcher (6 draw calls for ALL TriPod legs across the raid!)
   private legBatcher: TriPodLegBatcher | null;
@@ -516,9 +540,12 @@ export class TriPodAI {
     blackoutMode: boolean,
     isBoss = false,
     getHeightAt?: (x: number, z: number) => number,
-    legBatcher: TriPodLegBatcher | null = null
+    legBatcher: TriPodLegBatcher | null = null,
+    patrolGraph?: PatrolGraphNode[],
+    peerTripods?: TriPodAI[]
   ) {
     this.id = id;
+    this.peerId = id;
     this.kind = kind;
     this.isBoss = isBoss;
     this.scaleMult = isBoss ? 1.18 : 1.0;
@@ -528,6 +555,8 @@ export class TriPodAI {
     if (getHeightAt) {
       this.pos.y = getHeightAt(this.pos.x, this.pos.z);
     }
+    this.lastStalkerProgressPos.copy(this.pos);
+    this.patrolTargetPos.copy(route[1] ?? route[0]);
 
     const hpMult = blackoutMode ? 1.32 : 1.0;
     if (kind === 'harvester') {
@@ -558,6 +587,10 @@ export class TriPodAI {
     bodyModel.traverse((o) => {
       const mesh = o as THREE.Mesh;
       if (mesh.isMesh) {
+        if (kind === 'harvester') {
+          // Harvesters tower over distant neighborhoods out to 260m+ without frustum flicker
+          mesh.frustumCulled = false;
+        }
         if (o.name.includes('Eye_Core')) {
           this.eyeNode = o;
           const srcMat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
@@ -584,8 +617,8 @@ export class TriPodAI {
     });
 
     // Volumetric Fresnel Searchlight Cone (ZERO new THREE.PointLight() — Gate 8 <= 6 PointLights!)
-    const coneLen = kind === 'harvester' ? 42 * this.scaleMult : 19;
-    const coneRad = kind === 'harvester' ? 11.5 * this.scaleMult : 4.2;
+    const coneLen = kind === 'harvester' ? 46 * this.scaleMult : 20;
+    const coneRad = kind === 'harvester' ? 12.2 * this.scaleMult : 4.4;
     this.coneGeo = new THREE.ConeGeometry(coneRad, coneLen, 20, 1, true);
     this.coneGeo.translate(0, -coneLen * 0.5, 0);
     this.coneGeo.rotateX(-Math.PI * 0.28);
@@ -627,6 +660,9 @@ export class TriPodAI {
       blending: THREE.AdditiveBlending,
     });
     this.coneMesh = new THREE.Mesh(this.coneGeo, this.coneMat);
+    if (kind === 'harvester') {
+      this.coneMesh.frustumCulled = false;
+    }
     if (this.stalkerHeadPivot) {
       this.coneMesh.position.set(0, -0.05, 0.95);
       this.stalkerHeadPivot.add(this.coneMesh);
@@ -683,10 +719,257 @@ export class TriPodAI {
       });
     }
 
+    if (peerTripods && peerTripods.length > 0) {
+      this.peerTripods = peerTripods;
+    }
+    if (patrolGraph && patrolGraph.length > 0) {
+      this.setPatrolGraph(patrolGraph, id, peerTripods);
+    }
+
     this.bodyGroup.updateMatrixWorld(true);
     this.updateWorldMarkers();
     this.updateIKLegs(0.016, 0, getHeightAt ?? (() => 0), () => {});
     scene.add(this.root);
+  }
+
+  /**
+   * Binds the city-wide street/avenue PatrolGraph for cross-neighborhood macro roaming
+   * with last-5 node memory and peer-Harvester district de-confliction.
+   */
+  setPatrolGraph(graph: PatrolGraphNode[], peerId?: string, peers?: TriPodAI[]): void {
+    if (peerId) this.peerId = peerId;
+    if (peers) this.peerTripods = peers;
+
+    this.patrolGraph = graph;
+    this.patrolNodeMap.clear();
+    for (let i = 0; i < graph.length; i++) {
+      this.patrolNodeMap.set(graph[i].id, graph[i]);
+    }
+
+    this.recentNodeIds.length = 0;
+    this.nodeVisitCounts.clear();
+    this.prevNodeId = null;
+    this.currentNodeId = null;
+    this.targetNodeId = null;
+
+    if (graph.length === 0) return;
+
+    const startNode = this.findClosestGraphNode(this.pos.x, this.pos.z);
+    if (!startNode) return;
+    let graphHalf = 140;
+    for (let i = 0; i < graph.length; i++) {
+      const m = Math.max(Math.abs(graph[i].x), Math.abs(graph[i].z)) + 16;
+      if (m > graphHalf) graphHalf = m;
+    }
+    this.currentNodeId = startNode.id;
+    this.recordNodeVisit(startNode.id);
+    this.pickNextPatrolNode(startNode, graphHalf);
+  }
+
+  setPeerTripods(peers: TriPodAI[]): void {
+    this.peerTripods = peers;
+    // Re-evaluate initial corridor with full peer awareness so dual Harvesters immediately split across city halves!
+    if (this.patrolGraph.length > 0 && this.currentNodeId) {
+      let graphHalf = 140;
+      for (let i = 0; i < this.patrolGraph.length; i++) {
+        const m = Math.max(Math.abs(this.patrolGraph[i].x), Math.abs(this.patrolGraph[i].z)) + 16;
+        if (m > graphHalf) graphHalf = m;
+      }
+      const sameKindPeers = this.peerTripods.filter((p) => p.alive && p.kind === this.kind);
+      const myRank = sameKindPeers.indexOf(this);
+      const conflict = this.peerTripods.some(
+        (p) =>
+          p !== this &&
+          p.id !== this.peerId &&
+          p.alive &&
+          p.kind === this.kind &&
+          p.getCurrentTargetNodeId() === this.targetNodeId
+      );
+      if (conflict || myRank > 0) {
+        const cur = this.patrolNodeMap.get(this.currentNodeId);
+        if (cur) this.pickNextPatrolNode(cur, graphHalf);
+      }
+    }
+  }
+
+  getCurrentNodeId(): string | null {
+    return this.currentNodeId;
+  }
+
+  getCurrentTargetNodeId(): string | null {
+    return this.targetNodeId;
+  }
+
+  getVisitedNodeIds(): string[] {
+    return Array.from(this.nodeVisitCounts.keys());
+  }
+
+  private recordNodeVisit(nodeId: string): void {
+    this.recentNodeIds.push(nodeId);
+    if (this.recentNodeIds.length > 5) {
+      this.recentNodeIds.shift();
+    }
+    this.nodeVisitCounts.set(nodeId, (this.nodeVisitCounts.get(nodeId) ?? 0) + 1);
+  }
+
+  private findClosestGraphNode(x: number, z: number): PatrolGraphNode | null {
+    let best: PatrolGraphNode | null = null;
+    let bestD2 = Infinity;
+    for (let i = 0; i < this.patrolGraph.length; i++) {
+      const n = this.patrolGraph[i];
+      const dx = n.x - x;
+      const dz = n.z - z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        best = n;
+      }
+    }
+    return best;
+  }
+
+  private rejoinClosestPatrolNode(mapHalfSize: number): void {
+    if (this.patrolGraph.length === 0) return;
+    const closest = this.findClosestGraphNode(this.pos.x, this.pos.z);
+    if (!closest) return;
+    this.prevNodeId = this.currentNodeId;
+    this.currentNodeId = closest.id;
+    // If already standing right on top of the closest node after an investigation, stride directly to the next corridor!
+    if (Math.hypot(this.pos.x - closest.x, this.pos.z - closest.z) < 10.5) {
+      this.recordNodeVisit(closest.id);
+      this.pickNextPatrolNode(closest, mapHalfSize);
+      return;
+    }
+    this.targetNodeId = closest.id;
+    this.setPatrolTargetForNode(closest, mapHalfSize);
+  }
+
+  private setPatrolTargetForNode(node: PatrolGraphNode, mapHalfSize: number): void {
+    const limit = Math.max(20, mapHalfSize - 10);
+    if (this.kind === 'stalker') {
+      // Stalker hunting packs weave +-12m into alleys/courtyards around street nodes & intersections
+      const detourMag = node.isIntersection || node.isPlaza ? 6 + Math.random() * 6 : 3 + Math.random() * 7;
+      const ang = Math.random() * Math.PI * 2;
+      this.patrolTargetPos.set(
+        clamp(node.x + Math.cos(ang) * detourMag, -limit, limit),
+        this.pos.y,
+        clamp(node.z + Math.sin(ang) * detourMag, -limit, limit)
+      );
+    } else {
+      this.patrolTargetPos.set(
+        clamp(node.x, -limit, limit),
+        this.pos.y,
+        clamp(node.z, -limit, limit)
+      );
+    }
+  }
+
+  /**
+   * Graph-based macro corridor selector:
+   * - Uses last-5 visited node memory buffer (`recentNodeIds`) + global visit counts so TriPods
+   *   never ping-pong or circle one small square (> 200m unique city coverage!).
+   * - Keeps dual Harvesters (Ch2-Ch4) naturally spread across opposite halves of the city.
+   */
+  private pickNextPatrolNode(fromNode: PatrolGraphNode, mapHalfSize: number): void {
+    const candidates: PatrolGraphNode[] = [];
+    for (let i = 0; i < fromNode.neighbors.length; i++) {
+      const nb = this.patrolNodeMap.get(fromNode.neighbors[i]);
+      if (nb) candidates.push(nb);
+    }
+    if (candidates.length === 0) {
+      // Fallback: pick any other node in graph
+      for (let i = 0; i < this.patrolGraph.length; i++) {
+        if (this.patrolGraph[i].id !== fromNode.id) candidates.push(this.patrolGraph[i]);
+      }
+    }
+    if (candidates.length === 0) return;
+
+    const fwdX = Math.sin(this.yaw);
+    const fwdZ = Math.cos(this.yaw);
+    const hasAlt = candidates.length > 1;
+
+    let bestNode = candidates[0];
+    let bestScore = -Infinity;
+
+    for (let i = 0; i < candidates.length; i++) {
+      const cand = candidates[i];
+      let score = Math.random() * 14;
+
+      // 1. Strong anti-backtrack & last-5 memory buffer avoidance
+      if (hasAlt && cand.id === this.prevNodeId) {
+        score -= 145;
+      }
+      const recentIdx = this.recentNodeIds.lastIndexOf(cand.id);
+      if (recentIdx >= 0) {
+        const ageFromEnd = this.recentNodeIds.length - 1 - recentIdx; // 0 = most recent, 4 = oldest
+        score -= 115 - ageFromEnd * 18;
+      }
+
+      // 2. Unvisited / low-visit city coverage encouragement
+      const visits = this.nodeVisitCounts.get(cand.id) ?? 0;
+      score += Math.max(-24, 42 - visits * 16);
+
+      // 3. Boulevard forward momentum so Harvesters stride straight down avenues
+      const dx = cand.x - fromNode.x;
+      const dz = cand.z - fromNode.z;
+      const segLen = Math.max(1, Math.hypot(dx, dz));
+      const dot = (dx * fwdX + dz * fwdZ) / segLen;
+      score += dot * (this.kind === 'harvester' ? 20 : 10);
+
+      // 4. Cross-neighborhood traversal bonus
+      if (cand.districtId && fromNode.districtId && cand.districtId !== fromNode.districtId) {
+        score += 14;
+      }
+
+      // 5. Ch4 Boss (crater/inner rim) vs Escort Harvester (outer Quarantine Ring) gentle territory bias
+      if (this.kind === 'harvester') {
+        const radFromCenter = Math.hypot(cand.x, cand.z);
+        if (this.isBoss) {
+          score += radFromCenter < 155 ? 20 : -10;
+        } else if (this.peerTripods.some((p) => p !== this && p.isBoss && p.alive)) {
+          score += radFromCenter > 105 ? 22 : -12;
+        }
+      }
+
+      // 6. Dual-Harvester & Stalker Pack peer-avoidance scoring (spread across city halves!)
+      for (let p = 0; p < this.peerTripods.length; p++) {
+        const peer = this.peerTripods[p];
+        if (peer === this || peer.id === this.peerId || !peer.alive || peer.kind !== this.kind) continue;
+
+        const peerTargetId = peer.getCurrentTargetNodeId();
+        if (peerTargetId === cand.id) {
+          score -= this.kind === 'harvester' ? 165 : 70;
+        }
+
+        const peerTargetNode = peerTargetId ? this.patrolNodeMap.get(peerTargetId) : null;
+        if (peerTargetNode) {
+          if (cand.districtId && peerTargetNode.districtId === cand.districtId) {
+            score -= this.kind === 'harvester' ? 58 : 22;
+          }
+          const dPeerTarget = Math.hypot(cand.x - peerTargetNode.x, cand.z - peerTargetNode.z);
+          if (this.kind === 'harvester') {
+            score += clamp(dPeerTarget / 150, 0, 1.5) * 52;
+          } else {
+            score += clamp(dPeerTarget / 85, 0, 1.2) * 24;
+          }
+        }
+
+        const dPeerPos = Math.hypot(cand.x - peer.pos.x, cand.z - peer.pos.z);
+        const minSep = this.kind === 'harvester' ? 110 : 48;
+        if (dPeerPos < minSep) {
+          score -= (minSep - dPeerPos) * (this.kind === 'harvester' ? 0.95 : 0.6);
+        }
+      }
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestNode = cand;
+      }
+    }
+
+    this.prevNodeId = fromNode.id;
+    this.targetNodeId = bestNode.id;
+    this.setPatrolTargetForNode(bestNode, mapHalfSize);
   }
 
   /**
@@ -818,21 +1101,65 @@ export class TriPodAI {
     this.coneMat.uniforms.uOpacity.value = opacity;
   }
 
-  alertToNoise(noisePos: THREE.Vector3, radius: number, boostAwareness = 28, fromPlayer = false): void {
+  alertToNoise(
+    noisePos: THREE.Vector3,
+    radius: number,
+    boostAwareness = 28,
+    fromPlayer = false,
+    allowMacroPull = true
+  ): void {
     if (!this.alive || this.state === 'stunned' || this.state === 'firing') return;
-    const extra = this.kind === 'harvester' ? 24 : 16;
     const dist = Math.hypot(this.pos.x - noisePos.x, this.pos.z - noisePos.z);
-    if (dist <= radius + extra) {
+
+    if (this.kind === 'harvester') {
+      const directRadius = radius + 28;
+      // Macro cross-neighborhood pull (175m+!) for loud gunfights, vault breaches, supply drops, extracts
+      const macroRadius = allowMacroPull && radius >= 68 ? Math.max(radius + 95, 185) : directRadius;
+      if (dist > macroRadius) return;
+
+      const wasMacroDivert = dist > 55 && this.state === 'patrol';
       this.investigatePos = noisePos.clone();
-      const prox = 1 - clamp(dist / Math.max(1, radius + extra), 0, 1);
+      this.intersectionSweepTimer = 0;
+      this.investigateTravelTimer = clamp(dist / 4.2 + 12, 18, 46);
+      this.investigateSweepTimer = 12.0 + Math.random() * 4.0;
+      this.investigateSweepDir = Math.random() > 0.5 ? 1 : -1;
+
+      const prox = 1 - clamp(dist / Math.max(1, macroRadius), 0, 1);
+      const gain = boostAwareness * (0.48 + 0.52 * prox);
+      this.awareness = clamp(Math.max(this.awareness + gain, radius >= 68 ? 44 : 0), 0, 96);
+
+      // Gate 6 / Blocker #4B: keep distant macro pulls from flashing false red "BEAM LOCK" player HUD alerts
+      if (fromPlayer && dist <= Math.max(92, radius + 20)) {
+        const pProx = 1 - clamp(dist / Math.max(92, radius + 20), 0, 1);
+        this.playerAwareness = clamp(this.playerAwareness + boostAwareness * (0.35 + 0.65 * pProx), 0, 96);
+      }
+
+      if (this.state === 'patrol' && this.awareness >= 34) {
+        this.state = 'investigate';
+        this.stateTimer = this.investigateTravelTimer;
+        if (wasMacroDivert && this.hornCooldown <= 0 && this.spawnGraceTimer <= 0) {
+          this.pendingDivertHorn = true;
+        }
+      }
+      return;
+    }
+
+    // Stalker neighborhood hearing (pulls across neighboring blocks on loud shots / vault breaches)
+    const stalkerListen = radius >= 68 ? Math.max(radius + 32, 115) : radius + 16;
+    if (dist <= stalkerListen) {
+      this.investigatePos = noisePos.clone();
+      this.stalkerDoorwayScanTimer = 0;
+      this.investigateTravelTimer = clamp(dist / 4.8 + 8, 12, 26);
+      this.investigateSweepTimer = 5.5 + Math.random() * 3.0;
+      const prox = 1 - clamp(dist / Math.max(1, stalkerListen), 0, 1);
       const gain = boostAwareness * (0.45 + 0.55 * prox);
       this.awareness = clamp(this.awareness + gain, 0, 96);
-      if (fromPlayer) {
-        this.playerAwareness = clamp(this.playerAwareness + gain, 0, 96);
+      if (fromPlayer && dist <= Math.max(76, radius + 16)) {
+        this.playerAwareness = clamp(this.playerAwareness + gain * 0.85, 0, 96);
       }
       if (this.state === 'patrol' && this.awareness >= 32) {
         this.state = 'investigate';
-        this.stateTimer = 9.0;
+        this.stateTimer = this.investigateTravelTimer;
       }
     }
   }
@@ -840,15 +1167,20 @@ export class TriPodAI {
   /** Called when a Stalker-Probe completes its 2.2s Telemetry Shriek! */
   receiveTelemetryRelay(targetPos: THREE.Vector3, target: HumanTarget | null): void {
     if (!this.alive || this.kind !== 'harvester' || this.state === 'stunned') return;
+    const dist = Math.hypot(this.pos.x - targetPos.x, this.pos.z - targetPos.z);
     this.investigatePos = targetPos.clone();
+    this.intersectionSweepTimer = 0;
+    this.investigateTravelTimer = clamp(dist / 4.4 + 14, 20, 50);
+    this.investigateSweepTimer = 14.0;
+    this.investigateSweepDir = Math.random() > 0.5 ? 1 : -1;
     this.awareness = Math.max(this.awareness, 85);
     if (target?.faction === 'player') {
-      this.playerAwareness = Math.max(this.playerAwareness, 85);
+      this.playerAwareness = Math.max(this.playerAwareness, dist < 95 ? 85 : 52);
     }
     if (
       target &&
       target.alive &&
-      this.pos.distanceTo(targetPos) < 58 &&
+      dist < 62 &&
       this.state !== 'firing' &&
       this.state !== 'charging'
     ) {
@@ -856,9 +1188,12 @@ export class TriPodAI {
       this.state = 'charging';
       this.stateTimer = this.beamChargeDuration;
       this.chargeEyeDamageAccum = 0;
-    } else if (this.state === 'patrol') {
+    } else if (this.state === 'patrol' || this.state === 'investigate') {
       this.state = 'investigate';
-      this.stateTimer = 14.0;
+      this.stateTimer = this.investigateTravelTimer;
+      if (dist > 55 && this.hornCooldown <= 0 && this.spawnGraceTimer <= 0) {
+        this.pendingDivertHorn = true;
+      }
     }
   }
 
@@ -872,6 +1207,8 @@ export class TriPodAI {
       this.playerAwareness = Math.max(0, this.playerAwareness - 35);
       this.chargeEyeDamageAccum = 0;
       this.shriekDamageAccum = 0;
+      this.intersectionSweepTimer = 0;
+      this.pendingDivertHorn = false;
       return true;
     }
     return false;
@@ -1020,6 +1357,15 @@ export class TriPodAI {
     return false;
   }
 
+  private finishInvestigation(mapHalfSize: number): void {
+    this.investigatePos = null;
+    this.investigateTravelTimer = 0;
+    this.investigateSweepTimer = 0;
+    this.awareness = Math.min(this.awareness, 24);
+    this.state = 'patrol';
+    this.rejoinClosestPatrolNode(mapHalfSize);
+  }
+
   update(
     dt: number,
     timeSec: number,
@@ -1045,6 +1391,7 @@ export class TriPodAI {
       return;
     }
 
+    this.spawnGraceTimer = Math.max(0, this.spawnGraceTimer - dt);
     this.hornCooldown = Math.max(0, this.hornCooldown - dt);
     this.stalkerFireCd = Math.max(0, this.stalkerFireCd - dt);
     this.shriekCooldown = Math.max(0, this.shriekCooldown - dt);
@@ -1099,18 +1446,19 @@ export class TriPodAI {
       return;
     }
 
-    // 2. Active Flares
+    // 2. Active Flares (Harvesters notice flares from up to 96m across city blocks!)
     let activeFlare: ActiveFlare | null = null;
+    const flarePullRange = this.kind === 'harvester' ? 96 : 64;
     for (let i = 0; i < flares.length; i++) {
       const f = flares[i];
-      if (Math.hypot(this.pos.x - f.pos.x, this.pos.z - f.pos.z) < 64) {
+      if (Math.hypot(this.pos.x - f.pos.x, this.pos.z - f.pos.z) < flarePullRange) {
         activeFlare = f;
         break;
       }
     }
 
     // 3. Progressive Awareness Detection (0..100) with separate playerAwareness tracking (Blocker #4B!)
-    const baseDetect = this.kind === 'harvester' ? 54 : 38;
+    const baseDetect = this.kind === 'harvester' ? 58 : 40;
     const fwdX = Math.sin(this.yaw);
     const fwdZ = Math.cos(this.yaw);
     let bestTarget: HumanTarget | null = null;
@@ -1181,7 +1529,15 @@ export class TriPodAI {
     } else if (bestTarget && maxBuildRate > 0) {
       this.awareness = clamp(this.awareness + maxBuildRate * blackoutBoost * dt, 0, 100);
       this.investigatePos = bestTarget.pos.clone();
-    } else if (this.state !== 'firing' && this.state !== 'charging' && this.state !== 'shrieking') {
+      this.investigateTravelTimer = Math.max(this.investigateTravelTimer, 14.0);
+      this.investigateSweepTimer = Math.max(this.investigateSweepTimer, 12.0);
+      this.intersectionSweepTimer = 0;
+    } else if (
+      this.state !== 'firing' &&
+      this.state !== 'charging' &&
+      this.state !== 'shrieking' &&
+      !(this.state === 'investigate' && (this.investigateTravelTimer > 0 || this.investigateSweepTimer > 0))
+    ) {
       this.awareness = Math.max(0, this.awareness - dt * 18);
     }
 
@@ -1230,7 +1586,9 @@ export class TriPodAI {
         this.state === 'charging' || this.state === 'firing'
           ? 12.5
           : this.state === 'investigate' || this.state === 'shrieking'
-          ? 5.0
+          ? 5.2
+          : this.intersectionSweepTimer > 0
+          ? 4.4
           : 1.5;
       this.scannerRing.rotation.z += dt * spinSpd;
     }
@@ -1316,6 +1674,13 @@ export class TriPodAI {
       this.state === 'charging' ||
       this.state === 'firing' ||
       this.awareness >= 40;
+
+    // Emit spatial distant War-Horn when diverting across neighborhoods (> 55m pull)
+    if (this.pendingDivertHorn && this.hornCooldown <= 0 && this.spawnGraceTimer <= 0) {
+      this.pendingDivertHorn = false;
+      this.hornCooldown = 11.0;
+      callbacks.onHorn(this.pos, false);
+    }
 
     if (this.state === 'charging') {
       this.stateTimer -= dt;
@@ -1440,6 +1805,7 @@ export class TriPodAI {
         if (this.ventMat) this.ventMat.emissiveIntensity = 2.6;
         this.state = 'patrol';
         this.lockTarget = null;
+        this.rejoinClosestPatrolNode(mapHalfSize);
       }
       return;
     }
@@ -1455,6 +1821,7 @@ export class TriPodAI {
       this.state = 'charging';
       this.stateTimer = this.beamChargeDuration;
       this.chargeEyeDamageAccum = 0;
+      this.intersectionSweepTimer = 0;
       this.beamTargetEnd.copy(bestTarget.pos);
       if (this.hornCooldown <= 0) {
         this.hornCooldown = 10.5;
@@ -1464,38 +1831,112 @@ export class TriPodAI {
     }
 
     if (activeFlare) {
+      this.intersectionSweepTimer = 0;
       this.setConeVisual(0xff6b22, 0.34);
       if (this.eyeMat) {
         this.eyeMat.emissive.setHex(0xff6b22);
         this.eyeMat.emissiveIntensity = 4.2;
       }
-      this.moveHarvesterToward(activeFlare.pos, 4.3 * speedMult, dt, mapHalfSize);
+      this.moveHarvesterToward(activeFlare.pos, 4.9 * speedMult, dt, mapHalfSize);
       return;
     }
 
-    if (this.awareness >= 35 && this.investigatePos) {
+    // Macro Cross-City Investigation (march to incident -> sweep 12-16s -> rejoin closest PatrolGraph node!)
+    if (this.investigatePos && (this.awareness >= 34 || this.investigateTravelTimer > 0)) {
       this.state = 'investigate';
-      const pulse = 0.32 + Math.sin(timeSec * 10) * 0.08;
-      this.setConeVisual(0xff7d1e, pulse);
-      if (this.eyeMat) {
-        this.eyeMat.emissive.setHex(0xff741c);
-        this.eyeMat.emissiveIntensity = 4.8;
-      }
-      this.moveHarvesterToward(this.investigatePos, 4.2 * speedMult, dt, mapHalfSize);
-      if (Math.hypot(this.pos.x - this.investigatePos.x, this.pos.z - this.investigatePos.z) < 9.0) {
-        this.turnToward(this.investigatePos, dt * 1.8);
+      const dInv = Math.hypot(this.pos.x - this.investigatePos.x, this.pos.z - this.investigatePos.z);
+
+      if (dInv > 13.5) {
+        this.investigateTravelTimer -= dt;
+        const pulse = 0.33 + Math.sin(timeSec * 9) * 0.07;
+        this.setConeVisual(0xff6418, pulse);
+        if (this.eyeMat) {
+          this.eyeMat.emissive.setHex(0xff6818);
+          this.eyeMat.emissiveIntensity = 4.8;
+        }
+        this.moveHarvesterToward(this.investigatePos, 5.4 * speedMult, dt, mapHalfSize);
+        if (this.investigateTravelTimer <= 0) {
+          this.finishInvestigation(mapHalfSize);
+        }
+      } else {
+        // Arrived at incident zone — sweep crimson-amber searchlight across streets & windows for 12-16s!
+        this.investigateSweepTimer -= dt;
+        const sweepPulse = 0.38 + Math.sin(timeSec * 8) * 0.08;
+        this.setConeVisual(0xff3c18, sweepPulse);
+        if (this.eyeMat) {
+          this.eyeMat.emissive.setHex(0xff4218);
+          this.eyeMat.emissiveIntensity = 5.4;
+        }
+        this.yaw += this.investigateSweepDir * 0.85 * dt;
+        if (this.investigateSweepTimer <= 0) {
+          this.finishInvestigation(mapHalfSize);
+        }
       }
       return;
     }
 
+    // Routine Cross-City Patrol (PatrolGraph with 360° Ocular Searchlight Sweep at Intersections & Plazas!)
     this.state = 'patrol';
+
+    if (this.patrolGraph.length > 0) {
+      // Dramatic 3.5-5.2s 360° Ocular Searchlight Sweep at intersections & plazas!
+      if (this.intersectionSweepTimer > 0) {
+        this.intersectionSweepTimer -= dt;
+        const sweepOmega = (Math.PI * 2) / Math.max(2.5, this.intersectionSweepDuration);
+        this.yaw += this.intersectionSweepDir * sweepOmega * dt;
+        const crimsonPulse = 0.36 + Math.sin(timeSec * 6.5) * 0.08;
+        this.setConeVisual(0xff381c, crimsonPulse);
+        if (this.eyeMat) {
+          this.eyeMat.emissive.setHex(0xff3e1c);
+          this.eyeMat.emissiveIntensity = 5.0;
+        }
+        if (this.intersectionSweepTimer <= 0) {
+          const curNode = this.currentNodeId ? this.patrolNodeMap.get(this.currentNodeId) : null;
+          if (curNode) {
+            this.pickNextPatrolNode(curNode, mapHalfSize);
+          } else {
+            this.rejoinClosestPatrolNode(mapHalfSize);
+          }
+        }
+        return;
+      }
+
+      this.setConeVisual(0xffae3d, 0.27);
+      if (this.eyeMat) {
+        this.eyeMat.emissive.setHex(0xff8a24);
+        this.eyeMat.emissiveIntensity = 3.2;
+      }
+
+      if (!this.targetNodeId || !this.patrolNodeMap.has(this.targetNodeId)) {
+        this.rejoinClosestPatrolNode(mapHalfSize);
+      }
+
+      const tgtNode = this.targetNodeId ? this.patrolNodeMap.get(this.targetNodeId) : null;
+      if (tgtNode) {
+        this.moveHarvesterToward(this.patrolTargetPos, 4.7 * speedMult, dt, mapHalfSize);
+        if (Math.hypot(this.pos.x - this.patrolTargetPos.x, this.pos.z - this.patrolTargetPos.z) < 6.8) {
+          this.currentNodeId = tgtNode.id;
+          this.recordNodeVisit(tgtNode.id);
+          if (tgtNode.isIntersection || tgtNode.isPlaza) {
+            this.intersectionSweepDuration = 3.5 + Math.random() * 1.7;
+            this.intersectionSweepTimer = this.intersectionSweepDuration;
+            this.intersectionSweepDir = Math.random() > 0.5 ? 1 : -1;
+          } else {
+            this.pickNextPatrolNode(tgtNode, mapHalfSize);
+          }
+        }
+        return;
+      }
+    }
+
+    // Legacy fallback route (if no patrolGraph was provided)
     this.setConeVisual(0xffae3d, 0.26);
     if (this.eyeMat) {
       this.eyeMat.emissive.setHex(0xff8a24);
       this.eyeMat.emissiveIntensity = 3.2;
     }
     const wp = this.route[this.routeIdx];
-    this.moveHarvesterToward(wp, 3.7 * speedMult, dt, mapHalfSize);
+    this.moveHarvesterToward(wp, 4.5 * speedMult, dt, mapHalfSize);
     if (Math.hypot(this.pos.x - wp.x, this.pos.z - wp.z) < 5.5) {
       this.routeIdx = (this.routeIdx + 1) % this.route.length;
     }
@@ -1551,11 +1992,14 @@ export class TriPodAI {
 
     if (this.stalkerHeadPivot) {
       this.stalkerHeadPivot.rotation.x += (0 - this.stalkerHeadPivot.rotation.x) * Math.min(1, dt * 6);
-      const scanY = bestTarget ? 0 : Math.sin(timeSec * 1.8) * 0.55;
+      const scanAmp = this.stalkerDoorwayScanTimer > 0 ? 0.95 : 0.55;
+      const scanFreq = this.stalkerDoorwayScanTimer > 0 ? 2.6 : 1.8;
+      const scanY = bestTarget ? 0 : Math.sin(timeSec * scanFreq) * scanAmp;
       this.stalkerHeadPivot.rotation.y += (scanY - this.stalkerHeadPivot.rotation.y) * Math.min(1, dt * 5);
     }
 
     if (activeFlare) {
+      this.stalkerDoorwayScanTimer = 0;
       this.animateVentFlaps(dt, 0.15);
       this.setConeVisual(0xff6b22, 0.34);
       if (this.eyeMat) {
@@ -1568,6 +2012,7 @@ export class TriPodAI {
 
     if (bestTarget && this.awareness >= 98) {
       this.lockTarget = bestTarget;
+      this.stalkerDoorwayScanTimer = 0;
 
       // Initiate 2.2s Telemetry Shriek once spawn grace / cooldown expires
       if (this.shriekCooldown <= 0) {
@@ -1608,26 +2053,97 @@ export class TriPodAI {
     }
 
     this.animateVentFlaps(dt, 0.05);
-    if (this.awareness >= 35 && this.investigatePos) {
+    if (this.investigatePos && (this.awareness >= 35 || this.investigateTravelTimer > 0)) {
       this.state = 'investigate';
       this.setConeVisual(0xff7722, 0.34);
       if (this.eyeMat) {
         this.eyeMat.emissive.setHex(0xff7722);
         this.eyeMat.emissiveIntensity = 4.2;
       }
-      this.moveStalkerWithSteering(this.investigatePos, 5.7 * speedMult, dt, colliders, mapHalfSize, getHeightAt);
-      if (Math.hypot(this.pos.x - this.investigatePos.x, this.pos.z - this.investigatePos.z) < 4.0) {
-        this.investigatePos = null;
+      const dInv = Math.hypot(this.pos.x - this.investigatePos.x, this.pos.z - this.investigatePos.z);
+      if (dInv > 4.5) {
+        this.investigateTravelTimer -= dt;
+        this.moveStalkerWithSteering(this.investigatePos, 5.8 * speedMult, dt, colliders, mapHalfSize, getHeightAt);
+        if (this.investigateTravelTimer <= 0) {
+          this.finishInvestigation(mapHalfSize);
+        }
+      } else {
+        this.investigateSweepTimer -= dt;
+        this.yaw += 1.2 * dt;
+        if (this.investigateSweepTimer <= 0) {
+          this.finishInvestigation(mapHalfSize);
+        }
       }
       return;
     }
 
+    // Stalker Neighborhood Hunting Pack Patrol (PatrolGraph + +-12m alley/courtyard detours + doorway scans!)
     this.state = 'patrol';
     this.setConeVisual(0xff5224, 0.28);
     if (this.eyeMat) {
       this.eyeMat.emissive.setHex(0xff5224);
       this.eyeMat.emissiveIntensity = 3.0;
     }
+
+    if (this.patrolGraph.length > 0) {
+      if (this.stalkerDoorwayScanTimer > 0) {
+        this.stalkerDoorwayScanTimer -= dt;
+        this.setConeVisual(0xff4220, 0.34 + Math.sin(timeSec * 5) * 0.06);
+        this.yaw += Math.sin(timeSec * 2.1) * dt * 1.1;
+        if (this.stalkerDoorwayScanTimer <= 0) {
+          const curNode = this.currentNodeId ? this.patrolNodeMap.get(this.currentNodeId) : null;
+          if (curNode) this.pickNextPatrolNode(curNode, mapHalfSize);
+          else this.rejoinClosestPatrolNode(mapHalfSize);
+        }
+        return;
+      }
+
+      if (!this.targetNodeId || !this.patrolNodeMap.has(this.targetNodeId)) {
+        this.rejoinClosestPatrolNode(mapHalfSize);
+      }
+
+      const tgtNode = this.targetNodeId ? this.patrolNodeMap.get(this.targetNodeId) : null;
+      if (tgtNode) {
+        this.moveStalkerWithSteering(this.patrolTargetPos, 5.2 * speedMult, dt, colliders, mapHalfSize, getHeightAt);
+
+        // Stuck-guard in case random alley detour fell against a closed building face
+        const movedSinceCheck = Math.hypot(
+          this.pos.x - this.lastStalkerProgressPos.x,
+          this.pos.z - this.lastStalkerProgressPos.z
+        );
+        if (movedSinceCheck > 1.5) {
+          this.lastStalkerProgressPos.copy(this.pos);
+          this.stalkerStuckTimer = 0;
+        } else {
+          this.stalkerStuckTimer += dt;
+          if (this.stalkerStuckTimer > 3.2) {
+            this.stalkerStuckTimer = 0;
+            this.lastStalkerProgressPos.copy(this.pos);
+            const offCenter = Math.hypot(this.patrolTargetPos.x - tgtNode.x, this.patrolTargetPos.z - tgtNode.z);
+            if (offCenter > 1.5) {
+              // Snap back to guaranteed-clear street node center first
+              this.patrolTargetPos.set(tgtNode.x, this.pos.y, tgtNode.z);
+            } else {
+              // Advance to next street neighbor
+              this.currentNodeId = tgtNode.id;
+              this.recordNodeVisit(tgtNode.id);
+              this.pickNextPatrolNode(tgtNode, mapHalfSize);
+            }
+          }
+        }
+
+        if (Math.hypot(this.pos.x - this.patrolTargetPos.x, this.pos.z - this.patrolTargetPos.z) < 4.8) {
+          this.currentNodeId = tgtNode.id;
+          this.recordNodeVisit(tgtNode.id);
+          // Pause briefly near doorways/intersections to sweep searchlight into alleys & rooms
+          this.stalkerDoorwayScanTimer = 1.6 + Math.random() * 1.2;
+          this.stalkerStuckTimer = 0;
+          this.lastStalkerProgressPos.copy(this.pos);
+        }
+        return;
+      }
+    }
+
     const wp = this.route[this.routeIdx];
     this.moveStalkerWithSteering(wp, 5.0 * speedMult, dt, colliders, mapHalfSize, getHeightAt);
     if (Math.hypot(this.pos.x - wp.x, this.pos.z - wp.z) < 4.0) {

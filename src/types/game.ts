@@ -18,6 +18,25 @@ export interface PoiDef {
   x: number;
   z: number;
   radius: number;
+  subtitle?: string;
+}
+
+export interface PoiDiscoveryToast {
+  poiId: string;
+  name: string;
+  category: PoiCategory;
+  bonusScrip: number;
+  subtitle: string;
+}
+
+export interface PatrolGraphNode {
+  id: string;
+  x: number;
+  z: number;
+  neighbors: string[];
+  isIntersection?: boolean;
+  isPlaza?: boolean;
+  districtId?: string;
 }
 
 export interface MapRoadDef {
@@ -36,6 +55,7 @@ export interface MapBuildingDef {
   d: number;
   rotY?: number;
   enterable?: boolean;
+  lootCategory?: PoiCategory;
   label?: string;
 }
 
@@ -59,6 +79,7 @@ export interface MapLayoutData {
   buildings: MapBuildingDef[];
   waterZones: MapWaterZoneDef[];
   zoneLabels: MapZoneLabelDef[];
+  discoveredPoiIds?: string[];
 }
 
 export type WorldMarkerKind =
@@ -66,6 +87,7 @@ export type WorldMarkerKind =
   | 'extract'
   | 'extract_conduit'
   | 'supply_drop'
+  | 'cache'
   | 'shelter'
   | 'vault'
   | 'terminal'
@@ -202,6 +224,8 @@ export interface ChapterDef {
   stalkers: number;
   ashRunners: number;
   ironChoir: number;
+  neighborhoodCount?: number;
+  enterableCount?: number;
   extractDelaySec: number;
   fogDensity: number;
   fogColor: string;
@@ -297,6 +321,7 @@ export interface RadarBlip {
     | 'ping'
     | 'flare'
     | 'supply_drop'
+    | 'cache'
     | 'terminal'
     | 'vault'
     | 'waypoint'

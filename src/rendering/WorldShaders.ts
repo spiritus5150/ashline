@@ -47,10 +47,10 @@ export function createWorldShaderUniforms(): WorldShaderUniforms {
     uWetness: { value: 0.85 },
     uFogColorLow: { value: new THREE.Color('#1d242c') },
     uFogColorHigh: { value: new THREE.Color('#394552') },
-    uFogDensityLow: { value: 0.017 },
-    uFogDensityHigh: { value: 0.0068 },
+    uFogDensityLow: { value: 0.0068 },
+    uFogDensityHigh: { value: 0.0031 },
     uFogHeightScale: { value: 0.14 },
-    uFogMaxOpacity: { value: 0.94 },
+    uFogMaxOpacity: { value: 0.87 },
     uFogBaseHeight: { value: 0.0 },
     uLightningFlash: { value: 0.0 },
     uSunDir: { value: new THREE.Vector3(0.55, 0.42, -0.72).normalize() },
@@ -152,13 +152,13 @@ const FRAG_HEIGHT_FOG_APPLY = /* glsl */ `
   float ashElevFade = mix( 1.0, 0.82, smoothstep( 0.06, 0.34, ashViewDir.y ) );
   float ashFogFactor = clamp( ( 1.0 - ( 1.0 - ashLowFog ) * ( 1.0 - ashHighFog ) ) * ashElevFade, 0.0, uFogMaxOpacity );
 
-  float ashHeightMix = smoothstep( 0.0, 22.0, max( 0.0, ashY1 ) );
+  float ashHeightMix = smoothstep( 0.0, 26.0, max( 0.0, ashY1 ) );
   vec3 ashFogColor = mix( uFogColorLow, uFogColorHigh, clamp( ashHeightMix * 0.62 + ( 1.0 - ashLowWeight ) * 0.38, 0.0, 1.0 ) );
   // Match overcast sky-dome zenith darkening so tall distant silhouettes never glow brighter than the sky behind them
   ashFogColor *= mix( 1.0, 0.68, smoothstep( 0.05, 0.38, max( 0.0, ashViewDir.y ) ) );
 
-  // Directional horizon Mie in-scattering
-  float ashMie = pow( max( dot( ashViewDir, normalize( uSunDir ) ), 0.0 ), 4.0 ) * smoothstep( 12.0, 80.0, ashDist );
+  // Directional horizon Mie in-scattering across 180m-280m open-world vistas
+  float ashMie = pow( max( dot( ashViewDir, normalize( uSunDir ) ), 0.0 ), 4.0 ) * smoothstep( 24.0, 180.0, ashDist );
   ashFogColor += uSunGlowColor * ashMie * 0.32;
 
   // Storm sheet lightning scatter through mist
@@ -394,6 +394,50 @@ export function applyWetPuddleShader(
   return mat;
 }
 
+const FRAG_INSTANCED_EMISSIVE = /* glsl */ `
+#include <emissivemap_fragment>
+#if defined( USE_COLOR_ALPHA )
+  totalEmissiveRadiance *= vColor.rgb;
+#elif defined( USE_COLOR )
+  totalEmissiveRadiance *= vColor;
+#endif
+`;
+
+/**
+ * Patches a MeshStandardMaterial with Height Fog AND per-instance HDR emissive color
+ * modulation via InstancedMesh.setColorAt() (used for 1-draw-call crate/vault LED arrays).
+ */
+export function applyInstancedEmissiveHeightFog(
+  mat: THREE.MeshStandardMaterial,
+  uniforms: WorldShaderUniforms = getSharedWorldUniforms()
+): THREE.MeshStandardMaterial {
+  if (mat.userData.ashShaderMode === 'height_fog_inst_emissive') {
+    return mat;
+  }
+  mat.userData.ashShaderMode = 'height_fog_inst_emissive';
+  mat.userData.ashUniforms = uniforms;
+  mat.fog = false;
+
+  mat.onBeforeCompile = (shader) => {
+    bindWorldUniforms(shader, uniforms);
+
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', `#include <common>\n${VERT_COMMON_PARS}`)
+      .replace('#include <skinnormal_vertex>', VERT_NORMAL_SNIPPET)
+      .replace('#include <project_vertex>', VERT_POS_SNIPPET);
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `#include <common>\n${FRAG_HEIGHT_FOG_PARS}`)
+      .replace('#include <emissivemap_fragment>', FRAG_INSTANCED_EMISSIVE)
+      .replace('#include <opaque_fragment>', FRAG_HEIGHT_FOG_APPLY)
+      .replace('#include <fog_fragment>', '/* instanced emissive + height fog in linear HDR space */');
+  };
+
+  mat.customProgramCacheKey = () => 'ashline_height_fog_inst_emissive_v1';
+  mat.needsUpdate = true;
+  return mat;
+}
+
 /**
  * Clones a MeshStandardMaterial while preserving any ASHLINE height-fog or wet-puddle shader patches
  * (Three.js Material.clone() does not copy onBeforeCompile or customProgramCacheKey).
@@ -401,12 +445,18 @@ export function applyWetPuddleShader(
 export function cloneAshMaterial(mat: THREE.Material): THREE.Material {
   const cloned = mat.clone();
   if (cloned instanceof THREE.MeshStandardMaterial) {
-    const mode = mat.userData.ashShaderMode as 'height_fog' | 'wet_puddle' | undefined;
+    const mode = mat.userData.ashShaderMode as
+      | 'height_fog'
+      | 'wet_puddle'
+      | 'height_fog_inst_emissive'
+      | undefined;
     const uniforms = (mat.userData.ashUniforms as WorldShaderUniforms | undefined) ?? getSharedWorldUniforms();
     cloned.userData = { ...mat.userData };
     delete cloned.userData.ashShaderMode;
     if (mode === 'wet_puddle') {
       applyWetPuddleShader(cloned, uniforms, mat.userData.ashPuddleOpts as WetPuddleOptions | undefined);
+    } else if (mode === 'height_fog_inst_emissive') {
+      applyInstancedEmissiveHeightFog(cloned, uniforms);
     } else if (mode === 'height_fog') {
       applyHeightFog(cloned, uniforms);
     }
