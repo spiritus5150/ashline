@@ -1,352 +1,1180 @@
 import * as THREE from 'three';
 import { audioManager } from '../audio/AudioManager';
+import { assetLoader } from '../core/AssetLoader';
 import { inputManager } from '../core/InputManager';
 import { saveManager } from '../core/SaveManager';
-import { CHAPTERS } from '../data/chapters';
 import { LOOT_ITEMS } from '../data/items';
 import { STORY_LOGS } from '../data/storyLogs';
-import { PlayerController } from '../entities/PlayerController';
-import { RivalFaction, RivalSquadAI } from '../entities/RivalSquadAI';
-import { HumanTarget, TriPodAI } from '../entities/TriPodAI';
-import { BuiltMap, ExtractPoint, LootContainer, MapBuilder } from '../rendering/MapBuilder';
+import { WEAPONS } from '../data/weapons';
+import { AimAssistCandidate, PlayerController } from '../entities/PlayerController';
+import { PlayerContextForAI, RivalFaction, RivalSquadAI } from '../entities/RivalSquadAI';
+import { HumanTarget, TriPodAI, TriPodLegBatcher } from '../entities/TriPodAI';
+import { CombatVFX } from '../rendering/CombatVFX';
+import {
+  BuiltMap,
+  LootContainer,
+  MapBuilder,
+  MapExtractPoint,
+  MapStoryLogNode,
+  MapTerminal,
+  MapVault,
+} from '../rendering/MapBuilder';
 import { SceneRenderer } from '../rendering/SceneRenderer';
 import { WeatherFX } from '../rendering/WeatherFX';
-import { ChapterDef, ChapterId, ItemStack, RadarBlip, RaidResult } from '../types/game';
-import { CombatSystem } from './CombatSystem';
+import {
+  AcousticPing,
+  ChapterDef,
+  ChapterId,
+  DamageArc,
+  FactionId,
+  GraphicsPreset,
+  ItemStack,
+  MapLayoutData,
+  PlayerActionState,
+  RadarBlip,
+  RaidResult,
+  WeaponId,
+  WorldMarker,
+  WorldMarkerKind,
+} from '../types/game';
+import { CombatSystem, HitmarkerKind } from './CombatSystem';
+
+export interface LootPromptInfo {
+  kind: 'crate' | 'vault' | 'terminal' | 'extract' | 'extract_conduit' | 'log' | 'supply_drop' | 'pack';
+  id: string;
+  label: string;
+  sublabel?: string;
+  requiresKeycard?: boolean;
+  hasKeycard?: boolean;
+  canEarlyExfil?: boolean;
+  needsHold?: boolean;
+}
+
+export interface ActiveLootDrawerState {
+  containerId: string;
+  title: string;
+  items: ItemStack[];
+  isSearching: boolean;
+  searchProgress: number; // 0..1
+  revealedCount: number;
+}
 
 export interface RaidHudSnapshot {
-  chapter: ChapterDef;
-  blackoutMode: boolean;
   hp: number;
   maxHp: number;
   armor: number;
   maxArmor: number;
-  bleedStacks: number;
   stamina: number;
-  noise: number;
-  crouching: boolean;
-  ads: boolean;
-  weaponName: string;
-  mag: number;
+  maxStamina: number;
+  staminaExhausted: boolean;
+  bleeding: 0 | 1 | 2;
+  legTrauma: boolean;
+  underRoof: boolean;
+  inCover: boolean;
+  encumbranceTier: 'light' | 'loaded' | 'overburdened';
+  weightKg: number;
+  maxWeightKg: number;
+  adrenalineActive: boolean;
+
+  activeWeaponName: string;
+  activeWeaponId: WeaponId;
+  activeSlot: 0 | 1;
+  secondaryWeaponName: string | null;
+  magAmmo: number;
   magSize: number;
-  reserve: number;
-  reloading: boolean;
-  weight: number;
-  maxWeight: number;
-  consumables: Record<string, number>;
-  yaw: number;
-  playerPos: { x: number; z: number };
+  reserveAmmo: number;
+  isReloading: boolean;
+  reloadProgress: number;
+  isAds: boolean;
+  isCrouching: boolean;
+  isSprinting: boolean;
+  sprintLocked: boolean;
+  spreadDeg: number;
+  chargeProgress: number;
+  hitmarkerKind: 'none' | 'normal' | 'crit' | 'kill' | 'armor';
+  hitmarkerAlpha: number;
+
+  action: PlayerActionState;
+  bandageCount: number;
+  medkitCount: number;
+  armorPlateCount: number;
+  sutureCount: number;
+  ammoTinCount: number;
+  flareCount: number;
+  empCount: number;
+  hasKeycard: boolean;
+
+  chapterId: ChapterId;
+  chapterTitle: string;
+  poiName: string;
+  objectiveText: string;
+  objectiveProgress: string;
+  objectiveComplete: boolean;
+  extractActive: boolean;
+  extractProgress: number;
+  extractTimeLeft: number;
+  extractHijacked: boolean;
+  extractHijackerAlive: boolean;
+  raidTimeSec: number;
+  thermalSweepCountdown: number;
+  thermalSweepActive: boolean;
+  supplyDropActive: boolean;
+  tutorialStepText: string | null;
+
+  playerX: number;
+  playerY: number;
+  playerZ: number;
+  playerYaw: number;
   mapSize: number;
-  radarRange: number;
-  blips: RadarBlip[];
-  objectives: { label: string; done: boolean }[];
-  tutorialPrompt: string | null;
-  interactPrompt: { label: string; kind: 'loot' | 'extract' } | null;
-  extracting: { name: string; secondsLeft: number; pausedOutOfZone: boolean } | null;
-  bossStatus: { name: string; hp: number; maxHp: number } | null;
-  radioCaption: { speaker: string; text: string } | null;
-  hitMarker: { crit: boolean; timer: number };
-  backpack: ItemStack[];
-  lockbox: (ItemStack | null)[];
-  openContainer: LootContainer | null;
-  fps: number;
+  mapLayout: MapLayoutData;
+  radarBlips: RadarBlip[];
+  worldMarkers: WorldMarker[];
+  acousticPings: AcousticPing[];
+  damageArcs: DamageArc[];
+  harvesterAlertLevel: number;
+  harvesterBeamLock: boolean;
+  customWaypoint: { x: number; z: number } | null;
+
+  interactPrompt: LootPromptInfo | null;
+  lootDrawer: ActiveLootDrawerState | null;
+  bagItems: ItemStack[];
+  lockboxItems: ItemStack[];
+  lockboxSlots: number;
+
+  radioMessage: { sender: string; text: string; urgent?: boolean } | null;
+  statusToast: string | null;
+  bossBar?: { name: string; hp: number; maxHp: number; phase: string } | null;
+  isDead: boolean;
+  isPaused: boolean;
+  blackoutMode: boolean;
+}
+
+export interface RaidManagerCallbacks {
+  onHudUpdate: (snap: RaidHudSnapshot) => void;
+  onRaidComplete: (result: RaidResult) => void;
+  onPauseToggle: (paused: boolean) => void;
+}
+
+type OpenLootTarget =
+  | { kind: 'crate'; ref: LootContainer }
+  | { kind: 'vault'; ref: MapVault }
+  | { kind: 'supply_drop'; ref: LootContainer };
+
+interface TimedPing {
+  sourceX: number;
+  sourceZ: number;
+  intensity: number;
+  kind: AcousticPing['kind'];
+  ttl: number;
+  maxTtl: number;
+}
+
+interface TimedDamageArc {
+  sourceX: number;
+  sourceZ: number;
+  intensity: number;
+  ttl: number;
+  maxTtl: number;
+}
+
+interface SupplyDropState {
+  triggered: boolean;
+  landed: boolean;
+  pos: THREE.Vector3;
+  landingY: number;
+  mesh: THREE.Group | null;
+  doorMesh: THREE.Object3D | null;
+  container: LootContainer | null;
+}
+
+const EMPTY_LAYOUT: MapLayoutData = {
+  roads: [],
+  buildings: [],
+  waterZones: [],
+  zoneLabels: [],
+};
+
+function clamp(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
 }
 
 export class RaidManager {
-  readonly chapter: ChapterDef;
-  readonly blackoutMode: boolean;
   private sceneRenderer: SceneRenderer;
-  private weather: WeatherFX;
-  private map: BuiltMap;
-  readonly player: PlayerController;
-  readonly tripods: TriPodAI[] = [];
-  readonly rivals: RivalSquadAI[] = [];
+  private input: typeof inputManager;
+  private audio: typeof audioManager;
+  private save: typeof saveManager;
+  private callbacks: RaidManagerCallbacks;
 
-  private timeSec = 0;
-  private raidDuration = 0;
-  private paused = false;
+  private chapter: ChapterDef | null = null;
+  private blackoutMode = false;
+  private map: BuiltMap | null = null;
+  private weather: WeatherFX | null = null;
+  private combatVfx: CombatVFX | null = null;
+  private legBatcher: TriPodLegBatcher | null = null;
+  private player: PlayerController | null = null;
+  private tripods: TriPodAI[] = [];
+  private rivals: RivalSquadAI[] = [];
+
+  // Dynamic GPU resources created by RaidManager/CombatSystem (disposed cleanly on end!)
+  private dynamicGeos: THREE.BufferGeometry[] = [];
+  private dynamicMats: THREE.Material[] = [];
+
+  // Raid runtime state
+  private active = false;
   private finished = false;
-  private activeExtract: ExtractPoint | null = null;
-  private extractAlarmCooldown = 0;
-  private openContainer: LootContainer | null = null;
-  private logsFound: string[] = [];
+  private paused = false;
+  private modalBlocking = false;
+  private timeSec = 0;
+  private raidTimeSec = 0;
 
+  // Extraction & Iron Choir hijack state
+  private activeExtract: MapExtractPoint | null = null;
+  private activeExtractDuration = 16;
+  private extractAlarmCooldown = 0;
+  private extractHijacked = false;
+  private hijackerRival: RivalSquadAI | null = null;
+
+  // Looting & Search Tension state
+  private openLoot: OpenLootTarget | null = null;
+  private lootSearchElapsed = 0;
+  private lootSearchDuration = 0;
+  private lootRevealedCount = 0;
+  private openContainerAnchor = new THREE.Vector3();
+
+  // Dynamic world events
+  private thermalSweepNextTriggerSec = 112;
+  private thermalSweepCountdown = 0;
+  private thermalSweepActive = false;
+  private thermalSweepRemaining = 0;
+  private thermalSweepBurnToastCd = 0;
+  private mapRevealedTimer = 0;
+  private supplyDropTriggerSec = 54;
+  private supplyDrop: SupplyDropState = {
+    triggered: false,
+    landed: false,
+    pos: new THREE.Vector3(),
+    landingY: 0,
+    mesh: null,
+    doorMesh: null,
+    container: null,
+  };
+
+  // Spatial HUD & feedback feeds
+  private hitmarkerKind: HitmarkerKind = 'none';
+  private hitmarkerTimer = 0;
+  private hitmarkerMaxTimer = 0.22;
+  private radioMessage: { sender: string; text: string; urgent?: boolean; ttl: number } | null = null;
+  private statusToast: { text: string; ttl: number } | null = null;
+  private timedPings: TimedPing[] = [];
+  private timedDamageArcs: TimedDamageArc[] = [];
+  private customWaypoint: { x: number; z: number } | null = null;
+  private currentPoiName = '';
+
+  // Telemetry & Prologue Tutorial
+  private logsFound: string[] = [];
   private kills = { harvesters: 0, stalkers: 0, ashRunners: 0, ironChoir: 0 };
-  private radioCaption: { speaker: string; text: string; ttl: number } | null = null;
-  private hitMarker = { crit: false, timer: 0 };
+  private processedDeadRivals = new Set<string>();
+  private processedDeadTriPods = new Set<string>();
   private tutorialStep = 0;
   private tutorialMovedDist = 0;
   private tutorialFlareThrown = false;
   private lastPlayerPos = new THREE.Vector3();
+  private lastCachedPrompt: LootPromptInfo | null = null;
 
-  private fpsCounter = 60;
-  private fpsFrames = 0;
-  private fpsTimer = 0;
-
-  private onFinish: (result: RaidResult) => void;
+  // Reusable projection scratch vector
+  private readonly _projVec = new THREE.Vector3();
 
   constructor(
-    chapterId: ChapterId,
-    blackoutMode: boolean,
     sceneRenderer: SceneRenderer,
-    onFinish: (result: RaidResult) => void
+    input: typeof inputManager,
+    audio: typeof audioManager,
+    save: typeof saveManager,
+    callbacks: RaidManagerCallbacks
   ) {
-    this.chapter = CHAPTERS[chapterId];
-    this.blackoutMode = blackoutMode;
     this.sceneRenderer = sceneRenderer;
-    this.onFinish = onFinish;
+    this.input = input;
+    this.audio = audio;
+    this.save = save;
+    this.callbacks = callbacks;
+  }
 
-    saveManager.applyRaidStartBonuses();
-    sceneRenderer.applyChapterAtmosphere(this.chapter, blackoutMode);
-    sceneRenderer.applyGraphicsPreset(saveManager.get().settings.graphics);
+  startRaid(chapter: ChapterDef, opts?: { blackoutMode?: boolean }): void {
+    this.cleanupActiveRaid();
 
-    this.weather = new WeatherFX(sceneRenderer.scene, (pos) => {
-      audioManager.playSpatial('thunder', pos, this.player.pos, this.player.yaw, 0.85, 160);
+    this.chapter = chapter;
+    // P0-13 safeguard: Prologue never runs in Blackout Mode
+    this.blackoutMode = chapter.isTutorial ? false : Boolean(opts?.blackoutMode);
+    this.active = true;
+    this.finished = false;
+    this.paused = false;
+    this.modalBlocking = false;
+    this.timeSec = 0;
+    this.raidTimeSec = 0;
+
+    this.activeExtract = null;
+    this.activeExtractDuration = chapter.extractDelaySec;
+    this.extractAlarmCooldown = 0;
+    this.extractHijacked = false;
+    this.hijackerRival = null;
+
+    this.openLoot = null;
+    this.lootSearchElapsed = 0;
+    this.lootSearchDuration = 0;
+    this.lootRevealedCount = 0;
+
+    this.thermalSweepNextTriggerSec = chapter.hasThermalSweep ? 115 : Infinity;
+    this.thermalSweepCountdown = 0;
+    this.thermalSweepActive = false;
+    this.thermalSweepRemaining = 0;
+    this.mapRevealedTimer = 0;
+
+    this.supplyDropTriggerSec = chapter.hasSupplyDrop ? 55 : Infinity;
+    this.supplyDrop = {
+      triggered: false,
+      landed: false,
+      pos: new THREE.Vector3(),
+      landingY: 0,
+      mesh: null,
+      doorMesh: null,
+      container: null,
+    };
+
+    this.hitmarkerKind = 'none';
+    this.hitmarkerTimer = 0;
+    this.radioMessage = null;
+    this.statusToast = null;
+    this.timedPings = [];
+    this.timedDamageArcs = [];
+    this.customWaypoint = null;
+    this.logsFound = [];
+    this.kills = { harvesters: 0, stalkers: 0, ashRunners: 0, ironChoir: 0 };
+    this.tutorialStep = 0;
+    this.tutorialMovedDist = 0;
+    this.tutorialFlareThrown = false;
+    this.currentPoiName = chapter.pois[0]?.name ?? chapter.title;
+
+    this.save.applyRaidStartBonuses();
+    this.sceneRenderer.applyChapterAtmosphere(chapter, this.blackoutMode);
+    this.sceneRenderer.applyGraphicsPreset(this.save.get().settings.graphics);
+
+    // Build 3D World Map
+    this.map = MapBuilder.build(chapter, this.sceneRenderer);
+    this.sceneRenderer.scene.add(this.map.root);
+
+    // WeatherFX & CombatVFX (wired to SceneRenderer's 6-light pool — ZERO extra PointLights!)
+    this.weather = new WeatherFX(this.sceneRenderer.scene, this.sceneRenderer, (pos) => {
+      if (this.player) {
+        this.audio.playSpatial('thunder', pos, this.player.pos, this.player.yaw, 0.82, 170);
+      }
     });
-    this.weather.setGraphicsPreset(saveManager.get().settings.graphics);
+    this.weather.setFireSites(this.map.fireSites, this.map.shelterZones);
+    this.weather.setGraphicsPreset(this.save.get().settings.graphics);
 
-    this.map = MapBuilder.build(this.chapter, this.weather);
-    sceneRenderer.scene.add(this.map.root);
+    this.combatVfx = new CombatVFX(this.sceneRenderer.scene, (pos, color, intensity, distance, ttl) => {
+      this.sceneRenderer.pulseLight(pos, color, intensity, distance, ttl);
+    });
 
-    this.player = new PlayerController(this.map.spawnPlayer);
+    // Spawn Player
+    this.player = new PlayerController(this.map.playerSpawn, this.map.getHeightAt, this.save);
     this.lastPlayerPos.copy(this.player.pos);
-    sceneRenderer.scene.add(this.player.root);
+    this.sceneRenderer.scene.add(this.player.root);
+
+    // Shared 6-draw-call InstancedMesh batcher for ALL TriPod legs across the raid (Blocker #1B!)
+    const totalTriPods = this.map.harvesterSpawns.length + this.map.stalkerSpawns.length;
+    this.legBatcher = new TriPodLegBatcher(Math.max(3, totalTriPods * 3), this.sceneRenderer.scene);
 
     // Spawn Harvesters
-    this.map.harvesterRoutes.forEach((route, i) => {
-      const isBoss = this.chapter.id === 'ch4' && i === 0;
-      const tp = new TriPodAI(`harv_${i}`, 'harvester', route, sceneRenderer.scene, blackoutMode, isBoss);
+    this.map.harvesterSpawns.forEach((route, i) => {
+      const isBoss = chapter.id === 'ch4' && i === 0;
+      const tp = new TriPodAI(
+        `harv_${i}`,
+        'harvester',
+        route,
+        this.sceneRenderer.scene,
+        this.blackoutMode,
+        isBoss,
+        this.map!.getHeightAt,
+        this.legBatcher
+      );
       this.tripods.push(tp);
     });
 
-    // Spawn Stalker-Probes with patrol triangles around spawn
+    // Spawn Stalker-Probes with patrol triangles around validated spawn
     this.map.stalkerSpawns.forEach((sp, i) => {
-      const route = [
-        sp.clone(),
-        sp.clone().add(new THREE.Vector3(16, 0, -12)),
-        sp.clone().add(new THREE.Vector3(-14, 0, -16)),
-      ];
-      const st = new TriPodAI(`stalk_${i}`, 'stalker', route, sceneRenderer.scene, blackoutMode, false);
+      const limit = this.map!.size * 0.5 - 10;
+      const p1 = new THREE.Vector3(clamp(sp.x + 16, -limit, limit), 0, clamp(sp.z - 12, -limit, limit));
+      const p2 = new THREE.Vector3(clamp(sp.x - 14, -limit, limit), 0, clamp(sp.z - 16, -limit, limit));
+      const st = new TriPodAI(
+        `stalk_${i}`,
+        'stalker',
+        [sp.clone(), p1, p2],
+        this.sceneRenderer.scene,
+        this.blackoutMode,
+        false,
+        this.map!.getHeightAt,
+        this.legBatcher
+      );
       this.tripods.push(st);
     });
+    this.legBatcher.commit();
 
     // Spawn Ash-Runners & Iron Choir
-    this.map.runnerSpawns.forEach((sp, i) => {
-      this.rivals.push(new RivalSquadAI(`run_${i}`, 'ash_runner', sp, sceneRenderer.scene, blackoutMode));
-    });
-    this.map.choirSpawns.forEach((sp, i) => {
-      this.rivals.push(new RivalSquadAI(`choir_${i}`, 'iron_choir', sp, sceneRenderer.scene, blackoutMode));
+    let runnerIdx = 0;
+    let choirIdx = 0;
+    this.map.rivalSpawns.forEach((rs) => {
+      const idx = rs.faction === 'iron_choir' ? choirIdx++ : runnerIdx++;
+      const id = rs.faction === 'iron_choir' ? `choir_${idx}` : `run_${idx}`;
+      this.rivals.push(
+        new RivalSquadAI(
+          id,
+          rs.faction,
+          rs.pos,
+          this.sceneRenderer.scene,
+          this.blackoutMode,
+          idx,
+          this.map!.getHeightAt
+        )
+      );
     });
 
-    audioManager.setRainActive(true);
-    audioManager.setMusicMood('raid_calm');
+    // Prime camera immediately so frame 0 has crisp framing
+    this.player.updateCamera(this.sceneRenderer.camera, this.map.colliders, this.map.getHeightAt, 0.016);
+
+    this.input.setActive(true);
+    this.audio.setSuppression(0);
+    this.audio.setRainActive(true);
+    void this.audio.setMusicMood('raid_calm');
+
     this.showRadio(
       'DR. MARA VANCE // STATION 14',
-      this.chapter.isTutorial
-        ? 'Insertion complete. Keep your head down behind wrecked cars — the Harvester walks the overpass ahead.'
-        : `Surface insertion confirmed at ${this.chapter.title}. Watch your noise signature and check your radar.`
+      chapter.isTutorial
+        ? 'Insertion complete. Stay crouched behind the wrecked cars — a Harvester walks the north overpass.'
+        : `Surface insertion confirmed at ${chapter.title}. Stay quiet, check your compass, and watch the sky.`,
+      6.5,
+      false
+    );
+
+    this.callbacks.onHudUpdate(this.getSnapshot());
+  }
+
+  setPaused(paused: boolean): void {
+    if (!this.active || this.finished) return;
+    if (this.paused === paused) return;
+    this.paused = paused;
+    this.syncInputActive();
+    if (paused) {
+      this.input.exitPointerLock();
+    }
+    this.callbacks.onPauseToggle(paused);
+    this.callbacks.onHudUpdate(this.getSnapshot());
+  }
+
+  setModalBlocking(blocked: boolean): void {
+    this.modalBlocking = blocked;
+    if (blocked) {
+      this.input.exitPointerLock();
+      this.input.setActive(false);
+    } else {
+      this.syncInputActive();
+    }
+  }
+
+  setGraphicsPreset(preset: GraphicsPreset): void {
+    this.weather?.setGraphicsPreset(preset);
+  }
+
+  private syncInputActive(): void {
+    const canControl = this.active && !this.finished && !this.paused && !this.modalBlocking;
+    this.input.setActive(canControl);
+  }
+
+  private showRadio(sender: string, text: string, ttl = 5.5, urgent = false): void {
+    this.radioMessage = { sender, text, urgent, ttl };
+  }
+
+  private showToast(text: string, ttl = 2.6): void {
+    this.statusToast = { text, ttl };
+  }
+
+  private pushAcousticPing(sourcePos: THREE.Vector3, intensity: number, kind: AcousticPing['kind'], ttl = 0.85): void {
+    if (!this.player) return;
+    const dist = Math.hypot(sourcePos.x - this.player.pos.x, sourcePos.z - this.player.pos.z);
+    if (dist < 1.2) return;
+    this.timedPings.push({
+      sourceX: sourcePos.x,
+      sourceZ: sourcePos.z,
+      intensity: clamp(intensity, 0.15, 1.0),
+      kind,
+      ttl,
+      maxTtl: ttl,
+    });
+    if (this.timedPings.length > 16) this.timedPings.shift();
+  }
+
+  private pushDamageArc(sourcePos: THREE.Vector3 | undefined, intensity: number): void {
+    if (!this.player || !sourcePos) return;
+    this.timedDamageArcs.push({
+      sourceX: sourcePos.x,
+      sourceZ: sourcePos.z,
+      intensity: clamp(intensity, 0.25, 1.0),
+      ttl: 0.9,
+      maxTtl: 0.9,
+    });
+    if (this.timedDamageArcs.length > 8) this.timedDamageArcs.shift();
+  }
+
+  private computeRelativeBearing(worldX: number, worldZ: number): number {
+    if (!this.player) return 0;
+    const dx = worldX - this.player.pos.x;
+    const dz = worldZ - this.player.pos.z;
+    const yaw = this.player.yaw;
+    // Player forward = (-sin(yaw), -cos(yaw)), Player right = (cos(yaw), -sin(yaw))
+    // bearingRad = 0 straight ahead (top), +PI/2 right, -PI/2 left, +-PI behind
+    const fwdDot = dx * -Math.sin(yaw) + dz * -Math.cos(yaw);
+    const rightDot = dx * Math.cos(yaw) + dz * -Math.sin(yaw);
+    return Math.atan2(rightDot, fwdDot);
+  }
+
+  // ===========================================================================
+  // LOOT DRAWER, BAG & QUICK-USE PUBLIC API (Frozen Contract #22)
+  // ===========================================================================
+
+  private getOpenItems(): ItemStack[] | null {
+    if (!this.openLoot) return null;
+    return this.openLoot.ref.items;
+  }
+
+  private markOpenContainerEmptyIfNeeded(): void {
+    if (!this.openLoot) return;
+    if (this.openLoot.ref.items.length === 0) {
+      this.openLoot.ref.opened = true;
+      if (this.openLoot.ref.ledMat) {
+        this.openLoot.ref.ledMat.emissiveIntensity = 0.25;
+      }
+      this.closeLootDrawer();
+    }
+  }
+
+  takeLootItem(index: number): void {
+    if (!this.player || !this.openLoot) return;
+    const items = this.getOpenItems();
+    if (!items || index < 0 || index >= items.length || index >= this.lootRevealedCount) return;
+
+    const stack = items[index];
+    if (!this.player.addLootToBackpack(stack.itemId, 1)) {
+      this.showToast('PACK AT MAX CAPACITY — SECURE IN SAFE OR DROP SCRAP');
+      this.audio.playSynthCue('dry_click', 0.5);
+      return;
+    }
+
+    stack.qty -= 1;
+    if (stack.qty <= 0) {
+      items.splice(index, 1);
+      this.lootRevealedCount = Math.max(0, Math.min(this.lootRevealedCount - 1, items.length));
+    }
+    this.audio.playSfx('ui_click', 0.8);
+    this.showToast(`LOOTED ${LOOT_ITEMS[stack.itemId]?.name?.toUpperCase() ?? stack.itemId}`);
+    this.markOpenContainerEmptyIfNeeded();
+    this.callbacks.onHudUpdate(this.getSnapshot());
+  }
+
+  takeLootToLockbox(index: number): void {
+    if (!this.player || !this.openLoot) return;
+    const items = this.getOpenItems();
+    if (!items || index < 0 || index >= items.length || index >= this.lootRevealedCount) return;
+
+    const stack = items[index];
+    if (!this.player.addItemToLockbox(stack.itemId, 1)) {
+      this.showToast('TITANIUM SAFE LOCKBOX FULL');
+      this.audio.playSynthCue('dry_click', 0.5);
+      return;
+    }
+
+    stack.qty -= 1;
+    if (stack.qty <= 0) {
+      items.splice(index, 1);
+      this.lootRevealedCount = Math.max(0, Math.min(this.lootRevealedCount - 1, items.length));
+    }
+    this.audio.playSfx('ui_click', 0.85);
+    this.showToast(`SECURED ${LOOT_ITEMS[stack.itemId]?.name?.toUpperCase() ?? stack.itemId} IN LOCKBOX`);
+    this.markOpenContainerEmptyIfNeeded();
+    this.callbacks.onHudUpdate(this.getSnapshot());
+  }
+
+  useLootItemImmediately(index: number): void {
+    if (!this.player || !this.openLoot) return;
+    const items = this.getOpenItems();
+    if (!items || index < 0 || index >= items.length || index >= this.lootRevealedCount) return;
+
+    const stack = items[index];
+    const def = LOOT_ITEMS[stack.itemId];
+    if (!def?.usableInRaid || def.usableInRaid === 'keycard') {
+      this.takeLootItem(index);
+      return;
+    }
+
+    const consumedItemId = stack.itemId;
+    stack.qty -= 1;
+    if (stack.qty <= 0) {
+      items.splice(index, 1);
+      this.lootRevealedCount = Math.max(0, Math.min(this.lootRevealedCount - 1, items.length));
+    }
+    this.markOpenContainerEmptyIfNeeded();
+    this.closeLootDrawer();
+    this.startUsableLootChannel(consumedItemId);
+    this.callbacks.onHudUpdate(this.getSnapshot());
+  }
+
+  takeAllLoot(): void {
+    if (!this.player || !this.openLoot) return;
+    const items = this.getOpenItems();
+    if (!items) return;
+
+    let taken = 0;
+    let blocked = false;
+    // Take all currently revealed items (or if already searched, all items)
+    let i = 0;
+    while (i < items.length && i < this.lootRevealedCount) {
+      const stack = items[i];
+      let stackFullyTaken = true;
+      while (stack.qty > 0) {
+        if (this.player.addLootToBackpack(stack.itemId, 1)) {
+          stack.qty -= 1;
+          taken += 1;
+        } else {
+          stackFullyTaken = false;
+          blocked = true;
+          break;
+        }
+      }
+      if (stackFullyTaken) {
+        items.splice(i, 1);
+        this.lootRevealedCount = Math.max(0, this.lootRevealedCount - 1);
+      } else {
+        i += 1;
+      }
+    }
+
+    if (taken > 0) {
+      this.audio.playSfx('ui_click', 0.85);
+      this.showToast(blocked ? `LOOTED ${taken} ITEM(S) — PACK FULL` : `LOOTED ALL (${taken})`);
+    } else if (blocked) {
+      this.showToast('PACK FULL — SECURE IN LOCKBOX OR DROP ITEMS');
+    }
+
+    this.markOpenContainerEmptyIfNeeded();
+    this.callbacks.onHudUpdate(this.getSnapshot());
+  }
+
+  closeLootDrawer(): void {
+    if (!this.openLoot) return;
+    this.openLoot = null;
+    this.lootSearchElapsed = 0;
+    this.lootSearchDuration = 0;
+    this.lootRevealedCount = 0;
+    this.callbacks.onHudUpdate(this.getSnapshot());
+  }
+
+  moveBagItemToLockbox(bagIndex: number): void {
+    if (!this.player) return;
+    const item = this.player.backpack[bagIndex];
+    if (!item) return;
+    if (this.player.secureItemInLockbox(bagIndex)) {
+      this.audio.playSfx('ui_click', 0.85);
+      this.showToast(`LOCKED ${LOOT_ITEMS[item.itemId]?.name?.toUpperCase() ?? item.itemId}`);
+    } else {
+      this.showToast('TITANIUM SAFE LOCKBOX FULL');
+    }
+    this.callbacks.onHudUpdate(this.getSnapshot());
+  }
+
+  useBagItem(bagIndex: number): void {
+    if (!this.player || !this.player.alive) return;
+    const stack = this.player.backpack[bagIndex];
+    if (!stack) return;
+    const def = LOOT_ITEMS[stack.itemId];
+    if (!def?.usableInRaid || def.usableInRaid === 'keycard') {
+      this.showToast('CANNOT USE THIS ITEM IN THE FIELD');
+      return;
+    }
+
+    const itemId = stack.itemId;
+    stack.qty -= 1;
+    if (stack.qty <= 0) this.player.backpack.splice(bagIndex, 1);
+    this.startUsableLootChannel(itemId);
+    this.callbacks.onHudUpdate(this.getSnapshot());
+  }
+
+  dropBagItem(bagIndex: number): void {
+    if (!this.player) return;
+    const stack = this.player.backpack[bagIndex];
+    if (!stack) return;
+    stack.qty -= 1;
+    if (stack.qty <= 0) this.player.backpack.splice(bagIndex, 1);
+    this.audio.playSfx('ui_click', 0.6);
+    this.callbacks.onHudUpdate(this.getSnapshot());
+  }
+
+  setCustomWaypoint(worldX: number, worldZ: number): void {
+    this.customWaypoint = { x: worldX, z: worldZ };
+    this.audio.playSfx('ui_click', 0.7);
+    this.showToast('CUSTOM WAYPOINT PINNED');
+    this.callbacks.onHudUpdate(this.getSnapshot());
+  }
+
+  clearCustomWaypoint(): void {
+    this.customWaypoint = null;
+    this.audio.playSfx('ui_click', 0.6);
+    this.callbacks.onHudUpdate(this.getSnapshot());
+  }
+
+  triggerQuickUse(kind: 'med' | 'plate' | 'suture' | 'ammo' | 'flare' | 'emp'): void {
+    if (!this.player || !this.player.alive || this.paused || this.finished) return;
+
+    if (kind === 'flare') {
+      this.deployDecoyFlare();
+      return;
+    }
+    if (kind === 'emp') {
+      this.deployEmpCharge();
+      return;
+    }
+    if (kind === 'plate') {
+      if (this.player.armor >= this.player.maxArmor && this.player.maxArmor > 0) {
+        this.showToast('ARMOR INTEGRITY ALREADY FULL');
+        return;
+      }
+      if (!this.player.consumeBagItem('armor_plate')) {
+        this.showToast('NO CERAMIC STRIKE PLATES IN PACK');
+        return;
+      }
+      this.startUsableLootChannel('armor_plate');
+      return;
+    }
+    if (kind === 'suture') {
+      if (this.player.bleeding === 0 && !this.player.legTrauma && this.player.hp >= this.player.maxHp - 1) {
+        this.showToast('VITALS STABLE');
+        return;
+      }
+      if (!this.player.consumeBagItem('suture_kit')) {
+        this.showToast('NO FIELD SUTURE KITS IN PACK');
+        return;
+      }
+      this.startUsableLootChannel('suture_kit');
+      return;
+    }
+    if (kind === 'ammo') {
+      if (!this.player.consumeBagItem('ammo_tin')) {
+        this.showToast('NO SURPLUS AMMO TINS IN PACK');
+        return;
+      }
+      this.startUsableLootChannel('ammo_tin');
+      return;
+    }
+
+    // Smart Context MED button (fixes P1-8: chooses Auto-Injector when critically low HP or leg trauma!)
+    const p = this.player;
+    const needHeal = p.bleeding > 0 || p.legTrauma || p.hp < p.maxHp - 1;
+    if (!needHeal) {
+      this.showToast('VITALS STABLE');
+      return;
+    }
+    const wraps = p.consumables.bandage ?? 0;
+    const injectors = p.consumables.med_injector ?? 0;
+    const sutures = p.getBagItemCount('suture_kit');
+
+    // Prefer Auto-Injector if critical HP (< 55%) or Leg Trauma; else Bandage for bleed/top-off; fallback to Suture Kit
+    if (injectors > 0 && (p.hp < p.maxHp * 0.55 || p.legTrauma || wraps === 0)) {
+      p.consumables.med_injector -= 1;
+      p.startAction({
+        kind: 'heal_inject',
+        label: 'INJECTING AUTO-MED',
+        duration: 1.2,
+        onComplete: () => {
+          const res = p.applyMedInjectorEffect();
+          this.audio.playSfx('heal', 0.9);
+          this.input.haptic('medium');
+          this.showToast(`+${res.healed} HP // ADRENALINE SURGE (10s)`);
+        },
+        onCancel: () => {
+          p.consumables.med_injector += 1;
+          this.showToast('INJECTION CANCELLED');
+        },
+      });
+      return;
+    }
+
+    if (wraps > 0) {
+      p.consumables.bandage -= 1;
+      p.startAction({
+        kind: 'heal_wrap',
+        label: 'APPLYING WRAP',
+        duration: 1.8,
+        onComplete: () => {
+          const res = p.applyBandageEffect();
+          this.audio.playSfx('heal', 0.85);
+          this.input.haptic('medium');
+          this.showToast(res.stoppedBleed ? `BLEEDING SEALED (+${res.healed} HP)` : `WOUNDS DRESSED (+${res.healed} HP)`);
+        },
+        onCancel: () => {
+          p.consumables.bandage += 1;
+          this.showToast('BANDAGING CANCELLED');
+        },
+      });
+      return;
+    }
+
+    if (sutures > 0 && p.consumeBagItem('suture_kit')) {
+      this.startUsableLootChannel('suture_kit');
+      return;
+    }
+
+    this.showToast('OUT OF MEDICAL SUPPLIES');
+  }
+
+  private startUsableLootChannel(itemId: string): void {
+    const p = this.player;
+    if (!p) return;
+
+    if (itemId === 'armor_plate') {
+      p.startAction({
+        kind: 'plate',
+        label: 'INSERTING STRIKE PLATE',
+        duration: 2.4,
+        onComplete: () => {
+          const res = p.applyArmorPlateEffect();
+          this.audio.playSynthCue('plate_insert', 0.9);
+          this.input.haptic('medium');
+          this.showToast(
+            res.salvagedTier1
+              ? `SALVAGED TIER-1 VEST EQUIPPED (+${res.restored} ARMOR)`
+              : `STRIKE PLATE SEATED (+${res.restored} ARMOR)`
+          );
+        },
+        onCancel: () => {
+          p.addLootToBackpack('armor_plate', 1);
+          this.showToast('PLATE SWAP CANCELLED');
+        },
+      });
+    } else if (itemId === 'suture_kit') {
+      p.startAction({
+        kind: 'suture',
+        label: 'FIELD SUTURING',
+        duration: 2.6,
+        onComplete: () => {
+          const res = p.applySutureKitEffect();
+          this.audio.playSfx('heal', 0.92);
+          this.input.haptic('medium');
+          this.showToast(`TRAUMA & BLEED CURED (+${res.healed} HP)`);
+        },
+        onCancel: () => {
+          p.addLootToBackpack('suture_kit', 1);
+          this.showToast('SUTURE CANCELLED');
+        },
+      });
+    } else if (itemId === 'ammo_tin') {
+      p.startAction({
+        kind: 'ammo',
+        label: 'UNPACKING AMMO TIN',
+        duration: 1.5,
+        onComplete: () => {
+          const res = p.applyAmmoTinEffect();
+          this.audio.playSfx('reload', 0.88);
+          this.input.haptic('light');
+          this.showToast(`+${res.roundsAdded} ROUNDS LOADED (${res.weaponName.toUpperCase()})`);
+        },
+        onCancel: () => {
+          p.addLootToBackpack('ammo_tin', 1);
+          this.showToast('AMMO UNPACK CANCELLED');
+        },
+      });
+    }
+  }
+
+  private deployDecoyFlare(): void {
+    if (!this.player || !this.weather) return;
+    if ((this.player.consumables.decoy_flare ?? 0) <= 0) {
+      this.showToast('NO DECOY FLARES REMAINING');
+      return;
+    }
+    this.player.consumables.decoy_flare -= 1;
+    this.player.cancelAction();
+    this.player.rig.triggerThrow(0.46);
+    const aimDir = new THREE.Vector3(0, 0, -1)
+      .applyQuaternion(this.sceneRenderer.camera.quaternion)
+      .normalize();
+    const origin = this.player.getThrowHandPosition();
+    this.weather.spawnFlare(origin, aimDir);
+    this.audio.playSfx('flare_throw', 0.9);
+    this.input.haptic('light');
+    this.tutorialFlareThrown = true;
+    this.showRadio('TACTICAL', 'Acoustic Decoy Flare deployed — drawing nearby TriPods & rivals.', 4.5);
+  }
+
+  private deployEmpCharge(): void {
+    if (!this.player || !this.map || !this.combatVfx) return;
+    if ((this.player.consumables.emp_charge ?? 0) <= 0) {
+      this.showToast('NO EMP ARC CHARGES REMAINING');
+      return;
+    }
+    this.player.consumables.emp_charge -= 1;
+    this.player.cancelAction();
+    this.player.rig.triggerThrow(0.46);
+    const aimDir = new THREE.Vector3(0, 0, -1)
+      .applyQuaternion(this.sceneRenderer.camera.quaternion)
+      .normalize();
+    const origin = this.player.getEyePosition();
+
+    const res = CombatSystem.detonateEmp(
+      origin,
+      aimDir,
+      this.map.colliders,
+      this.map.getHeightAt,
+      this.tripods,
+      this.rivals,
+      this.combatVfx,
+      (r, killer) => this.handleRivalDeath(r, killer)
+    );
+    this.audio.playSfx('emp_blast', 0.96);
+    this.input.haptic('heavy');
+    this.player.addShake(0.28);
+    this.showRadio(
+      'TACTICAL',
+      res.stunnedCount > 0
+        ? `EMP Arc overloaded ${res.stunnedCount} TriPod unit(s) for 8s!`
+        : res.rivalsHit > 0
+        ? `EMP Arc disrupted ${res.rivalsHit} hostile(s)!`
+        : 'EMP Arc Charge detonated.',
+      4.2
     );
   }
 
-  setPaused(p: boolean): void {
-    this.paused = p;
+  abortRaid(): void {
+    if (!this.active || this.finished) return;
+    this.paused = false;
+    this.modalBlocking = false;
+    this.completeRaid(false, 'Emergency Tunnel Signal Cut (Aborted)');
   }
 
-  isPaused(): boolean {
-    return this.paused;
-  }
-
-  closeContainer(): void {
-    this.openContainer = null;
-  }
-
-  private showRadio(speaker: string, text: string, dur = 6.5): void {
-    this.radioCaption = { speaker, text, ttl: dur };
-  }
-
-  takeItemFromContainer(idx: number, toLockbox: boolean): { ok: boolean; msg: string } {
-    if (!this.openContainer) return { ok: false, msg: 'No container open' };
-    const item = this.openContainer.items[idx];
-    if (!item) return { ok: false, msg: 'Slot empty' };
-
-    if (toLockbox) {
-      const freeSlot = this.player.lockbox.findIndex((x) => x === null);
-      if (freeSlot < 0) return { ok: false, msg: 'Titanium Lockbox full!' };
-      this.player.lockbox[freeSlot] = { itemId: item.itemId, qty: 1 };
-      item.qty -= 1;
-      if (item.qty <= 0) this.openContainer.items.splice(idx, 1);
-      if (this.openContainer.items.length === 0) this.openContainer.opened = true;
-      audioManager.playSfx('ui_click', 0.8);
-      return { ok: true, msg: `Secured ${LOOT_ITEMS[item.itemId]?.name} in Lockbox` };
-    }
-
-    if (!this.player.addLootToBackpack(item.itemId, 1)) {
-      return { ok: false, msg: 'Backpack overweight! Secure in Lockbox or drop scrap.' };
-    }
-    item.qty -= 1;
-    if (item.qty <= 0) this.openContainer.items.splice(idx, 1);
-    if (this.openContainer.items.length === 0) this.openContainer.opened = true;
-    audioManager.playSfx('ui_click', 0.8);
-    return { ok: true, msg: `Looted ${LOOT_ITEMS[item.itemId]?.name}` };
-  }
-
-  secureBackpackToLockbox(bpIdx: number): boolean {
-    const ok = this.player.secureItemInLockbox(bpIdx);
-    if (ok) audioManager.playSfx('ui_click', 0.85);
-    return ok;
-  }
-
-  dropBackpackItem(bpIdx: number): void {
-    const st = this.player.backpack[bpIdx];
-    if (!st) return;
-    st.qty -= 1;
-    if (st.qty <= 0) this.player.backpack.splice(bpIdx, 1);
-    audioManager.playSfx('ui_click', 0.6);
-  }
-
-  private getItemCount(itemId: string): number {
-    let n = 0;
-    for (const s of this.player.backpack) if (s.itemId === itemId) n += s.qty;
-    for (const s of this.player.lockbox) if (s && s.itemId === itemId) n += s.qty;
-    return n;
-  }
-
-  getObjectivesStatus(): { label: string; done: boolean }[] {
-    return this.chapter.objectives.map((obj) => {
-      if (obj.type === 'recover' && obj.itemId) {
-        const have = this.getItemCount(obj.itemId);
-        return { label: `${obj.label} (${Math.min(have, obj.count)}/${obj.count})`, done: have >= obj.count };
-      }
-      if (obj.type === 'kill_tripod') {
-        const aliveHarv = this.tripods.filter((t) => t.kind === 'harvester' && t.alive).length;
-        return { label: obj.label, done: aliveHarv === 0 };
-      }
-      return { label: obj.label, done: false };
-    });
-  }
-
-  private areMainObjectivesDone(): boolean {
-    return this.chapter.objectives.every((obj) => {
-      if (obj.type === 'extract') return true;
-      if (obj.type === 'recover' && obj.itemId) return this.getItemCount(obj.itemId) >= obj.count;
-      if (obj.type === 'kill_tripod') return this.tripods.every((t) => t.kind !== 'harvester' || !t.alive);
-      return true;
-    });
-  }
+  // ===========================================================================
+  // MAIN SIMULATION LOOP
+  // ===========================================================================
 
   update(dtRaw: number): void {
-    if (this.finished) return;
-    const dt = Math.min(0.05, dtRaw);
-
-    this.fpsFrames += 1;
-    this.fpsTimer += dtRaw;
-    if (this.fpsTimer >= 0.5) {
-      this.fpsCounter = Math.round(this.fpsFrames / this.fpsTimer);
-      this.fpsFrames = 0;
-      this.fpsTimer = 0;
+    if (!this.active || this.finished || !this.player || !this.map || !this.weather || !this.combatVfx || !this.chapter) {
+      return;
     }
+    const dt = Math.min(0.05, Math.max(0.0001, dtRaw));
 
     if (this.paused) {
-      this.sceneRenderer.render();
+      this.sceneRenderer.render(0);
       return;
     }
 
     this.timeSec += dt;
-    this.raidDuration += dt;
-    this.hitMarker.timer = Math.max(0, this.hitMarker.timer - dt);
-    if (this.radioCaption) {
-      this.radioCaption.ttl -= dt;
-      if (this.radioCaption.ttl <= 0) this.radioCaption = null;
+    this.raidTimeSec += dt;
+    this.mapRevealedTimer = Math.max(0, this.mapRevealedTimer - dt);
+    this.hitmarkerTimer = Math.max(0, this.hitmarkerTimer - dt);
+    if (this.hitmarkerTimer <= 0) this.hitmarkerKind = 'none';
+
+    if (this.radioMessage) {
+      this.radioMessage.ttl -= dt;
+      if (this.radioMessage.ttl <= 0) this.radioMessage = null;
+    }
+    if (this.statusToast) {
+      this.statusToast.ttl -= dt;
+      if (this.statusToast.ttl <= 0) this.statusToast = null;
     }
 
-    const input = inputManager.consumeFrame();
+    // Decay directional acoustic pings & incoming damage arcs
+    for (let i = this.timedPings.length - 1; i >= 0; i--) {
+      this.timedPings[i].ttl -= dt;
+      if (this.timedPings[i].ttl <= 0) this.timedPings.splice(i, 1);
+    }
+    for (let i = this.timedDamageArcs.length - 1; i >= 0; i--) {
+      this.timedDamageArcs[i].ttl -= dt;
+      if (this.timedDamageArcs[i].ttl <= 0) this.timedDamageArcs.splice(i, 1);
+    }
 
-    // Nearest Harvester distance for Adaptive Camera & Music tension
+    const input = this.input.consumeFrame();
+
+    // Compute nearest Harvester & threat for adaptive framing, cover checks & Aim Assist
     let nearestHarv = 999;
+    let nearestThreatPos: THREE.Vector3 | null = null;
+    let nearestThreatDist = 999;
     let anyTripodAlerted = false;
-    for (const tp of this.tripods) {
+    const aimCandidates: AimAssistCandidate[] = [];
+
+    for (let i = 0; i < this.tripods.length; i++) {
+      const tp = this.tripods[i];
       if (!tp.alive) continue;
-      if (tp.alerted) anyTripodAlerted = true;
-      if (tp.kind === 'harvester') {
-        const d = tp.pos.distanceTo(this.player.pos);
-        if (d < nearestHarv) nearestHarv = d;
+      if (tp.getPlayerAlertLevel(this.player.pos) >= 0.4) anyTripodAlerted = true;
+      const d = tp.pos.distanceTo(this.player.pos);
+      if (tp.kind === 'harvester' && d < nearestHarv) nearestHarv = d;
+      if (d < nearestThreatDist) {
+        nearestThreatDist = d;
+        nearestThreatPos = tp.pos;
       }
+      aimCandidates.push({ id: `${tp.id}_eye`, pos: tp.eyeWorldPos, radius: tp.getWeakpointRadii().eye });
+      aimCandidates.push({ id: `${tp.id}_vent`, pos: tp.ventWorldPos, radius: tp.getWeakpointRadii().vent });
+    }
+    for (let i = 0; i < this.rivals.length; i++) {
+      const r = this.rivals[i];
+      if (!r.alive) continue;
+      const d = r.pos.distanceTo(this.player.pos);
+      if (d < nearestThreatDist) {
+        nearestThreatDist = d;
+        nearestThreatPos = r.pos;
+      }
+      aimCandidates.push({
+        id: r.id,
+        pos: new THREE.Vector3(r.pos.x, r.pos.y + (r.isCrouching ? 0.72 : 1.12), r.pos.z),
+        radius: 0.48,
+      });
     }
 
-    // Update Player
-    this.player.update(dt, input, this.map.colliders, this.map.size * 0.5, nearestHarv, () => {
-      audioManager.playSfx('bleed_heartbeat', 0.72);
-    });
-    this.tutorialMovedDist += this.player.pos.distanceTo(this.lastPlayerPos);
-    this.lastPlayerPos.copy(this.player.pos);
+    // 1. UPDATE PLAYER (includes 1.6s KIA physical collapse sequence when dead!)
+    const isTouch = this.input.shouldShowTouchControls() || this.input.isTouch();
+    this.player.update(
+      dt,
+      this.timeSec,
+      input,
+      this.sceneRenderer.camera,
+      this.map.colliders,
+      this.map.size * 0.5,
+      this.map.getHeightAt,
+      nearestHarv,
+      nearestThreatPos,
+      aimCandidates,
+      isTouch,
+      {
+        onBleedPulse: () => {
+          this.audio.playSfx('bleed_heartbeat', this.player!.bleeding === 2 ? 0.9 : 0.65);
+        },
+        onFootstep: (_footPos, _isLeft) => {
+          if (this.player && !this.player.isCrouching) {
+            this.audio.playSynthCue('footstep', this.player.isSprinting ? 0.42 : 0.24);
+          }
+        },
+      }
+    );
 
+    // Handle 1.6s KIA death sequence completion cleanly
     if (!this.player.alive) {
-      this.completeRaid(false);
+      this.closeLootDrawer();
+      this.weather.update(dt, this.timeSec, this.player.pos, this.map.getHeightAt, this.map.colliders, this.sceneRenderer.camera.position);
+      this.combatVfx.update(dt, this.map.getHeightAt);
+      this.player.updateCamera(this.sceneRenderer.camera, this.map.colliders, this.map.getHeightAt, dt);
+      this.audio.setSuppression(0.75);
+      this.sceneRenderer.updatePostAndLights(this.player.pos, this.timeSec, 0.92, 0.72, this.weather.lightningIntensity);
+      this.sceneRenderer.render(dt);
+      this.callbacks.onHudUpdate(this.getSnapshot());
+      if (this.player.deathSequenceComplete) {
+        this.completeRaid(false);
+      }
       return;
     }
 
-    // Actions: Weapon Swap, Reload, Heal, Flare, EMP, Fire, Interact
-    if (input.swapPressed) {
-      this.player.swapWeapon();
-      audioManager.playSfx('ui_click', 0.7);
+    this.tutorialMovedDist += this.player.pos.distanceTo(this.lastPlayerPos);
+    this.lastPlayerPos.copy(this.player.pos);
+
+    // 2. AUTO-CLOSE QUICK-LOOT STRIP ON WALK-AWAY / ROLL / FIRE & PROGRESSIVE SEARCH REVEAL
+    if (this.openLoot) {
+      const distLoot = this.player.pos.distanceTo(this.openContainerAnchor);
+      if (distLoot > 4.4 || this.player.rollTimer > 0) {
+        this.closeLootDrawer();
+      } else if (this.lootSearchDuration > 0 && this.lootSearchElapsed < this.lootSearchDuration) {
+        this.lootSearchElapsed = Math.min(this.lootSearchDuration, this.lootSearchElapsed + dt);
+        const total = this.openLoot.ref.items.length;
+        const frac = this.lootSearchElapsed / Math.max(0.05, this.lootSearchDuration);
+        this.lootRevealedCount = Math.min(total, Math.max(1, Math.floor(frac * total) + (frac >= 1 ? 1 : 0)));
+        if (this.lootSearchElapsed >= this.lootSearchDuration) {
+          this.lootRevealedCount = total;
+          if (this.openLoot.kind === 'crate' || this.openLoot.kind === 'supply_drop') {
+            this.openLoot.ref.searched = true;
+          }
+        }
+      }
+    }
+
+    // 3. PLAYER INPUT ACTIONS (Swap, Direct Slot 1/2, Reload, Quick-Use, Flare, EMP, Fire, Interact)
+    if (input.selectSlot !== -1) {
+      if (this.player.selectWeaponSlot(input.selectSlot)) {
+        this.audio.playSfx('ui_click', 0.72);
+      }
+    } else if (input.swapPressed) {
+      if (this.player.swapWeapon()) {
+        this.audio.playSfx('ui_click', 0.72);
+      }
     }
     if (input.reloadPressed) {
-      if (this.player.startReload()) audioManager.playSfx('reload', 0.82);
+      if (this.player.startReload()) {
+        this.audio.playSfx('reload', 0.84);
+      }
     }
     if (input.healPressed) {
-      const res = this.player.useHeal();
-      if (res.used) {
-        audioManager.playSfx('heal', 0.85);
-        inputManager.haptic('medium');
-      }
+      this.triggerQuickUse('med');
     }
-    if (input.flarePressed && (this.player.consumables.decoy_flare ?? 0) > 0) {
-      this.player.consumables.decoy_flare -= 1;
-      const aimDir = new THREE.Vector3(0, 0, -1).applyQuaternion(this.sceneRenderer.camera.quaternion).normalize();
-      this.weather.spawnFlare(this.player.getMuzzlePosition(), aimDir);
-      audioManager.playSfx('flare_throw', 0.9);
-      this.tutorialFlareThrown = true;
-      this.showRadio('TACTICAL', 'Acoustic Decoy Flare deployed — thermal pulse drawing TriPods & rivals.');
+    if (input.platePressed) {
+      this.triggerQuickUse('plate');
     }
-    if (input.empPressed && (this.player.consumables.emp_charge ?? 0) > 0) {
-      this.player.consumables.emp_charge -= 1;
-      const aimDir = new THREE.Vector3(0, 0, -1).applyQuaternion(this.sceneRenderer.camera.quaternion).setY(0).normalize();
-      const empPos = this.player.pos.clone().addScaledVector(aimDir, 9);
-      this.weather.spawnEmpBlast(empPos);
-      audioManager.playSfx('emp_blast', 0.95);
-      inputManager.haptic('heavy');
+    if (input.useQuickItem === 'ammo') {
+      this.triggerQuickUse('ammo');
+    } else if (input.useQuickItem === 'suture') {
+      this.triggerQuickUse('suture');
+    }
+    if (input.flarePressed) {
+      this.deployDecoyFlare();
+    }
+    if (input.empPressed) {
+      this.deployEmpCharge();
+    }
 
-      let stunnedCount = 0;
-      for (const tp of this.tripods) {
-        if (tp.applyEmpStun(empPos, 18)) stunnedCount += 1;
-      }
-      for (const r of this.rivals) {
-        if (r.alive && r.pos.distanceTo(empPos) < 14) {
-          r.applyDamage(45, 1.0, 0, 'EMP Blast');
-          if (!r.alive) this.handleRivalDeath(r);
+    // Firing (with XR-9 0.22s pre-charge + dry-fire click + full CombatVFX!)
+    if (!this.openLoot) {
+      const fire = this.player.handleTrigger(
+        input.fireHeld,
+        dt,
+        () => this.audio.playSynthCue('charge_whine', 0.75),
+        () => {
+          this.audio.playSynthCue('dry_click', 0.85);
+          this.showToast('MAGAZINE EMPTY — RELOADING');
         }
-      }
-      this.showRadio('TACTICAL', stunnedCount > 0 ? `EMP Arc stunned ${stunnedCount} TriPod unit(s) for 8s!` : 'EMP Arc detonated.');
-    }
-
-    if (input.fireHeld && !this.openContainer) {
-      const fb = CombatSystem.firePlayerShot(
-        this.player,
-        this.sceneRenderer.camera,
-        this.map.colliders,
-        this.rivals,
-        this.tripods,
-        this.weather,
-        (r) => this.handleRivalDeath(r),
-        (tp) => this.handleTriPodDeath(tp)
       );
-      if (fb) {
-        inputManager.haptic(this.player.getActiveWeapon().id === 'xr9' ? 'heavy' : 'light');
-        if (fb.hit) {
-          this.hitMarker = { crit: fb.crit, timer: 0.18 };
+      if (fire) {
+        const fb = CombatSystem.executePlayerShot(
+          fire.def,
+          fire.noiseRadius,
+          this.player,
+          this.sceneRenderer.camera,
+          this.map.colliders,
+          this.map.getHeightAt,
+          this.rivals,
+          this.tripods,
+          this.combatVfx,
+          this.audio,
+          this.save,
+          isTouch,
+          (r, killer) => this.handleRivalDeath(r, killer),
+          (tp, killer) => this.handleTriPodDeath(tp, killer)
+        );
+        this.input.haptic(
+          fb.killed || fire.def.id === 'xr9'
+            ? 'heavy'
+            : fb.crit || fb.armorBroken
+            ? 'medium'
+            : 'light'
+        );
+        if (fb.hitmarkerKind !== 'none') {
+          this.hitmarkerKind = fb.hitmarkerKind;
+          this.hitmarkerMaxTimer = fb.killed ? 0.32 : 0.2;
+          this.hitmarkerTimer = this.hitmarkerMaxTimer;
+        }
+        if (fb.eventToast) {
+          this.showToast(fb.eventToast, 3.0);
         }
         if (fb.killedLabel) {
-          this.showRadio('COMBAT LOG', fb.killedLabel, 3.8);
+          this.showRadio('COMBAT LOG', fb.killedLabel, 3.6);
         }
       }
     }
@@ -355,99 +1183,306 @@ export class RaidManager {
       this.handleInteract();
     }
 
-    // Build unified 3-way HumanTarget list
+    // 4. UPDATE DYNAMIC MID-RAID EVENTS (Supply Pod Drop + TriPod Thermal Sweep!)
+    this.updateDynamicEvents(dt);
+
+    // 5. UNIFIED 3-WAY PvPvE SIMULATION
     const playerTarget: HumanTarget = {
       id: 'player',
       faction: 'player',
       pos: this.player.pos,
       eyeHeight: this.player.getEyeHeight(),
       noiseLevel: this.player.noiseLevel,
+      isCrouching: this.player.isCrouching,
+      inCover: this.player.inCover,
+      underRoof: this.player.underRoof,
+      lastLoudShotAge: this.player.lastLoudShotAge,
       alive: this.player.alive,
-      applyDamage: (d, ap, bc, src) => {
-        const dealt = this.player.applyDamage(d, ap, bc, src);
-        if (dealt > 1) inputManager.haptic('heavy');
+      applyDamage: (d, ap, bc, src, attackerPos, isHeavy) => {
+        const res = this.player!.applyDamage(d, ap, bc, src, attackerPos, isHeavy);
+        if (res.hpDmg > 0.5 || res.armorDmg > 0.5) {
+          this.input.haptic(res.hpDmg > 16 || res.armorBroken ? 'heavy' : 'medium');
+          this.pushDamageArc(attackerPos, clamp((res.hpDmg + res.armorDmg) / 28, 0.35, 1.0));
+        }
+        if (res.armorBroken) {
+          this.audio.playSynthCue('armor_break', 0.92);
+          this.showToast('ARMOR PLATES SHATTERED!', 3.0);
+        }
+        if (res.adrenalineTriggered) {
+          this.showToast('ADRENALINE RUSH — GET TO COVER!', 3.2);
+        }
       },
     };
     const allHumans: HumanTarget[] = [playerTarget, ...this.rivals];
 
-    // Update TriPods
-    for (const tp of this.tripods) {
-      tp.update(dt, this.timeSec, allHumans, this.weather.activeFlares, this.map.colliders, this.blackoutMode, {
-        onStep: (footPos, isHarv) => {
-          audioManager.playSpatial('tripod_step', footPos, this.player.pos, this.player.yaw, isHarv ? 1.0 : 0.45, isHarv ? 120 : 50);
-          if (isHarv) {
-            const dist = footPos.distanceTo(this.player.pos);
-            if (dist < 62) this.player.addShake(Math.max(0, (1 - dist / 62) * 0.24));
-          }
-        },
-        onHorn: (pos) => {
-          audioManager.playSpatial('tripod_horn', pos, this.player.pos, this.player.yaw, 1.15, 165);
-          this.player.addShake(0.32);
-          this.showRadio('PROXIMITY ALERT', 'HARVESTER WAR-HORN — TAKE HARD COVER IMMEDIATELY!', 4.5);
-        },
-        onBeamStart: (pos) => {
-          audioManager.playSpatial('tripod_beam', pos, this.player.pos, this.player.yaw, 1.0, 140);
-        },
-        onStalkerBolt: (from, to, target) => {
-          this.weather.spawnTracer(from, to, false);
-          audioManager.playSpatial('gun_rail', from, this.player.pos, this.player.yaw, 0.55, 75, 0.14);
-          target.applyDamage(18, 0.35, 0.25, 'Eliminated by Stalker-Probe Plasma');
-        },
-        fx: this.weather,
-      });
-    }
-
-    // Update Rivals (3-Way PvPvE!)
-    const activeExtractPos = this.activeExtract ? this.activeExtract.pos : null;
-    for (const r of this.rivals) {
-      const wasAlive = r.alive;
-      r.update(
+    // Update TriPods (Harvesters & Stalkers)
+    for (let i = 0; i < this.tripods.length; i++) {
+      const tp = this.tripods[i];
+      tp.update(
         dt,
+        this.timeSec,
         allHumans,
-        this.tripods,
-        this.map.containers,
         this.weather.activeFlares,
-        activeExtractPos,
         this.map.colliders,
         this.map.size * 0.5,
+        this.map.getHeightAt,
+        this.blackoutMode,
+        this.combatVfx,
         {
-          onShoot: (from, to, target, dmg, faction) => {
-            this.weather.spawnTracer(from, to, false);
-            audioManager.playSpatial('gun_carbine', from, this.player.pos, this.player.yaw, 0.65, 85);
-            for (const tp of this.tripods) tp.alertToNoise(from, 70);
-            if (dmg > 0) {
-              if (target instanceof TriPodAI) {
-                target.applyHitDamage(to, dmg, 0.4);
-              } else {
-                target.applyDamage(dmg, 0.25, 0.18, faction === 'iron_choir' ? 'Killed by Iron Choir Raider' : 'Killed by Ash-Runner');
-                if (target instanceof RivalSquadAI && !target.alive) {
-                  this.handleRivalDeath(target);
-                }
+          onStep: (footPos, isHarv) => {
+            this.audio.playSpatial(
+              'tripod_step',
+              footPos,
+              this.player!.pos,
+              this.player!.yaw,
+              isHarv ? 1.0 : 0.45,
+              isHarv ? 130 : 52
+            );
+            const dist = footPos.distanceTo(this.player!.pos);
+            if (isHarv && dist < 68) {
+              this.player!.addShake(Math.max(0, (1 - dist / 68) * 0.26));
+              this.pushAcousticPing(footPos, clamp(1 - dist / 68, 0.25, 1), 'tripod', 0.95);
+            }
+          },
+          onHorn: (pos, targetsPlayer) => {
+            this.audio.playSpatial('tripod_horn', pos, this.player!.pos, this.player!.yaw, 1.15, 175);
+            const dist = pos.distanceTo(this.player!.pos);
+            if (targetsPlayer || dist < 42) {
+              this.player!.addShake(0.34);
+              this.player!.addSuppression(0.45);
+            }
+            this.pushAcousticPing(pos, clamp(1 - dist / 140, 0.35, 1.0), 'tripod', 1.3);
+            if (targetsPlayer || dist < 28) {
+              this.showRadio('PROXIMITY ALERT', 'HARVESTER WAR-HORN — TAKE HARD ROOF OR LOW COVER!', 4.5, true);
+            }
+          },
+          onBeamStart: (pos, targetsPlayer) => {
+            this.audio.playSpatial('tripod_beam', pos, this.player!.pos, this.player!.yaw, 1.05, 150);
+            if (targetsPlayer || pos.distanceTo(this.player!.pos) < 55) {
+              this.pushAcousticPing(pos, 1.0, 'tripod', 1.1);
+            }
+          },
+          onShriekStart: (pos, targetsPlayer) => {
+            const dist = pos.distanceTo(this.player!.pos);
+            if (targetsPlayer || dist < 44) {
+              this.audio.playSynthCue('shriek', targetsPlayer ? 0.82 : 0.42);
+              this.pushAcousticPing(pos, targetsPlayer ? 0.95 : 0.55, 'shriek', 1.2);
+            }
+            if (targetsPlayer) {
+              this.showRadio('INTERCEPT', 'STALKER TELEMETRY SHRIEK — INTERRUPT IT BEFORE HARVESTER LOCK!', 3.8, true);
+            }
+          },
+          onTelemetryRelay: (targetPos, target, targetsPlayer) => {
+            // Direct nearest alive Harvester onto relayed coordinates!
+            let nearestH: TriPodAI | null = null;
+            let bestD = Infinity;
+            for (const h of this.tripods) {
+              if (!h.alive || h.kind !== 'harvester') continue;
+              const d = h.pos.distanceTo(targetPos);
+              if (d < bestD) {
+                bestD = d;
+                nearestH = h;
+              }
+            }
+            if (nearestH) {
+              nearestH.receiveTelemetryRelay(targetPos, target);
+              this.audio.playSpatial('tripod_horn', nearestH.pos, this.player!.pos, this.player!.yaw, 1.1, 175);
+              if (targetsPlayer) {
+                this.showRadio('PROXIMITY ALERT', 'Stalker relayed your sector — Harvester converging!', 4.2, true);
               }
             }
           },
-          onLootStolen: (_c, thief: RivalFaction) => {
-            if (this.player.pos.distanceTo(_c.pos) < 55) {
-              this.showRadio('INTERCEPT', `${thief === 'ash_runner' ? 'Ash-Runner' : 'Raider'} just stripped a supply crate nearby!`, 3.5);
+          onStalkerBolt: (from, to, target) => {
+            this.combatVfx!.spawnTracer(from, to, 0xff4228, false);
+            this.combatVfx!.spawnMuzzleFlash(from, to.clone().sub(from).normalize(), 'm24');
+            this.audio.playSpatial('gun_rail', from, this.player!.pos, this.player!.yaw, 0.55, 78, 0.14);
+            this.pushAcousticPing(from, 0.72, 'gun', 0.75);
+            if (target instanceof RivalSquadAI) {
+              const res = target.applyDetailedDamage(20, 0.45, 'Stalker-Probe Plasma', from, false, 'tripod');
+              this.combatVfx!.spawnImpact(to, new THREE.Vector3(0, 1, 0), res.armorHit ? 'metal' : 'flesh');
+              if (res.killed) this.handleRivalDeath(target, 'tripod');
+            } else {
+              target.applyDamage(18, 0.35, 0.28, 'Eliminated by Stalker-Probe Plasma', from, true);
+              this.combatVfx!.spawnImpact(to, new THREE.Vector3(0, 1, 0), 'flesh');
+            }
+          },
+          onCollapseImpact: (pos, isHarv) => {
+            this.audio.playSpatial('emp_blast', pos, this.player!.pos, this.player!.yaw, isHarv ? 1.1 : 0.65, 160);
+            const dist = pos.distanceTo(this.player!.pos);
+            if (isHarv && dist < 95) {
+              this.player!.addShake(clamp((1 - dist / 95) * 0.75, 0.2, 0.75));
             }
           },
         }
       );
-      if (wasAlive && !r.alive) this.handleRivalDeath(r);
+    }
+    this.legBatcher?.commit();
+
+    // Check any rivals incinerated by Harvester Heat-Ray (fixes P0-10 & P1-4!)
+    for (let i = 0; i < this.rivals.length; i++) {
+      const r = this.rivals[i];
+      if (!r.alive && !this.processedDeadRivals.has(r.id)) {
+        this.handleRivalDeath(r, r.lastDamagedByFaction ?? 'tripod');
+      }
     }
 
-    // Active Extraction Countdown
+    // Designate closest alive Iron Choir unit as Extraction Winch Hijacker when loud extract is active
+    const activeLoudExtractPos =
+      this.activeExtract && !this.activeExtract.isConduit ? this.activeExtract.pos : null;
+    if (activeLoudExtractPos) {
+      if (!this.hijackerRival || !this.hijackerRival.alive) {
+        this.extractHijacked = false;
+        this.hijackerRival = this.findNearestAliveChoir(activeLoudExtractPos);
+      }
+    } else {
+      this.extractHijacked = false;
+      this.hijackerRival = null;
+    }
+
+    const playerCtx: PlayerContextForAI = {
+      pos: this.player.pos,
+      hpRatio: this.player.hp / Math.max(1, this.player.maxHp),
+      isReloading: this.player.reloadTimer > 0,
+      isLooting: this.openLoot !== null,
+      alive: this.player.alive,
+    };
+    const thermalAlert = this.thermalSweepCountdown > 0 || this.thermalSweepActive;
+    const activeSupplyPos =
+      this.supplyDrop.landed && this.supplyDrop.container && !this.supplyDrop.container.opened
+        ? this.supplyDrop.pos
+        : null;
+
+    // Update Rivals (Ash-Runners & Iron Choir)
+    for (let i = 0; i < this.rivals.length; i++) {
+      const r = this.rivals[i];
+      const wasAlive = r.alive;
+      const dBefore = r.pos.distanceTo(this.player.pos);
+      r.update(
+        dt,
+        this.timeSec,
+        allHumans,
+        playerCtx,
+        this.tripods,
+        this.map.crates,
+        this.weather.activeFlares,
+        this.map.shelterZones,
+        activeLoudExtractPos,
+        this.hijackerRival === r,
+        thermalAlert,
+        activeSupplyPos,
+        this.map.colliders,
+        this.map.size * 0.5,
+        this.map.getHeightAt,
+        {
+          onShoot: (shooter, from, to, target, weaponId) => {
+            const sfxKey = WEAPONS[weaponId].sfxKey;
+            this.audio.playSpatial(sfxKey, from, this.player!.pos, this.player!.yaw, 0.68, 92);
+            this.pushAcousticPing(from, clamp(1 - from.distanceTo(this.player!.pos) / 72, 0.25, 0.92), 'gun', 0.78);
+            for (const tp of this.tripods) {
+              tp.alertToNoise(from, 72, 24);
+            }
+            CombatSystem.executeRivalShot(
+              shooter,
+              from,
+              to,
+              target,
+              weaponId,
+              this.map!.colliders,
+              this.map!.getHeightAt,
+              this.combatVfx!,
+              (killedRival, killer) => this.handleRivalDeath(killedRival, killer),
+              (killedTp, killer) => this.handleTriPodDeath(killedTp, killer)
+            );
+          },
+          onLootStolen: (crate, thief: RivalFaction) => {
+            if (this.player!.pos.distanceTo(crate.pos) < 58) {
+              this.showRadio(
+                'INTERCEPT',
+                `${thief === 'ash_runner' ? 'Ash-Runner' : 'Iron Choir'} just stripped a nearby supply crate!`,
+                3.4
+              );
+            }
+          },
+          onThrowFlushFlare: (origin, targetPos) => {
+            const dir = targetPos.clone().sub(origin).normalize();
+            this.weather!.spawnFlare(origin, dir);
+            this.audio.playSpatial('flare_throw', origin, this.player!.pos, this.player!.yaw, 0.8, 65);
+          },
+          onHijackStateChange: (hijacking, completed) => {
+            if (hijacking) {
+              this.extractHijacked = true;
+              this.showRadio(
+                'EXTRACTION ALERT',
+                'IRON CHOIR HIJACKING EXTRACTION WINCH — ELIMINATE THE JAMMER!',
+                4.8,
+                true
+              );
+            } else if (completed) {
+              this.extractHijacked = true;
+              if (this.activeExtract) {
+                this.activeExtract.timer = Math.min(this.activeExtractDuration + 8, this.activeExtract.timer + 8);
+              }
+              this.showRadio(
+                'EXTRACTION JAMMED',
+                'WINCH LOCKED BY IRON CHOIR (+8s) — KILL THE HIJACKER TO RESUME!',
+                5.0,
+                true
+              );
+            }
+          },
+          onRadioBark: (sender, text) => {
+            if (!this.radioMessage || !this.radioMessage.urgent) {
+              this.showRadio(sender, text, 3.6, false);
+            }
+          },
+        }
+      );
+
+      // Subtle directional footstep ping for moving nearby rivals (< 22m)
+      if (r.alive && dBefore < 22 && r.noiseLevel > 22 && Math.random() < dt * 2.5) {
+        this.pushAcousticPing(r.pos, clamp(1 - dBefore / 22, 0.2, 0.78), 'step', 0.65);
+      }
+
+      if (wasAlive && !r.alive) {
+        this.handleRivalDeath(r, r.lastDamagedByFaction ?? 'tripod');
+      }
+    }
+
+    // P1-7 fix: Immediately check player death BEFORE ticking extraction completion!
+    if (!this.player.alive) {
+      this.callbacks.onHudUpdate(this.getSnapshot());
+      return;
+    }
+
+    // 6. ACTIVE EXTRACTION COUNTDOWN (pauses if out of zone OR hijacked by alive Choir jammer!)
     if (this.activeExtract) {
+      const hijackerActive = Boolean(
+        this.hijackerRival &&
+          this.hijackerRival.alive &&
+          (this.hijackerRival.isHijacking || this.hijackerRival.hasHijackedExtract)
+      );
+      this.extractHijacked = hijackerActive;
+
       const dist = this.player.pos.distanceTo(this.activeExtract.pos);
-      if (this.activeExtract.valveMesh) {
+      if (this.activeExtract.valveMesh && !hijackerActive) {
         this.activeExtract.valveMesh.rotation.y += dt * 4.5;
       }
-      if (dist <= 9.5) {
+
+      if (dist <= 9.5 && !hijackerActive) {
         this.activeExtract.timer -= dt;
-        this.extractAlarmCooldown -= dt;
-        if (this.extractAlarmCooldown <= 0) {
-          this.extractAlarmCooldown = 5.5;
-          audioManager.playSpatial('extract_siren', this.activeExtract.pos, this.player.pos, this.player.yaw, 0.72, 120);
+        if (!this.activeExtract.isConduit) {
+          this.extractAlarmCooldown -= dt;
+          if (this.extractAlarmCooldown <= 0) {
+            this.extractAlarmCooldown = 5.5;
+            this.audio.playSpatial(
+              'extract_siren',
+              this.activeExtract.pos,
+              this.player.pos,
+              this.player.yaw,
+              0.72,
+              130
+            );
+          }
         }
         if (this.activeExtract.timer <= 0) {
           this.completeRaid(true);
@@ -456,156 +1491,787 @@ export class RaidManager {
       }
     }
 
-    // Dynamic Adaptive Music State!
-    if (this.activeExtract) {
-      audioManager.setMusicMood('extracting');
-    } else if (anyTripodAlerted || nearestHarv < 46) {
-      audioManager.setMusicMood('raid_alert');
-    } else {
-      audioManager.setMusicMood('raid_calm');
-    }
-
-    // Tutorial progression checks
+    // 7. POI BANNER, PROLOGUE TUTORIAL & ADAPTIVE AUDIO
+    this.updateCurrentPoi();
     if (this.chapter.isTutorial) {
       this.updateTutorialProgress();
     }
 
-    // Weather, Camera & Post FX
-    this.weather.update(dt, this.timeSec, this.player.pos);
-    this.player.updateCamera(this.sceneRenderer.camera, this.map.colliders, dt);
+    if (this.activeExtract) {
+      void this.audio.setMusicMood('extracting');
+    } else if (anyTripodAlerted || nearestHarv < 46 || this.thermalSweepActive) {
+      void this.audio.setMusicMood('raid_alert');
+    } else {
+      void this.audio.setMusicMood('raid_calm');
+    }
 
-    const bloodFrac = Math.min(1, this.player.bleedStacks * 0.38 + Math.max(0, (45 - this.player.hp) / 45) * 0.65);
-    const supprFrac = anyTripodAlerted && nearestHarv < 52 ? 0.55 : 0;
+    const effectiveSuppression = Math.max(
+      this.player.suppression,
+      this.thermalSweepActive && !this.player.underRoof ? 0.6 : 0,
+      this.player.adrenalineTimer > 0 ? 0.32 : 0
+    );
+    this.audio.setSuppression(effectiveSuppression);
+
+    // 8. WEATHER, VFX, CAMERA & RENDER
+    this.weather.update(
+      dt,
+      this.timeSec,
+      this.player.pos,
+      this.map.getHeightAt,
+      this.map.colliders,
+      this.sceneRenderer.camera.position
+    );
+    this.combatVfx.update(dt, this.map.getHeightAt);
+    this.player.updateCamera(this.sceneRenderer.camera, this.map.colliders, this.map.getHeightAt, dt);
+
+    const bloodFrac = clamp(
+      this.player.bleeding * 0.34 + Math.max(0, (42 - this.player.hp) / 42) * 0.65,
+      0,
+      1
+    );
+    const postSuppression = clamp(
+      Math.max(effectiveSuppression, anyTripodAlerted && nearestHarv < 52 ? 0.45 : 0),
+      0,
+      1
+    );
     this.sceneRenderer.updatePostAndLights(
       this.player.pos,
       this.timeSec,
       bloodFrac,
-      supprFrac,
+      postSuppression,
       this.weather.lightningIntensity
     );
-    this.sceneRenderer.render();
+    this.sceneRenderer.render(dt);
+
+    this.callbacks.onHudUpdate(this.getSnapshot());
   }
 
-  private handleRivalDeath(r: RivalSquadAI): void {
-    if (r.faction === 'iron_choir') this.kills.ironChoir += 1;
-    else this.kills.ashRunners += 1;
-    const pack = CombatSystem.createFallenPack(r, this.sceneRenderer.scene);
-    if (pack) this.map.containers.push(pack);
+  // ===========================================================================
+  // DYNAMIC MID-RAID EVENTS (Supply Pod Drop + TriPod Thermal Sweep)
+  // ===========================================================================
+
+  private updateDynamicEvents(dt: number): void {
+    if (!this.chapter || !this.map || !this.player || !this.combatVfx) return;
+
+    // Event A: Vanguard Supply Pod Drop (Ch1-Ch4)
+    if (this.chapter.hasSupplyDrop && !this.supplyDrop.triggered && this.raidTimeSec >= this.supplyDropTriggerSec) {
+      this.supplyDrop.triggered = true;
+      const zones = this.map.supplyDropLandingZones;
+      const landing =
+        zones.length > 0
+          ? zones[Math.floor(Math.random() * zones.length)].clone()
+          : this.map.objectivePos.clone().add(new THREE.Vector3(14, 0, 10));
+      const groundY = this.map.getHeightAt(landing.x, landing.z);
+      this.supplyDrop.pos.set(landing.x, groundY + 86, landing.z);
+      this.supplyDrop.landingY = groundY;
+
+      const podMesh = assetLoader.cloneModel('supply_pod');
+      podMesh.position.copy(this.supplyDrop.pos);
+      this.map.root.add(podMesh);
+      this.supplyDrop.mesh = podMesh;
+      this.supplyDrop.doorMesh = podMesh.getObjectByName('Pod_Door') ?? null;
+
+      this.showRadio(
+        'STATION 14 // TELEMETRY',
+        'Vanguard Supply Pod entering atmosphere! Follow the amber drop marker — rivals will converge!',
+        6.0,
+        true
+      );
+      this.audio.playSpatial('thunder', landing, this.player.pos, this.player.yaw, 0.9, 200);
+    }
+
+    if (this.supplyDrop.triggered && !this.supplyDrop.landed && this.supplyDrop.mesh) {
+      this.supplyDrop.pos.y -= 21.5 * dt;
+      if (Math.random() < 0.45) {
+        this.combatVfx.spawnVentSteam(this.supplyDrop.pos, new THREE.Vector3(0, 1, 0));
+      }
+      if (this.supplyDrop.pos.y <= this.supplyDrop.landingY) {
+        this.supplyDrop.pos.y = this.supplyDrop.landingY;
+        this.supplyDrop.landed = true;
+        if (this.supplyDrop.doorMesh) {
+          this.supplyDrop.doorMesh.rotation.x = 1.32; // Drop ramp open (#17)
+        }
+        this.combatVfx.spawnFootstepDust(this.supplyDrop.pos, 1.9);
+        this.audio.playSpatial('emp_blast', this.supplyDrop.pos, this.player.pos, this.player.yaw, 0.95, 170);
+        this.pushAcousticPing(this.supplyDrop.pos, 1.0, 'tripod', 1.3);
+        const dist = this.supplyDrop.pos.distanceTo(this.player.pos);
+        if (dist < 85) this.player.addShake(clamp((1 - dist / 85) * 0.42, 0.1, 0.42));
+
+        const items: ItemStack[] = [
+          { itemId: 'armor_plate', qty: 1 },
+          { itemId: 'ammo_tin', qty: 1 },
+          { itemId: 'suture_kit', qty: 1 },
+          { itemId: this.chapter.id === 'ch1' ? 'conduit_keycard' : 'harmonic_core', qty: 1 },
+        ];
+        const podContainer: LootContainer = {
+          id: 'supply_drop_0',
+          name: 'Vanguard Supply Pod',
+          pos: this.supplyDrop.pos.clone(),
+          items,
+          opened: false,
+          searched: false,
+          isObjective: false,
+          rarity: 'military',
+          mesh: this.supplyDrop.mesh,
+        };
+        this.supplyDrop.container = podContainer;
+        for (const tp of this.tripods) tp.alertToNoise(this.supplyDrop.pos, 110, 26);
+        this.showToast('VANGUARD SUPPLY POD TOUCHDOWN — HIGH-VALUE LOOT LIVE', 4.0);
+      }
+      this.supplyDrop.mesh.position.copy(this.supplyDrop.pos);
+    }
+
+    // Event B: TriPod Thermal Sweep / Ash Squall (Ch1-Ch4)
+    if (this.chapter.hasThermalSweep) {
+      if (!this.thermalSweepActive && this.thermalSweepCountdown <= 0 && this.raidTimeSec >= this.thermalSweepNextTriggerSec) {
+        // Decrypter Lv1 grants 5s earlier Thermal Sweep warning (fixes P1-8!)
+        const earlyWarning = this.save.get().upgrades.decrypter >= 1 ? 20.0 : 15.0;
+        this.thermalSweepCountdown = earlyWarning;
+        this.audio.playSfx('tripod_horn', 1.0);
+        this.player.addShake(0.35);
+        this.showRadio(
+          'DR. MARA VANCE // EMERGENCY',
+          `TRIPOD THERMAL SWEEP IN ${Math.round(earlyWarning)}s — GET UNDER A SOLID ROOF OR OVERPASS NOW!`,
+          6.5,
+          true
+        );
+      } else if (this.thermalSweepCountdown > 0) {
+        this.thermalSweepCountdown -= dt;
+        if (this.thermalSweepCountdown <= 0) {
+          this.thermalSweepCountdown = 0;
+          this.thermalSweepActive = true;
+          this.thermalSweepRemaining = 14.0;
+          this.weather?.triggerLightning(this.player.pos);
+          this.audio.playSfx('tripod_beam', 0.85);
+          this.showRadio(
+            'THERMAL SWEEP ACTIVE',
+            this.player.underRoof
+              ? 'Holding inside roof shelter — wait out the thermal grid wave!'
+              : 'EXPOSED TO THERMAL SWEEP! RUN UNDER SOLID COVER IMMEDIATELY!',
+            5.0,
+            true
+          );
+        }
+      } else if (this.thermalSweepActive) {
+        this.thermalSweepRemaining -= dt;
+        this.thermalSweepBurnToastCd = Math.max(0, this.thermalSweepBurnToastCd - dt);
+        if (!this.player.underRoof) {
+          this.player.applyDamage(11.5 * dt, 0.85, 0.1 * dt, 'Incinerated by TriPod Thermal Sweep');
+          this.player.addShake(0.24 * dt);
+          if (this.thermalSweepBurnToastCd <= 0) {
+            this.thermalSweepBurnToastCd = 1.6;
+            this.showToast('THERMAL BURN — GET UNDER A ROOF!', 1.5);
+          }
+        }
+        if (this.thermalSweepRemaining <= 0) {
+          this.thermalSweepActive = false;
+          this.thermalSweepNextTriggerSec = this.raidTimeSec + 125;
+          this.showRadio('DR. MARA VANCE // STATION 14', 'Thermal Sweep passing — surface clear to move.', 4.2);
+        }
+      }
+    }
   }
 
-  private handleTriPodDeath(tp: TriPodAI): void {
+  // ===========================================================================
+  // DEATH, LOOT SPAWN & WORLD INTERACTION HANDLERS
+  // ===========================================================================
+
+  private hasFallenPackFor(rivalId: string): boolean {
+    if (!this.map) return false;
+    const pid = `pack_${rivalId}`;
+    return this.map.crates.some((c) => c.id === pid);
+  }
+
+  private handleRivalDeath(r: RivalSquadAI, killerFaction: FactionId): void {
+    if (!this.map || this.processedDeadRivals.has(r.id)) return;
+    this.processedDeadRivals.add(r.id);
+
+    // P1-4 fix: ONLY credit player kill count & scrip when player killed the rival!
+    if (killerFaction === 'player') {
+      if (r.faction === 'iron_choir') this.kills.ironChoir += 1;
+      else this.kills.ashRunners += 1;
+    }
+
+    if (this.hijackerRival === r) {
+      this.extractHijacked = false;
+      this.hijackerRival = null;
+      if (this.activeExtract) {
+        this.showRadio('EXTRACTION RESUMED', 'Iron Choir jammer eliminated — winch countdown active!', 3.8);
+      }
+    }
+
+    if (!this.hasFallenPackFor(r.id)) {
+      const pack = CombatSystem.createFallenPack(
+        r,
+        this.map.root,
+        this.map.getHeightAt,
+        this.dynamicGeos,
+        this.dynamicMats
+      );
+      if (pack) {
+        this.map.crates.push(pack);
+      }
+    }
+  }
+
+  private handleTriPodDeath(tp: TriPodAI, killerFaction: FactionId): void {
+    if (!this.map || this.processedDeadTriPods.has(tp.id)) return;
+    this.processedDeadTriPods.add(tp.id);
+
+    if (killerFaction === 'player') {
+      if (tp.kind === 'harvester') this.kills.harvesters += 1;
+      else this.kills.stalkers += 1;
+    }
+
     if (tp.kind === 'harvester') {
-      this.kills.harvesters += 1;
-      audioManager.playSfx('emp_blast', 1.0);
-      this.weather.spawnEmpBlast(tp.pos);
-      this.showRadio('DR. MARA VANCE // STATION 14', 'Direct structural collapse! The Harvester is down!', 5.5);
+      this.audio.playSfx('emp_blast', 1.0);
+      this.showRadio('DR. MARA VANCE // STATION 14', 'Direct structural collapse! The Harvester is going down!', 5.8);
+    }
+
+    // Always spawn alien salvage drop inside map.root (fixes P0-10 Stalker killed by rival!)
+    const sid = `salvage_${tp.id}`;
+    if (!this.map.crates.some((c) => c.id === sid)) {
+      const drop = CombatSystem.createTriPodSalvageDrop(
+        tp,
+        this.map.root,
+        this.map.getHeightAt,
+        this.dynamicGeos,
+        this.dynamicMats
+      );
+      this.map.crates.push(drop);
+    }
+  }
+
+  private findNearestAliveChoir(targetPos: THREE.Vector3): RivalSquadAI | null {
+    let best: RivalSquadAI | null = null;
+    let bestD = Infinity;
+    for (let i = 0; i < this.rivals.length; i++) {
+      const r = this.rivals[i];
+      if (!r.alive || r.faction !== 'iron_choir') continue;
+      const d = r.pos.distanceTo(targetPos);
+      if (d < bestD) {
+        bestD = d;
+        best = r;
+      }
+    }
+    return best;
+  }
+
+  private computeNearestInteractPrompt(): {
+    prompt: LootPromptInfo;
+    target:
+      | { kind: 'crate'; ref: LootContainer }
+      | { kind: 'supply_drop'; ref: LootContainer }
+      | { kind: 'vault'; ref: MapVault }
+      | { kind: 'terminal'; ref: MapTerminal }
+      | { kind: 'log'; ref: MapStoryLogNode }
+      | { kind: 'extract'; ref: MapExtractPoint };
+  } | null {
+    if (!this.player || !this.map) return null;
+
+    const pPos = this.player.pos;
+    const hasKeycard = this.player.hasItemAnywhere('conduit_keycard');
+    const anyTerminalHacked = this.map.terminals.some((t) => t.hacked);
+    const objDone = this.areMainObjectivesDone();
+
+    let bestDist = Infinity;
+    let bestResult: {
+      prompt: LootPromptInfo;
+      target:
+        | { kind: 'crate'; ref: LootContainer }
+        | { kind: 'supply_drop'; ref: LootContainer }
+        | { kind: 'vault'; ref: MapVault }
+        | { kind: 'terminal'; ref: MapTerminal }
+        | { kind: 'log'; ref: MapStoryLogNode }
+        | { kind: 'extract'; ref: MapExtractPoint };
+    } | null = null;
+
+    // 1. Supply Pod Drop
+    if (this.supplyDrop.landed && this.supplyDrop.container && this.supplyDrop.container.items.length > 0) {
+      const c = this.supplyDrop.container;
+      const d = pPos.distanceTo(c.pos);
+      if (d < 3.8 && d < bestDist) {
+        bestDist = d;
+        bestResult = {
+          prompt: {
+            kind: 'supply_drop',
+            id: c.id,
+            label: `LOOT ${c.name.toUpperCase()}`,
+            sublabel: c.searched ? `${c.items.length} ITEM(S)` : 'HIGH-VALUE DROP',
+          },
+          target: { kind: 'supply_drop', ref: c },
+        };
+      }
+    }
+
+    // 2. Story Log Nodes
+    for (let i = 0; i < this.map.storyLogNodes.length; i++) {
+      const n = this.map.storyLogNodes[i];
+      if (n.collected) continue;
+      const d = pPos.distanceTo(n.pos);
+      if (d < 3.3 && d < bestDist) {
+        bestDist = d;
+        bestResult = {
+          prompt: {
+            kind: 'log',
+            id: n.id,
+            label: `RECOVER ${n.name.toUpperCase()}`,
+            sublabel: 'SIGNAL LOG',
+          },
+          target: { kind: 'log', ref: n },
+        };
+      }
+    }
+
+    // 3. Field Terminals
+    for (let i = 0; i < this.map.terminals.length; i++) {
+      const t = this.map.terminals[i];
+      if (t.hacked) continue;
+      const d = pPos.distanceTo(t.pos);
+      if (d < 3.4 && d < bestDist) {
+        bestDist = d;
+        bestResult = {
+          prompt: {
+            kind: 'terminal',
+            id: t.id,
+            label: `HACK ${t.name.toUpperCase()}`,
+            sublabel: `${t.hackDuration.toFixed(1)}s — UNLOCKS VAULT & RADAR`,
+            needsHold: true,
+          },
+          target: { kind: 'terminal', ref: t },
+        };
+      }
+    }
+
+    // 4. Security Vaults
+    for (let i = 0; i < this.map.vaults.length; i++) {
+      const v = this.map.vaults[i];
+      if (v.items.length === 0) continue;
+      const d = pPos.distanceTo(v.pos);
+      if (d < 3.5 && d < bestDist) {
+        bestDist = d;
+        bestResult = {
+          prompt: {
+            kind: 'vault',
+            id: v.id,
+            label: v.locked ? (hasKeycard ? `UNLOCK ${v.name.toUpperCase()}` : `BREACH ${v.name.toUpperCase()}`) : `LOOT ${v.name.toUpperCase()}`,
+            sublabel: v.locked
+              ? hasKeycard
+                ? '1.0s SILENT KEYCARD UNLOCK'
+                : `${v.breachDuration.toFixed(1)}s LOUD BREACH (55dB)`
+              : `${v.items.length} ITEM(S)`,
+            requiresKeycard: v.locked && v.requiresKeycard,
+            hasKeycard,
+            needsHold: v.locked,
+          },
+          target: { kind: 'vault', ref: v },
+        };
+      }
+    }
+
+    // 5. Standard Crates & Fallen Packs (skip empty crates — fixes P1-7 prompt shadowing!)
+    for (let i = 0; i < this.map.crates.length; i++) {
+      const c = this.map.crates[i];
+      if (c.items.length === 0) continue;
+      const d = pPos.distanceTo(c.pos);
+      if (d < 3.4 && d < bestDist) {
+        bestDist = d;
+        const isPack = c.id.startsWith('pack_');
+        bestResult = {
+          prompt: {
+            kind: isPack ? 'pack' : 'crate',
+            id: c.id,
+            label: `${c.searched ? 'OPEN' : 'SEARCH'} ${c.name.toUpperCase()}`,
+            sublabel: c.isObjective ? 'MISSION OBJECTIVE' : `${c.items.length} ITEM(S)`,
+          },
+          target: { kind: 'crate', ref: c },
+        };
+      }
+    }
+
+    // 6. Extraction Hatches (only when no extract is already active — fixes P1-7!)
+    if (!this.activeExtract) {
+      for (let i = 0; i < this.map.extractPoints.length; i++) {
+        const ex = this.map.extractPoints[i];
+        const d = pPos.distanceTo(ex.pos);
+        if (d < 4.5 && d < bestDist) {
+          bestDist = d;
+          const canUseConduit = !ex.isConduit || hasKeycard || anyTerminalHacked;
+          bestResult = {
+            prompt: {
+              kind: ex.isConduit ? 'extract_conduit' : 'extract',
+              id: ex.id,
+              label: ex.isConduit
+                ? `SILENT CONDUIT: ${ex.name.toUpperCase()}`
+                : `EXTRACT: ${ex.name.toUpperCase()}`,
+              sublabel: ex.isConduit
+                ? canUseConduit
+                  ? `${Math.ceil(ex.timer)}s SILENT EXFIL`
+                  : 'NEEDS CONDUIT KEYCARD OR HACKED TERMINAL'
+                : objDone
+                ? `${Math.ceil(ex.timer)}s WINCH — SOUND SIREN`
+                : 'EARLY EXFIL — LOOT KEPT (OBJECTIVE INCOMPLETE)',
+              requiresKeycard: ex.isConduit && !anyTerminalHacked,
+              hasKeycard: canUseConduit,
+              canEarlyExfil: !objDone,
+            },
+            target: { kind: 'extract', ref: ex },
+          };
+        }
+      }
+    }
+
+    return bestResult;
+  }
+
+  private openContainerDrawer(
+    kind: 'crate' | 'vault' | 'supply_drop',
+    ref: LootContainer | MapVault,
+    alreadySearched: boolean
+  ): void {
+    if (!this.player) return;
+    this.openLoot = kind === 'vault' ? { kind: 'vault', ref: ref as MapVault } : { kind, ref: ref as LootContainer };
+    this.openContainerAnchor.copy(ref.pos);
+
+    if (ref.lidMesh) {
+      ref.lidMesh.rotation.x = -1.35; // Hinge crate/vault lid open (#17)
+    }
+
+    if (ref.logId && !this.logsFound.includes(ref.logId)) {
+      this.collectStoryLog(ref.logId);
+    }
+
+    const total = ref.items.length;
+    if (alreadySearched || total <= 1) {
+      this.lootSearchDuration = 0;
+      this.lootSearchElapsed = 0;
+      this.lootRevealedCount = total;
+      if (kind !== 'vault') (ref as LootContainer).searched = true;
     } else {
-      this.kills.stalkers += 1;
-      const drop: LootContainer = {
-        id: `core_${tp.id}`,
-        name: 'Shattered Stalker Chassis',
-        pos: tp.pos.clone(),
-        items: [{ itemId: 'stalker_lens', qty: 1 }, { itemId: 'scrap_alloy', qty: 1 }],
-        opened: false,
-        isObjective: false,
-        mesh: tp.root,
-      };
-      this.map.containers.push(drop);
+      this.lootSearchDuration = Math.min(1.6, total * 0.42);
+      this.lootSearchElapsed = 0;
+      this.lootRevealedCount = 1;
+      this.player.noiseLevel = Math.max(this.player.noiseLevel, 22);
+    }
+
+    this.audio.playSfx('loot_open', 0.82);
+    // On desktop, release Pointer Lock so player can click Quick-Loot buttons without losing movement!
+    this.input.exitPointerLock();
+    this.callbacks.onHudUpdate(this.getSnapshot());
+  }
+
+  private collectStoryLog(logId: string): void {
+    if (this.logsFound.includes(logId)) return;
+    this.logsFound.push(logId);
+    const log = STORY_LOGS.find((l) => l.id === logId);
+    if (log) {
+      this.showRadio(`SIGNAL LOG RECOVERED // ${log.code}`, log.title, 5.5);
     }
   }
 
   private handleInteract(): void {
-    if (this.openContainer) {
-      this.openContainer = null;
+    if (!this.player || !this.map) return;
+
+    if (this.openLoot) {
+      this.closeLootDrawer();
       return;
     }
 
-    // Check containers within 3.2m
-    for (const c of this.map.containers) {
-      if (this.player.pos.distanceTo(c.pos) < 3.4) {
-        this.openContainer = c;
-        audioManager.playSfx('loot_open', 0.8);
-        if (c.logId && !this.logsFound.includes(c.logId)) {
-          this.logsFound.push(c.logId);
-          const log = STORY_LOGS.find((l) => l.id === c.logId);
-          if (log) this.showRadio(`BLACK-BOX RECOVERED // ${log.code}`, log.title, 5.5);
-        }
-        return;
-      }
+    const nearest = this.computeNearestInteractPrompt();
+    if (!nearest) return;
+
+    const { target } = nearest;
+
+    if (target.kind === 'log') {
+      target.ref.collected = true;
+      if (target.ref.ledMat) target.ref.ledMat.emissiveIntensity = 0.15;
+      this.audio.playSfx('loot_open', 0.85);
+      this.collectStoryLog(target.ref.logId);
+      return;
     }
 
-    // Check Extraction Hatch within 4.5m
-    for (const ex of this.map.extracts) {
-      if (this.player.pos.distanceTo(ex.pos) < 4.5 && !ex.active) {
-        if (!this.areMainObjectivesDone()) {
-          this.showRadio('STATION 14', 'Complete your primary mission objective before triggering extraction!', 4.2);
-          return;
-        }
-        ex.active = true;
-        this.activeExtract = ex;
-        audioManager.playSfx('extract_siren', 0.95);
-        this.weather.spawnExtractionBeaconSmoke(ex.pos);
-        // Pull nearest Harvester closer!
+    if (target.kind === 'crate' || target.kind === 'supply_drop') {
+      this.openContainerDrawer(target.kind, target.ref, Boolean(target.ref.searched));
+      return;
+    }
+
+    if (target.kind === 'terminal') {
+      const term = target.ref;
+      this.player.startAction({
+        kind: 'hack',
+        label: `HACKING ${term.name.toUpperCase()}`,
+        duration: term.hackDuration || 3.0,
+        anchorPos: term.pos.clone(),
+        maxAnchorDist: 4.0,
+        onComplete: () => {
+          term.hacked = true;
+          if (term.screenMat) {
+            term.screenMat.emissive.setHex(0x2ef586);
+            term.screenMat.emissiveIntensity = 3.2;
+          }
+          if (term.ledMat) {
+            term.ledMat.emissive.setHex(0x2ef586);
+          }
+          this.audio.playSfx('ui_click', 1.0);
+          this.input.haptic('medium');
+
+          if (term.unlocksVaultId && this.map) {
+            const v = this.map.vaults.find((vv) => vv.id === term.unlocksVaultId);
+            if (v) {
+              v.locked = false;
+              if (v.ledMat) v.ledMat.emissive.setHex(0x2ef586);
+            }
+          }
+          if (term.revealsMap) {
+            this.mapRevealedTimer = 45.0;
+          }
+          // Remote acoustic lure shifts nearest Harvester away from player!
+          const lurePos = new THREE.Vector3(-this.player!.pos.x * 0.7, 0, -this.player!.pos.z * 0.7);
+          for (const tp of this.tripods) {
+            if (tp.kind === 'harvester') tp.alertToNoise(lurePos, 160, 42);
+          }
+          this.showRadio(
+            'TERMINAL OVERRIDE COMPLETE',
+            'Linked vault unlocked, sector radar sweep active (45s), & Harvester acoustic lure triggered!',
+            5.5
+          );
+        },
+        onCancel: () => this.showToast('TERMINAL HACK INTERRUPTED'),
+      });
+      return;
+    }
+
+    if (target.kind === 'vault') {
+      const vault = target.ref;
+      if (!vault.locked) {
+        this.openContainerDrawer('vault', vault, vault.opened);
+        return;
+      }
+      const hasKey = this.player.hasItemAnywhere('conduit_keycard');
+      const duration = hasKey ? 1.0 : vault.breachDuration || 3.8;
+      this.player.startAction({
+        kind: 'breach',
+        label: hasKey ? 'KEYCARD OVERRIDE' : 'BREACHING VAULT LOCK',
+        duration,
+        anchorPos: vault.pos.clone(),
+        maxAnchorDist: 4.0,
+        onComplete: () => {
+          if (hasKey) {
+            this.player!.consumeItemAnywhere('conduit_keycard');
+          } else {
+            // Loud breach alerts nearby Stalkers & Rivals!
+            for (const tp of this.tripods) tp.alertToNoise(vault.pos, 60, 45);
+            this.audio.playSynthCue('armor_break', 0.8);
+          }
+          vault.locked = false;
+          if (vault.ledMat) vault.ledMat.emissive.setHex(0x2ef586);
+          this.input.haptic('medium');
+          this.openContainerDrawer('vault', vault, true);
+        },
+        onCancel: () => this.showToast('VAULT BREACH CANCELLED'),
+      });
+      return;
+    }
+
+    if (target.kind === 'extract') {
+      const ex = target.ref;
+      const hasKey = this.player.hasItemAnywhere('conduit_keycard');
+      const anyTermHacked = this.map.terminals.some((t) => t.hacked);
+      if (ex.isConduit && !hasKey && !anyTermHacked) {
+        this.showToast('SILENT CONDUIT LOCKED — NEEDS KEYCARD OR HACKED TERMINAL', 3.4);
+        this.audio.playSynthCue('dry_click', 0.7);
+        return;
+      }
+
+      if (ex.isConduit && hasKey && !anyTermHacked) {
+        this.player.consumeItemAnywhere('conduit_keycard');
+      }
+
+      ex.active = true;
+      this.activeExtract = ex;
+      this.activeExtractDuration = Math.max(4, ex.timer);
+      this.extractHijacked = false;
+      this.hijackerRival = null;
+
+      const objDone = this.areMainObjectivesDone();
+      if (ex.isConduit) {
+        this.audio.playSfx('ui_click', 1.0);
+        this.showRadio(
+          objDone ? 'SILENT CONDUIT ACTIVE' : 'EARLY CONDUIT EXFIL',
+          `Silent maintenance hatch open — hold within 9m for ${Math.ceil(ex.timer)}s!`,
+          5.5
+        );
+      } else {
+        this.audio.playSfx('extract_siren', 0.95);
+        this.weather?.spawnExtractionBeaconSmoke(ex.pos);
         for (const tp of this.tripods) {
-          tp.alertToNoise(ex.pos, 110);
+          tp.alertToNoise(ex.pos, 130, 48);
         }
-        this.showRadio('EXTRACTION LIVE', `Winch unlocked — hold within 9m of ${ex.name} for ${Math.ceil(ex.timer)}s!`, 6.5);
+        this.showRadio(
+          objDone ? 'EXTRACTION WINCH LIVE' : 'EARLY EXFIL LIVE (OBJECTIVE INCOMPLETE)',
+          objDone
+            ? `Winch unlocked — hold within 9m of ${ex.name} for ${Math.ceil(ex.timer)}s! Watch for Iron Choir!`
+            : `Early extraction triggered — backpack loot will be saved, but primary objective is incomplete. Hold ${Math.ceil(ex.timer)}s!`,
+          6.5,
+          true
+        );
+      }
+      this.input.haptic('heavy');
+    }
+  }
+
+  // ===========================================================================
+  // OBJECTIVES, POI, PROLOGUE TUTORIAL & SNAPSHOT BUILDING
+  // ===========================================================================
+
+  private getItemCount(itemId: string): number {
+    if (!this.player) return 0;
+    let n = 0;
+    for (const s of this.player.backpack) if (s.itemId === itemId) n += s.qty;
+    for (const s of this.player.lockbox) if (s && s.itemId === itemId) n += s.qty;
+    return n;
+  }
+
+  private areMainObjectivesDone(): boolean {
+    if (!this.chapter) return false;
+    return this.chapter.objectives.every((obj) => {
+      if (obj.type === 'extract') return true;
+      if (obj.type === 'recover' && obj.itemId) return this.getItemCount(obj.itemId) >= obj.count;
+      if (obj.type === 'kill_tripod') return this.tripods.every((t) => t.kind !== 'harvester' || !t.alive);
+      return true;
+    });
+  }
+
+  private getObjectiveSummary(): { text: string; progress: string; complete: boolean } {
+    if (!this.chapter) return { text: '', progress: '', complete: false };
+    const mainDone = this.areMainObjectivesDone();
+    if (mainDone) {
+      const exObj = this.chapter.objectives.find((o) => o.type === 'extract');
+      return {
+        text: exObj?.label ?? 'Extract via Maintenance Hatch',
+        progress: this.activeExtract ? `${Math.max(0, Math.ceil(this.activeExtract.timer))}s` : 'READY',
+        complete: true,
+      };
+    }
+
+    for (const obj of this.chapter.objectives) {
+      if (obj.type === 'recover' && obj.itemId) {
+        const have = this.getItemCount(obj.itemId);
+        if (have < obj.count) {
+          return { text: obj.label, progress: `${have}/${obj.count}`, complete: false };
+        }
+      } else if (obj.type === 'kill_tripod') {
+        const aliveHarv = this.tripods.filter((t) => t.kind === 'harvester' && t.alive).length;
+        if (aliveHarv > 0) {
+          const boss = this.tripods.find((t) => t.isBoss && t.alive);
+          const pct = boss ? `${Math.ceil((boss.hp / boss.maxHp) * 100)}% HP` : `${aliveHarv} LEFT`;
+          return { text: obj.label, progress: pct, complete: false };
+        }
+      }
+    }
+    return { text: 'Reach Extraction Hatch', progress: 'READY', complete: true };
+  }
+
+  private updateCurrentPoi(): void {
+    if (!this.chapter || !this.player) return;
+    for (let i = 0; i < this.chapter.pois.length; i++) {
+      const poi = this.chapter.pois[i];
+      const d = Math.hypot(this.player.pos.x - poi.x, this.player.pos.z - poi.z);
+      if (d <= poi.radius) {
+        this.currentPoiName = poi.name;
         return;
       }
     }
   }
 
   private updateTutorialProgress(): void {
-    if (this.tutorialStep === 0 && (this.tutorialMovedDist > 5 || this.player.isCrouching)) {
+    if (!this.player || !this.map) return;
+    const hasBlackbox = this.getItemCount('blackbox_01') > 0;
+    const lockedBlackbox = this.player.lockbox.some((s) => s?.itemId === 'blackbox_01');
+    const allRunnersDead = this.rivals.filter((r) => r.faction === 'ash_runner').every((r) => !r.alive);
+    const nearestExtractDist = this.map.extractPoints.reduce(
+      (min, ex) => Math.min(min, this.player!.pos.distanceTo(ex.pos)),
+      999
+    );
+
+    if (this.tutorialStep === 0 && (this.tutorialMovedDist > 4.5 || this.player.isCrouching)) {
       this.tutorialStep = 1;
-    } else if (this.tutorialStep === 1 && this.getItemCount('blackbox_01') > 0) {
+    } else if (this.tutorialStep === 1 && hasBlackbox) {
       this.tutorialStep = 2;
-    } else if (this.tutorialStep === 2 && this.player.lockbox.some((s) => s?.itemId === 'blackbox_01')) {
+    } else if (this.tutorialStep === 2 && (lockedBlackbox || allRunnersDead || nearestExtractDist < 36)) {
       this.tutorialStep = 3;
-    } else if (this.tutorialStep === 3 && this.kills.ashRunners > 0) {
+    } else if (this.tutorialStep === 3 && (this.kills.ashRunners > 0 || allRunnersDead || nearestExtractDist < 28)) {
+      // P0-10 fix: advances cleanly even if Harvester incinerates the Ash-Runners!
       this.tutorialStep = 4;
-    } else if (this.tutorialStep === 4 && this.tutorialFlareThrown) {
+    } else if (this.tutorialStep === 4 && (this.tutorialFlareThrown || nearestExtractDist < 22 || this.activeExtract !== null)) {
       this.tutorialStep = 5;
     }
   }
 
-  private getTutorialPrompt(): string | null {
-    if (!this.chapter.isTutorial) return null;
-    const prompts = [
-      'STEP 1/6: Move forward [WASD / Stick] and Crouch [C] behind the wrecked car to stay quiet.',
-      'STEP 2/6: Approach the cyan-lit Vanguard Pack ahead and Loot [F] Black-Box #01.',
-      'STEP 3/6: Tap "LOCK IN SAFE" inside your inventory to protect Black-Box #01 even if you die.',
-      'STEP 4/6: Eliminate the Ash-Runner scavengers [Fire / ADS] and use Wrap [H] if bleeding.',
-      'STEP 5/6: Throw an Acoustic Decoy Flare [G] to pull the Harvester TriPod off the highway.',
-      'STEP 6/6: Reach the green Metro Maintenance Hatch, trigger EXTRACT [F], and survive!',
-    ];
+  private getTutorialStepText(): string | null {
+    if (!this.chapter?.isTutorial) return null;
+    const touch = this.input.shouldShowTouchControls() || this.input.isTouch();
+    const prompts = touch
+      ? [
+          'STEP 1/6: Move forward and tap CROUCH behind wrecked cars to cut noise & stay hidden.',
+          'STEP 2/6: Approach the cyan Vanguard Crate ahead and tap SEARCH to recover Black-Box #01.',
+          'STEP 3/6: Tap 🔒 SAFE on Black-Box #01 (or open BAG) to protect it even if you fall.',
+          'STEP 4/6: Eliminate the Ash-Runner scavengers ahead — use MED if wounded or bleeding.',
+          'STEP 5/6: Tap FLARE to pull the Harvester TriPod away from the North Underpass.',
+          'STEP 6/6: Reach the emerald Metro Maintenance Hatch, trigger EXTRACT, and hold!',
+        ]
+      : [
+          'STEP 1/6: Move forward [WASD] and Crouch [C] behind wrecked cars to stay quiet.',
+          'STEP 2/6: Approach the cyan Vanguard Crate ahead and Search [F] for Black-Box #01.',
+          'STEP 3/6: Click 🔒 SAFE on Black-Box #01 (or press [I]) to lock it in your Safe Box.',
+          'STEP 4/6: Eliminate the Ash-Runner scavengers [LMB / RMB ADS] — press [H] to bandage.',
+          'STEP 5/6: Throw an Acoustic Decoy Flare [G] to pull the Harvester off the highway.',
+          'STEP 6/6: Reach the emerald Metro Maintenance Hatch, trigger EXTRACT [F], and hold!',
+        ];
     return prompts[this.tutorialStep] ?? prompts[5];
   }
 
-  getHudSnapshot(): RaidHudSnapshot {
-    let interactPrompt: { label: string; kind: 'loot' | 'extract' } | null = null;
-    for (const c of this.map.containers) {
-      if (this.player.pos.distanceTo(c.pos) < 3.4) {
-        interactPrompt = { label: `LOOT ${c.name.toUpperCase()}`, kind: 'loot' };
-        break;
-      }
-    }
-    if (!interactPrompt) {
-      for (const ex of this.map.extracts) {
-        if (this.player.pos.distanceTo(ex.pos) < 4.5 && !ex.active) {
-          interactPrompt = { label: `EXTRACT: ${ex.name.toUpperCase()}`, kind: 'extract' };
-          break;
-        }
-      }
+  private projectWorldMarker(
+    id: string,
+    label: string,
+    worldPos: THREE.Vector3,
+    kind: WorldMarkerKind,
+    urgent = false
+  ): WorldMarker {
+    const cam = this.sceneRenderer.camera;
+    const dist = this.player ? Math.round(this.player.pos.distanceTo(worldPos)) : 0;
+    this._projVec.copy(worldPos).project(cam);
+
+    const behind = this._projVec.z > 1.0;
+    let sx = (this._projVec.x + 1) * 0.5;
+    let sy = (1 - this._projVec.y) * 0.5;
+
+    if (behind) {
+      sx = 1 - sx;
+      sy = 0.92;
     }
 
-    const blips: RadarBlip[] = [];
-    const radarRange = 68 + saveManager.get().upgrades.decrypter * 24;
-    const showStealth = saveManager.get().upgrades.decrypter >= 2;
+    const onScreen = !behind && sx >= 0.04 && sx <= 0.96 && sy >= 0.06 && sy <= 0.94;
+    sx = clamp(sx, 0.05, 0.95);
+    sy = clamp(sy, 0.08, 0.92);
 
-    for (const tp of this.tripods) {
+    return { id, label, dist, kind, screenX: sx, screenY: sy, onScreen, urgent };
+  }
+
+  private buildRadarAndWorldMarkers(): { radarBlips: RadarBlip[]; worldMarkers: WorldMarker[] } {
+    const radarBlips: RadarBlip[] = [];
+    const worldMarkers: WorldMarker[] = [];
+    if (!this.player || !this.map || !this.chapter) return { radarBlips, worldMarkers };
+
+    const decrypterLvl = this.save.get().upgrades.decrypter;
+    const radarRange = 68 + decrypterLvl * 24;
+    const showStealth = decrypterLvl >= 2 || this.mapRevealedTimer > 0;
+
+    // TriPods on Radar
+    for (let i = 0; i < this.tripods.length; i++) {
+      const tp = this.tripods[i];
       if (!tp.alive) continue;
-      blips.push({
+      radarBlips.push({
         x: tp.pos.x,
         z: tp.pos.z,
         type: tp.kind,
@@ -613,105 +2279,502 @@ export class RaidManager {
         alerted: tp.alerted,
       });
     }
-    for (const r of this.rivals) {
+
+    // Rivals on Radar (plus urgent hijacker WorldMarker!)
+    for (let i = 0; i < this.rivals.length; i++) {
+      const r = this.rivals[i];
       if (!r.alive) continue;
-      if (r.noiseLevel > 28 || showStealth || r.pos.distanceTo(this.player.pos) < 28) {
-        blips.push({ x: r.pos.x, z: r.pos.z, type: r.faction === 'iron_choir' ? 'choir' : 'runner' });
+      const dist = r.pos.distanceTo(this.player.pos);
+      if (r.noiseLevel > 26 || showStealth || dist < 26 || r.isHijacking || r.hasHijackedExtract) {
+        radarBlips.push({
+          x: r.pos.x,
+          z: r.pos.z,
+          type: r.faction === 'iron_choir' ? 'choir' : 'runner',
+          yaw: showStealth ? r.yaw : undefined,
+          alerted: r.isHijacking || r.hasHijackedExtract,
+        });
       }
-    }
-    for (const ex of this.map.extracts) {
-      blips.push({ x: ex.pos.x, z: ex.pos.z, type: 'extract' });
-    }
-    for (const c of this.map.containers) {
-      if (c.isObjective && !c.opened && c.items.length > 0) {
-        blips.push({ x: c.pos.x, z: c.pos.z, type: 'objective' });
+      if (r.isHijacking || r.hasHijackedExtract) {
+        worldMarkers.push(
+          this.projectWorldMarker(
+            `hijack_${r.id}`,
+            'WINCH HIJACKER',
+            new THREE.Vector3(r.pos.x, r.pos.y + 2.1, r.pos.z),
+            'hijacker',
+            true
+          )
+        );
       }
-    }
-    for (const f of this.weather.activeFlares) {
-      blips.push({ x: f.pos.x, z: f.pos.z, type: 'flare' });
     }
 
-    const boss = this.tripods.find((t) => t.isBoss && t.alive);
-    const activeSlot = this.player.getActiveSlot();
-    const weaponDef = this.player.getActiveWeapon();
+    // Active Objective Marker & Radar Blip
+    const objDone = this.areMainObjectivesDone();
+    if (!objDone) {
+      let objAnchor: THREE.Vector3 | null = null;
+      let objLabel = 'OBJECTIVE';
+
+      const neededItemIds = new Set<string>();
+      for (const o of this.chapter.objectives) {
+        if (o.type === 'recover' && o.itemId && this.getItemCount(o.itemId) < o.count) {
+          neededItemIds.add(o.itemId);
+        }
+      }
+
+      const unlootedObjCrate = this.map.crates.find(
+        (c) => c.items.some((s) => neededItemIds.has(s.itemId))
+      );
+      const unlootedObjVault = !unlootedObjCrate
+        ? this.map.vaults.find((v) => v.items.some((s) => neededItemIds.has(s.itemId)))
+        : undefined;
+
+      if (unlootedObjCrate) {
+        objAnchor = unlootedObjCrate.pos;
+        objLabel = unlootedObjCrate.name.toUpperCase();
+      } else if (unlootedObjVault) {
+        objAnchor = unlootedObjVault.pos;
+        objLabel = unlootedObjVault.name.toUpperCase();
+      } else if (neededItemIds.has('stalker_lens')) {
+        const stalker = this.tripods.find((t) => t.kind === 'stalker' && t.alive);
+        if (stalker) {
+          objAnchor = stalker.eyeWorldPos;
+          objLabel = 'STALKER-PROBE';
+        }
+      } else if (this.chapter.objectives.some((o) => o.type === 'kill_tripod')) {
+        const bossHarv = this.tripods.find((t) => t.kind === 'harvester' && t.alive);
+        if (bossHarv) {
+          objAnchor = bossHarv.eyeWorldPos;
+          objLabel = this.chapter.bossName ?? 'HARVESTER';
+        }
+      }
+
+      if (objAnchor) {
+        radarBlips.push({ x: objAnchor.x, z: objAnchor.z, type: 'objective' });
+        worldMarkers.push(
+          this.projectWorldMarker(
+            'obj_main',
+            objLabel,
+            new THREE.Vector3(objAnchor.x, objAnchor.y + 1.8, objAnchor.z),
+            'objective',
+            false
+          )
+        );
+      }
+    }
+
+    // Extraction Hatches
+    for (let i = 0; i < this.map.extractPoints.length; i++) {
+      const ex = this.map.extractPoints[i];
+      radarBlips.push({ x: ex.pos.x, z: ex.pos.z, type: 'extract', alerted: ex.active });
+      if (objDone || ex.active || this.player.pos.distanceTo(ex.pos) < 55) {
+        worldMarkers.push(
+          this.projectWorldMarker(
+            ex.id,
+            ex.isConduit ? 'SILENT CONDUIT' : 'EXTRACT',
+            new THREE.Vector3(ex.pos.x, ex.pos.y + 2.4, ex.pos.z),
+            ex.isConduit ? 'extract_conduit' : 'extract',
+            ex.active
+          )
+        );
+      }
+    }
+
+    // Supply Pod Drop
+    if (this.supplyDrop.triggered && (!this.supplyDrop.container || !this.supplyDrop.container.opened)) {
+      radarBlips.push({ x: this.supplyDrop.pos.x, z: this.supplyDrop.pos.z, type: 'supply_drop' });
+      worldMarkers.push(
+        this.projectWorldMarker(
+          'supply_drop',
+          'SUPPLY POD',
+          new THREE.Vector3(this.supplyDrop.pos.x, this.supplyDrop.pos.y + 2.6, this.supplyDrop.pos.z),
+          'supply_drop',
+          true
+        )
+      );
+    }
+
+    // Nearby Terminals & Locked Vaults (< 32m, or all when map revealed)
+    for (let i = 0; i < this.map.terminals.length; i++) {
+      const t = this.map.terminals[i];
+      if (t.hacked) continue;
+      const d = this.player.pos.distanceTo(t.pos);
+      if (d < radarRange || this.mapRevealedTimer > 0) {
+        radarBlips.push({ x: t.pos.x, z: t.pos.z, type: 'terminal' });
+      }
+      if (d < 30 && worldMarkers.length < 9) {
+        worldMarkers.push(
+          this.projectWorldMarker(t.id, 'TERMINAL', new THREE.Vector3(t.pos.x, t.pos.y + 1.8, t.pos.z), 'terminal')
+        );
+      }
+    }
+    for (let i = 0; i < this.map.vaults.length; i++) {
+      const v = this.map.vaults[i];
+      if (v.items.length === 0) continue;
+      const d = this.player.pos.distanceTo(v.pos);
+      if (d < radarRange || this.mapRevealedTimer > 0) {
+        radarBlips.push({ x: v.pos.x, z: v.pos.z, type: 'vault' });
+      }
+      if (d < 28 && worldMarkers.length < 9) {
+        worldMarkers.push(
+          this.projectWorldMarker(
+            v.id,
+            v.locked ? 'LOCKED VAULT' : 'VAULT',
+            new THREE.Vector3(v.pos.x, v.pos.y + 1.6, v.pos.z),
+            'vault'
+          )
+        );
+      }
+    }
+
+    // Roof Shelters (always on Tactical Map, urgent 3D markers during Thermal Sweep!)
+    const sweepWarn = this.thermalSweepCountdown > 0 || this.thermalSweepActive;
+    let nearestShelter: { id: string; name: string; center: THREE.Vector3 } | null = null;
+    let nearestShelterD = Infinity;
+    for (let i = 0; i < this.map.shelterZones.length; i++) {
+      const sh = this.map.shelterZones[i];
+      radarBlips.push({ x: sh.center.x, z: sh.center.z, type: 'shelter' });
+      if (sweepWarn) {
+        const d = Math.hypot(sh.center.x - this.player.pos.x, sh.center.z - this.player.pos.z);
+        if (d < nearestShelterD) {
+          nearestShelterD = d;
+          nearestShelter = sh;
+        }
+      }
+    }
+    if (sweepWarn && nearestShelter && !this.player.underRoof) {
+      worldMarkers.push(
+        this.projectWorldMarker(
+          `shelter_${nearestShelter.id}`,
+          'ROOF SHELTER',
+          new THREE.Vector3(nearestShelter.center.x, nearestShelter.center.y + 2.2, nearestShelter.center.z),
+          'shelter',
+          true
+        )
+      );
+    }
+
+    // Active Flares
+    if (this.weather) {
+      for (let i = 0; i < this.weather.activeFlares.length; i++) {
+        const f = this.weather.activeFlares[i];
+        radarBlips.push({ x: f.pos.x, z: f.pos.z, type: 'flare' });
+      }
+    }
+
+    // Custom Waypoint Pin
+    if (this.customWaypoint) {
+      const wy = this.map.getHeightAt(this.customWaypoint.x, this.customWaypoint.z);
+      radarBlips.push({ x: this.customWaypoint.x, z: this.customWaypoint.z, type: 'waypoint' });
+      worldMarkers.push(
+        this.projectWorldMarker(
+          'custom_wp',
+          'WAYPOINT',
+          new THREE.Vector3(this.customWaypoint.x, wy + 2.2, this.customWaypoint.z),
+          'waypoint'
+        )
+      );
+    }
+
+    return { radarBlips, worldMarkers: worldMarkers.slice(0, 10) };
+  }
+
+  getSnapshot(): RaidHudSnapshot {
+    if (!this.player || !this.map || !this.chapter) {
+      return {
+        hp: 100,
+        maxHp: 100,
+        armor: 0,
+        maxArmor: 0,
+        stamina: 100,
+        maxStamina: 100,
+        staminaExhausted: false,
+        bleeding: 0,
+        legTrauma: false,
+        underRoof: false,
+        inCover: false,
+        encumbranceTier: 'light',
+        weightKg: 0,
+        maxWeightKg: 14,
+        adrenalineActive: false,
+        activeWeaponName: 'M9-S Rust Sidearm',
+        activeWeaponId: 'm9s',
+        activeSlot: 0,
+        secondaryWeaponName: null,
+        magAmmo: 15,
+        magSize: 15,
+        reserveAmmo: 75,
+        isReloading: false,
+        reloadProgress: 0,
+        isAds: false,
+        isCrouching: false,
+        isSprinting: false,
+        sprintLocked: false,
+        spreadDeg: 1.5,
+        chargeProgress: 0,
+        hitmarkerKind: 'none',
+        hitmarkerAlpha: 0,
+        action: null,
+        bandageCount: 0,
+        medkitCount: 0,
+        armorPlateCount: 0,
+        sutureCount: 0,
+        ammoTinCount: 0,
+        flareCount: 0,
+        empCount: 0,
+        hasKeycard: false,
+        chapterId: 'prologue',
+        chapterTitle: '',
+        poiName: '',
+        objectiveText: '',
+        objectiveProgress: '',
+        objectiveComplete: false,
+        extractActive: false,
+        extractProgress: 0,
+        extractTimeLeft: 0,
+        extractHijacked: false,
+        extractHijackerAlive: false,
+        raidTimeSec: 0,
+        thermalSweepCountdown: 0,
+        thermalSweepActive: false,
+        supplyDropActive: false,
+        tutorialStepText: null,
+        playerX: 0,
+        playerY: 0,
+        playerZ: 0,
+        playerYaw: 0,
+        mapSize: 148,
+        mapLayout: EMPTY_LAYOUT,
+        radarBlips: [],
+        worldMarkers: [],
+        acousticPings: [],
+        damageArcs: [],
+        harvesterAlertLevel: 0,
+        harvesterBeamLock: false,
+        customWaypoint: null,
+        interactPrompt: null,
+        lootDrawer: null,
+        bagItems: [],
+        lockboxItems: [],
+        lockboxSlots: 2,
+        radioMessage: null,
+        statusToast: null,
+        bossBar: null,
+        isDead: false,
+        isPaused: this.paused,
+        blackoutMode: false,
+      };
+    }
+
+    const p = this.player;
+    const activeSlot = p.getActiveSlot();
+    const activeWep = p.getActiveWeapon();
+    const secSlot = p.getSecondarySlot();
+    const objSum = this.getObjectiveSummary();
+
+    let maxAlertLevel = 0;
+    let beamLock = false;
+    let bossBar: { name: string; hp: number; maxHp: number; phase: string } | null = null;
+    for (let i = 0; i < this.tripods.length; i++) {
+      const tp = this.tripods[i];
+      if (!tp.alive) continue;
+      // Blocker #4B fix: gate HUD alert/beamLock strictly on player targeting or near-player beam!
+      const lvl = tp.getPlayerAlertLevel(p.pos);
+      if (lvl > maxAlertLevel) maxAlertLevel = lvl;
+      if (tp.isBeamLockingPlayer(p.pos)) beamLock = true;
+      if (tp.isBoss) {
+        const phase =
+          tp.state === 'venting'
+            ? 'VENTS EXPOSED — STRIKE NOW'
+            : tp.state === 'stunned'
+            ? 'EMP OVERLOADED'
+            : tp.state === 'charging' || tp.state === 'firing'
+            ? 'HEAT-RAY ACTIVE'
+            : 'CARAPACE SHIELDED';
+        bossBar = {
+          name: this.chapter.bossName ?? 'SOVEREIGN-01 (APEX HARVESTER)',
+          hp: Math.ceil(tp.hp),
+          maxHp: tp.maxHp,
+          phase,
+        };
+      }
+    }
+
+    const { radarBlips, worldMarkers } = this.buildRadarAndWorldMarkers();
+
+    const acousticPings: AcousticPing[] = this.timedPings.map((tp) => ({
+      bearingRad: this.computeRelativeBearing(tp.sourceX, tp.sourceZ),
+      intensity: tp.intensity * clamp(tp.ttl / tp.maxTtl, 0, 1),
+      kind: tp.kind,
+    }));
+
+    const damageArcs: DamageArc[] = this.timedDamageArcs.map((da) => ({
+      bearingRad: this.computeRelativeBearing(da.sourceX, da.sourceZ),
+      intensity: da.intensity * clamp(da.ttl / da.maxTtl, 0, 1),
+    }));
+
+    const nearestPrompt = this.openLoot ? null : this.computeNearestInteractPrompt()?.prompt ?? null;
+    this.lastCachedPrompt = nearestPrompt;
+
+    let lootDrawer: ActiveLootDrawerState | null = null;
+    if (this.openLoot) {
+      const isSearching = this.lootSearchDuration > 0 && this.lootSearchElapsed < this.lootSearchDuration;
+      lootDrawer = {
+        containerId: this.openLoot.ref.id,
+        title: this.openLoot.ref.name,
+        items: this.openLoot.ref.items.map((x) => ({ ...x })),
+        isSearching,
+        searchProgress:
+          this.lootSearchDuration > 0
+            ? clamp(this.lootSearchElapsed / this.lootSearchDuration, 0, 1)
+            : 1,
+        revealedCount: this.lootRevealedCount,
+      };
+    }
+
+    const lockboxItems: ItemStack[] = [];
+    for (let i = 0; i < p.lockbox.length; i++) {
+      const s = p.lockbox[i];
+      if (s && s.qty > 0) lockboxItems.push({ ...s });
+    }
+
+    const extractProgress = this.activeExtract
+      ? clamp(1 - this.activeExtract.timer / Math.max(1, this.activeExtractDuration), 0, 1)
+      : 0;
 
     return {
-      chapter: this.chapter,
-      blackoutMode: this.blackoutMode,
-      hp: Math.ceil(this.player.hp),
-      maxHp: this.player.maxHp,
-      armor: Math.ceil(this.player.armor),
-      maxArmor: this.player.maxArmor,
-      bleedStacks: this.player.bleedStacks,
-      stamina: Math.round(this.player.stamina),
-      noise: Math.round(this.player.noiseLevel),
-      crouching: this.player.isCrouching,
-      ads: this.player.isAds,
-      weaponName: weaponDef.name,
-      mag: activeSlot.mag,
-      magSize: weaponDef.magSize,
-      reserve: activeSlot.reserve,
-      reloading: this.player.reloadTimer > 0,
-      weight: this.player.getBackpackWeight(),
-      maxWeight: saveManager.getMaxBackpackWeight(),
-      consumables: { ...this.player.consumables },
-      yaw: this.player.yaw,
-      playerPos: { x: this.player.pos.x, z: this.player.pos.z },
+      hp: Math.ceil(p.hp),
+      maxHp: p.maxHp,
+      armor: Math.ceil(p.armor),
+      maxArmor: p.maxArmor,
+      stamina: Math.round(p.stamina),
+      maxStamina: p.maxStamina,
+      staminaExhausted: p.staminaExhausted,
+      bleeding: p.bleeding,
+      legTrauma: p.legTrauma,
+      underRoof: p.underRoof,
+      inCover: p.inCover,
+      encumbranceTier: p.getEncumbranceTier(),
+      weightKg: p.getBackpackWeight(),
+      maxWeightKg: p.getMaxWeightKg(),
+      adrenalineActive: p.adrenalineTimer > 0,
+
+      activeWeaponName: activeWep.name,
+      activeWeaponId: activeWep.id,
+      activeSlot: p.activeSlotIndex,
+      secondaryWeaponName: secSlot ? WEAPONS[secSlot.id].name : null,
+      magAmmo: activeSlot.mag,
+      magSize: activeWep.magSize,
+      reserveAmmo: activeSlot.reserve,
+      isReloading: p.reloadTimer > 0,
+      reloadProgress: p.getReloadProgress(),
+      isAds: p.isAds,
+      isCrouching: p.isCrouching,
+      isSprinting: p.isSprinting,
+      sprintLocked: p.sprintLocked,
+      spreadDeg: p.getSpreadDeg(),
+      chargeProgress: p.getChargeProgress(),
+      hitmarkerKind: this.hitmarkerKind,
+      hitmarkerAlpha: this.hitmarkerTimer > 0 ? clamp(this.hitmarkerTimer / this.hitmarkerMaxTimer, 0, 1) : 0,
+
+      action: p.getActionState(),
+      bandageCount: p.consumables.bandage ?? 0,
+      medkitCount: p.consumables.med_injector ?? 0,
+      armorPlateCount: p.getBagItemCount('armor_plate'),
+      sutureCount: p.getBagItemCount('suture_kit'),
+      ammoTinCount: p.getBagItemCount('ammo_tin'),
+      flareCount: p.consumables.decoy_flare ?? 0,
+      empCount: p.consumables.emp_charge ?? 0,
+      hasKeycard: p.hasItemAnywhere('conduit_keycard'),
+
+      chapterId: this.chapter.id,
+      chapterTitle: this.chapter.title,
+      poiName: this.currentPoiName,
+      objectiveText: objSum.text,
+      objectiveProgress: objSum.progress,
+      objectiveComplete: objSum.complete,
+      extractActive: this.activeExtract !== null,
+      extractProgress,
+      extractTimeLeft: this.activeExtract ? Math.max(0, Math.ceil(this.activeExtract.timer)) : 0,
+      extractHijacked: this.extractHijacked,
+      extractHijackerAlive: Boolean(this.hijackerRival && this.hijackerRival.alive),
+      raidTimeSec: this.raidTimeSec,
+      thermalSweepCountdown: Math.max(0, this.thermalSweepCountdown),
+      thermalSweepActive: this.thermalSweepActive,
+      supplyDropActive:
+        this.supplyDrop.triggered && (!this.supplyDrop.container || !this.supplyDrop.container.opened),
+      tutorialStepText: this.getTutorialStepText(),
+
+      playerX: p.pos.x,
+      playerY: p.pos.y,
+      playerZ: p.pos.z,
+      playerYaw: p.yaw,
       mapSize: this.map.size,
-      radarRange,
-      blips,
-      objectives: this.getObjectivesStatus(),
-      tutorialPrompt: this.getTutorialPrompt(),
-      interactPrompt,
-      extracting: this.activeExtract
-        ? {
-            name: this.activeExtract.name,
-            secondsLeft: Math.max(0, Math.ceil(this.activeExtract.timer)),
-            pausedOutOfZone: this.player.pos.distanceTo(this.activeExtract.pos) > 9.5,
-          }
+      mapLayout: this.map.mapLayout,
+      radarBlips,
+      worldMarkers,
+      acousticPings,
+      damageArcs,
+      harvesterAlertLevel: maxAlertLevel,
+      harvesterBeamLock: beamLock,
+      customWaypoint: this.customWaypoint ? { ...this.customWaypoint } : null,
+
+      interactPrompt: this.lastCachedPrompt,
+      lootDrawer,
+      bagItems: p.backpack.map((x) => ({ ...x })),
+      lockboxItems,
+      lockboxSlots: this.save.getLockboxCapacity(),
+
+      radioMessage: this.radioMessage
+        ? { sender: this.radioMessage.sender, text: this.radioMessage.text, urgent: this.radioMessage.urgent }
         : null,
-      bossStatus: boss ? { name: this.chapter.bossName ?? 'SOVEREIGN-01', hp: Math.ceil(boss.hp), maxHp: boss.maxHp } : null,
-      radioCaption: this.radioCaption ? { speaker: this.radioCaption.speaker, text: this.radioCaption.text } : null,
-      hitMarker: { ...this.hitMarker },
-      backpack: [...this.player.backpack],
-      lockbox: [...this.player.lockbox],
-      openContainer: this.openContainer,
-      fps: this.fpsCounter,
+      statusToast: this.statusToast ? this.statusToast.text : null,
+      bossBar,
+      isDead: !p.alive,
+      isPaused: this.paused,
+      blackoutMode: this.blackoutMode,
     };
   }
 
-  abortToShelter(): void {
-    this.completeRaid(false, 'Emergency Tunnel Signal Cut (Aborted)');
-  }
+  // ===========================================================================
+  // RAID COMPLETION & FULL ZERO-LEAK GPU DISPOSAL (Fixes P1-1!)
+  // ===========================================================================
 
   private completeRaid(extracted: boolean, customReason?: string): void {
-    if (this.finished) return;
+    if (this.finished || !this.chapter || !this.player) return;
     this.finished = true;
-    inputManager.setActive(false);
-    audioManager.setRainActive(false);
-    audioManager.setMusicMood('shelter');
+    this.active = false;
+    this.input.setActive(false);
+    this.input.exitPointerLock();
+    this.audio.setSuppression(0);
+    this.audio.setRainActive(false);
+    void this.audio.setMusicMood('shelter');
 
     const objDone = this.areMainObjectivesDone();
+    const earlyExfil = extracted && !objDone;
     const mult = this.blackoutMode ? 1.8 : 1.0;
 
     let scripEarned = 0;
     if (extracted) {
       scripEarned += Math.round((objDone ? this.chapter.rewardScrip : 150) * mult);
-      scripEarned += this.kills.harvesters * 450 + this.kills.stalkers * 180 + this.kills.ironChoir * 90 + this.kills.ashRunners * 45;
+      scripEarned +=
+        this.kills.harvesters * 450 +
+        this.kills.stalkers * 180 +
+        this.kills.ironChoir * 90 +
+        this.kills.ashRunners * 45;
     }
 
     const lockboxSaved: ItemStack[] = [];
     for (const s of this.player.lockbox) {
-      if (s) lockboxSaved.push({ ...s });
+      if (s && s.qty > 0) lockboxSaved.push({ ...s });
     }
 
     const result: RaidResult = {
       extracted,
+      earlyExfil,
       chapterId: this.chapter.id,
       blackoutMode: this.blackoutMode,
-      durationSec: Math.round(this.raidDuration),
-      extractedItems: extracted ? [...this.player.backpack] : [],
-      lostItems: extracted ? [] : [...this.player.backpack],
+      durationSec: Math.round(this.raidTimeSec),
+      extractedItems: extracted ? this.player.backpack.map((x) => ({ ...x })) : [],
+      lostItems: extracted ? [] : this.player.backpack.map((x) => ({ ...x })),
       lockboxSaved,
       scripEarned,
       kills: { ...this.kills },
@@ -720,15 +2783,67 @@ export class RaidManager {
       deathReason: customReason || this.player.deathReason,
     };
 
-    saveManager.applyRaidResult(result, this.player.consumables, this.player.lockbox);
-    this.onFinish(result);
+    this.save.applyRaidResult(result, this.player.consumables, this.player.lockbox);
+    this.callbacks.onRaidComplete(result);
+  }
+
+  private cleanupActiveRaid(): void {
+    this.active = false;
+    this.openLoot = null;
+    this.activeExtract = null;
+    this.hijackerRival = null;
+    this.processedDeadRivals.clear();
+    this.processedDeadTriPods.clear();
+
+    if (this.combatVfx) {
+      this.combatVfx.dispose();
+      this.combatVfx = null;
+    }
+    if (this.weather) {
+      this.weather.dispose();
+      this.weather = null;
+    }
+    if (this.player) {
+      this.player.dispose(this.sceneRenderer.scene);
+      this.player = null;
+    }
+    for (let i = 0; i < this.tripods.length; i++) {
+      this.tripods[i].dispose(this.sceneRenderer.scene);
+    }
+    this.tripods = [];
+    if (this.legBatcher) {
+      this.legBatcher.dispose(this.sceneRenderer.scene);
+      this.legBatcher = null;
+    }
+    for (let i = 0; i < this.rivals.length; i++) {
+      this.rivals[i].dispose(this.sceneRenderer.scene);
+    }
+    this.rivals = [];
+
+    for (let i = 0; i < this.dynamicGeos.length; i++) {
+      this.dynamicGeos[i].dispose();
+    }
+    this.dynamicGeos = [];
+    for (let i = 0; i < this.dynamicMats.length; i++) {
+      this.dynamicMats[i].dispose();
+    }
+    this.dynamicMats = [];
+
+    if (this.map) {
+      this.sceneRenderer.scene.remove(this.map.root);
+      this.map.dispose();
+      this.map = null;
+    }
+
+    this.sceneRenderer.resetPooledLights();
+    this.audio.setSuppression(0);
+    this.audio.setRainActive(false);
   }
 
   dispose(): void {
-    this.weather.dispose();
-    this.sceneRenderer.scene.remove(this.map.root);
-    this.sceneRenderer.scene.remove(this.player.root);
-    for (const tp of this.tripods) tp.dispose(this.sceneRenderer.scene);
-    for (const r of this.rivals) r.dispose(this.sceneRenderer.scene);
+    this.finished = true;
+    this.input.setActive(false);
+    this.input.exitPointerLock();
+    this.cleanupActiveRaid();
   }
 }

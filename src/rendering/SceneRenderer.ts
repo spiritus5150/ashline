@@ -4,7 +4,12 @@ import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
-import { ChapterDef, GraphicsPreset } from '../types/game';
+import { ChapterDef, ChapterId, GraphicsPreset } from '../types/game';
+import {
+  getSharedWorldUniforms,
+  updateWorldShaderUniforms,
+  WorldShaderUniforms,
+} from './WorldShaders';
 
 const FilmicPostShader = {
   uniforms: {
@@ -14,14 +19,14 @@ const FilmicPostShader = {
     uSuppression: { value: 0 },
     uLightning: { value: 0 },
   },
-  vertexShader: `
+  vertexShader: /* glsl */ `
     varying vec2 vUv;
     void main() {
       vUv = uv;
       gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
     }
   `,
-  fragmentShader: `
+  fragmentShader: /* glsl */ `
     uniform sampler2D tDiffuse;
     uniform float uTime;
     uniform float uBlood;
@@ -38,23 +43,26 @@ const FilmicPostShader = {
       vec2 centered = vUv - 0.5;
       float r2 = dot(centered, centered);
 
-      // Subtle cold steel grading & suppression desaturation
+      // Subtle cinematic cool-shadow / warm-highlight split tone + suppression desaturation
       float lum = dot(col.rgb, vec3(0.299, 0.587, 0.114));
-      col.rgb = mix(col.rgb, vec3(lum * 0.92, lum * 0.96, lum * 1.04), 0.16 + uSuppression * 0.42);
+      vec3 coolTint = vec3(lum * 0.90, lum * 0.96, lum * 1.06);
+      vec3 warmHigh = col.rgb * vec3(1.03, 1.00, 0.96);
+      col.rgb = mix(mix(col.rgb, coolTint, 0.14), warmHigh, smoothstep(0.45, 1.2, lum) * 0.25);
+      col.rgb = mix(col.rgb, coolTint, clamp(uSuppression * 0.44, 0.0, 0.52));
 
-      // Vignette
-      float vig = smoothstep(0.68, 0.18, r2);
-      col.rgb *= mix(0.62, 1.0, vig);
+      // Optical lens vignette
+      float vig = smoothstep(0.72, 0.18, r2);
+      col.rgb *= mix(0.64, 1.0, vig);
 
-      // Blood / bleed perimeter pulse
+      // Blood / trauma perimeter pulse
       float edgeMask = smoothstep(0.14, 0.58, r2);
-      col.rgb = mix(col.rgb, vec3(0.55, 0.03, 0.02), clamp(uBlood * edgeMask * 0.82, 0.0, 0.78));
+      col.rgb = mix(col.rgb, vec3(0.54, 0.03, 0.02), clamp(uBlood * edgeMask * 0.82, 0.0, 0.78));
 
-      // Lightning flash lift
-      col.rgb += vec3(0.14, 0.17, 0.24) * uLightning;
+      // Lightning sheet flash lift
+      col.rgb += vec3(0.13, 0.17, 0.25) * uLightning;
 
-      // Fine 35mm cinematic grain
-      float g = (rand(vUv * 420.0 + fract(uTime * 11.0)) - 0.5) * 0.026;
+      // Fine 35mm film grain
+      float g = (rand(vUv * 460.0 + fract(uTime * 11.7)) - 0.5) * 0.018;
       col.rgb += g;
 
       gl_FragColor = vec4(max(col.rgb, 0.0), col.a);
@@ -65,21 +73,25 @@ const FilmicPostShader = {
 const SkyDomeShader = {
   uniforms: {
     uTopColor: { value: new THREE.Color('#141a21') },
-    uHorizonColor: { value: new THREE.Color('#3f474e') },
+    uHorizonColor: { value: new THREE.Color('#47535e') },
+    uEmberColor: { value: new THREE.Color('#422014') },
+    uGroundBounce: { value: new THREE.Color('#0f1318') },
     uTime: { value: 0 },
     uLightning: { value: 0 },
   },
-  vertexShader: `
+  vertexShader: /* glsl */ `
     varying vec3 vWorldDir;
     void main() {
-      vec4 wp = modelMatrix * vec4(position, 1.0);
       vWorldDir = position;
+      vec4 wp = modelMatrix * vec4(position, 1.0);
       gl_Position = projectionMatrix * viewMatrix * wp;
     }
   `,
-  fragmentShader: `
+  fragmentShader: /* glsl */ `
     uniform vec3 uTopColor;
     uniform vec3 uHorizonColor;
+    uniform vec3 uEmberColor;
+    uniform vec3 uGroundBounce;
     uniform float uTime;
     uniform float uLightning;
     varying vec3 vWorldDir;
@@ -99,155 +111,547 @@ const SkyDomeShader = {
     }
     float fbm(vec2 p) {
       float v = 0.0;
-      float a = 0.5;
+      float a = 0.52;
       for (int i = 0; i < 4; i++) {
         v += a * noise(p);
-        p *= 2.05;
-        a *= 0.5;
+        p = p * 2.07 + vec2(13.1, 7.7);
+        a *= 0.48;
       }
       return v;
     }
 
     void main() {
       vec3 d = normalize(vWorldDir);
-      float h = clamp(d.y, 0.0, 1.0);
-      vec3 base = mix(uHorizonColor, uTopColor, pow(h, 0.55));
+      vec3 col;
+      if (d.y < -0.06) {
+        // Dark wet ground hemisphere for realistic PMREM puddle/metal reflection bounce
+        float gMix = clamp((-d.y - 0.06) * 3.8, 0.0, 1.0);
+        col = mix(uHorizonColor * 0.82, uGroundBounce, gMix);
+      } else {
+        float h = clamp((d.y + 0.04) / 1.04, 0.0, 1.0);
+        vec3 base = mix(uHorizonColor, uTopColor, pow(h, 0.62));
 
-      // Storm cloud layers
-      vec2 cloudUv = d.xz / (abs(d.y) + 0.16) * 1.15 + vec2(uTime * 0.012, uTime * 0.006);
-      float c = fbm(cloudUv);
-      base = mix(base, base * 0.52, smoothstep(0.38, 0.8, c) * (1.0 - h * 0.3));
+        // Layer 1: High-altitude luminous silver storm breaks drifting overhead
+        vec2 uvHigh = d.xz / (h + 0.24) * 0.90 + vec2(uTime * 0.011, -uTime * 0.006);
+        float cHigh = fbm(uvHigh);
+        vec3 silverBreak = mix(uHorizonColor * 1.42, vec3(0.45, 0.54, 0.65), 0.28);
+        base = mix(base, silverBreak, smoothstep(0.48, 0.84, cHigh) * (0.28 + 0.34 * (1.0 - h)));
 
-      // Distant volcanic/fire horizon break
-      float emberGlow = pow(1.0 - h, 5.0) * smoothstep(0.2, 0.9, sin(d.x * 2.2 + 0.7) * 0.5 + 0.5);
-      base += vec3(0.24, 0.09, 0.04) * emberGlow;
+        // Layer 2: Brooding rain-cloud nimbus undersides (rich contrast without crushing to black!)
+        vec2 uvLow = d.xz / (h + 0.16) * 1.48 + vec2(uTime * 0.018, uTime * 0.008);
+        float cLow = fbm(uvLow);
+        float rainDeck = smoothstep(0.40, 0.82, cLow) * smoothstep(0.02, 0.22, h);
+        vec3 cloudUnder = mix(uTopColor, uHorizonColor, 0.24) * 0.72;
+        base = mix(base, cloudUnder, rainDeck * 0.56);
 
-      // Storm lightning cloud illumination
-      float flash = uLightning * smoothstep(0.35, 0.85, c);
-      base += vec3(0.45, 0.54, 0.68) * flash;
+        // Luminous horizon mist band + distant city-fire / volcanic rim glow
+        float horizonBand = pow(1.0 - h, 3.8);
+        float firePatch = smoothstep(0.15, 0.88, sin(d.x * 2.4 + 0.6) * 0.5 + 0.5) *
+                          smoothstep(0.05, 0.9, cos(d.z * 1.8 - 0.5) * 0.5 + 0.5);
+        base += uEmberColor * horizonBand * (0.38 + 0.82 * firePatch);
 
-      gl_FragColor = vec4(base, 1.0);
+        // Storm sheet lightning blooming behind cloud deck crevices
+        float flashMask = smoothstep(0.32, 0.82, cHigh * 0.6 + cLow * 0.4) * smoothstep(0.02, 0.35, h);
+        base += vec3(0.56, 0.68, 0.86) * uLightning * (0.28 + 0.95 * flashMask);
+
+        col = base;
+      }
+
+      gl_FragColor = vec4(max(col, 0.0), 1.0);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
     }
   `,
 };
+
+interface ChapterAtmosphereSpec {
+  skyTop: string;
+  skyHorizon: string;
+  fogColorLow: string;
+  fogColorHigh: string;
+  fogDensityLow: number;
+  fogDensityHigh: number;
+  fogHeightScale: number;
+  fogBaseHeight: number;
+  fogMaxOpacity: number;
+  wetness: number;
+  sunColor: number;
+  sunIntensity: number;
+  rimColor: number;
+  rimIntensity: number;
+  hemiSky: number;
+  hemiGround: number;
+  emberColor: string;
+  sunGlowColor: string;
+}
+
+const CHAPTER_ATMOSPHERE: Record<ChapterId, ChapterAtmosphereSpec> = {
+  prologue: {
+    skyTop: '#2a3746',
+    skyHorizon: '#64778a',
+    fogColorLow: '#2b3642',
+    fogColorHigh: '#586b7d',
+    fogDensityLow: 0.0145,
+    fogDensityHigh: 0.0058,
+    fogHeightScale: 0.14,
+    fogBaseHeight: -0.4,
+    fogMaxOpacity: 0.86,
+    wetness: 0.92,
+    sunColor: 0xd8e4f2,
+    sunIntensity: 1.72,
+    rimColor: 0x7ea4c8,
+    rimIntensity: 0.72,
+    hemiSky: 0x94aac0,
+    hemiGround: 0x262320,
+    emberColor: '#542616',
+    sunGlowColor: '#768ca2',
+  },
+  ch1: {
+    skyTop: '#24313f',
+    skyHorizon: '#596d80',
+    fogColorLow: '#24313d',
+    fogColorHigh: '#4f6274',
+    fogDensityLow: 0.0165,
+    fogDensityHigh: 0.0064,
+    fogHeightScale: 0.15,
+    fogBaseHeight: -0.35,
+    fogMaxOpacity: 0.88,
+    wetness: 0.98,
+    sunColor: 0xcfe0f0,
+    sunIntensity: 1.62,
+    rimColor: 0x729ec4,
+    rimIntensity: 0.7,
+    hemiSky: 0x86a0b8,
+    hemiGround: 0x1e2226,
+    emberColor: '#4c2419',
+    sunGlowColor: '#667f96',
+  },
+  ch2: {
+    skyTop: '#312926',
+    skyHorizon: '#705a4d',
+    fogColorLow: '#332924',
+    fogColorHigh: '#634f43',
+    fogDensityLow: 0.016,
+    fogDensityHigh: 0.0062,
+    fogHeightScale: 0.13,
+    fogBaseHeight: -0.3,
+    fogMaxOpacity: 0.87,
+    wetness: 0.78,
+    sunColor: 0xe8d9ca,
+    sunIntensity: 1.68,
+    rimColor: 0xc68e60,
+    rimIntensity: 0.68,
+    hemiSky: 0xa29386,
+    hemiGround: 0x2a1f19,
+    emberColor: '#6e3018',
+    sunGlowColor: '#8d694e',
+  },
+  ch3: {
+    skyTop: '#2b2333',
+    skyHorizon: '#674e58',
+    fogColorLow: '#2d242e',
+    fogColorHigh: '#5b444e',
+    fogDensityLow: 0.017,
+    fogDensityHigh: 0.0068,
+    fogHeightScale: 0.125,
+    fogBaseHeight: -0.6,
+    fogMaxOpacity: 0.88,
+    wetness: 0.84,
+    sunColor: 0xdcd0da,
+    sunIntensity: 1.58,
+    rimColor: 0xb67480,
+    rimIntensity: 0.75,
+    hemiSky: 0x94859a,
+    hemiGround: 0x241a1e,
+    emberColor: '#6e2426',
+    sunGlowColor: '#885862',
+  },
+  ch4: {
+    skyTop: '#291c1e',
+    skyHorizon: '#7c4030',
+    fogColorLow: '#2e1d19',
+    fogColorHigh: '#6b3628',
+    fogDensityLow: 0.018,
+    fogDensityHigh: 0.0072,
+    fogHeightScale: 0.11,
+    fogBaseHeight: -4.2,
+    fogMaxOpacity: 0.88,
+    wetness: 0.72,
+    sunColor: 0xedd2c2,
+    sunIntensity: 1.65,
+    rimColor: 0xdc6c3e,
+    rimIntensity: 0.8,
+    hemiSky: 0xa28178,
+    hemiGround: 0x341712,
+    emberColor: '#a63216',
+    sunGlowColor: '#b05a3c',
+  },
+};
+
+interface PooledLightSlot {
+  light: THREE.PointLight;
+  isPulse: boolean;
+  ttl: number;
+  maxTtl: number;
+  peakIntensity: number;
+  pinnedManual: boolean;
+}
+
+const POOL_SIZE = 6;
+const PULSE_SLOT_END = 3; // slots 0, 1, 2 for combat/flare pulses; slots 3, 4, 5 for persistent map landmarks
+const SHADOW_HALF_EXTENT = 54;
+const SUN_OFFSET = new THREE.Vector3(46, 58, -38);
+const RIM_OFFSET = new THREE.Vector3(-52, 26, 46);
 
 export class SceneRenderer {
   readonly renderer: THREE.WebGLRenderer;
   readonly scene: THREE.Scene;
   readonly camera: THREE.PerspectiveCamera;
   readonly sunLight: THREE.DirectionalLight;
+  readonly rimLight: THREE.DirectionalLight;
   readonly hemiLight: THREE.HemisphereLight;
   readonly skyDome: THREE.Mesh;
+  readonly isSoftwareRenderer: boolean;
+  readonly worldUniforms: WorldShaderUniforms;
 
+  private canvas: HTMLCanvasElement;
   private composer: EffectComposer;
   private renderPass: RenderPass;
   private bloomPass: UnrealBloomPass;
   private filmicPass: ShaderPass;
+  private outputPass: OutputPass;
   private pmremGen: THREE.PMREMGenerator;
   private envTarget: THREE.WebGLRenderTarget | null = null;
   private skyMat: THREE.ShaderMaterial;
 
+  private lightPool: PooledLightSlot[] = [];
   private preset: GraphicsPreset = 'ultra';
   private usePost = true;
-  readonly isSoftwareRenderer: boolean;
   private baseSunIntensity = 1.65;
+  private shadowMapSize = 2048;
+  private elapsedTime = 0;
+  private timeSyncedThisFrame = false;
+  private contextLost = false;
+  private lastChapter: ChapterDef | null = null;
+  private lastBlackout = false;
+  private onContextStateChange?: (lost: boolean) => void;
 
-  constructor(canvas: HTMLCanvasElement) {
+  // Scratch vectors for zero-GC texel snapping
+  private readonly _sunDir = new THREE.Vector3();
+  private readonly _sunRight = new THREE.Vector3();
+  private readonly _sunUp = new THREE.Vector3();
+  private readonly _worldUp = new THREE.Vector3(0, 1, 0);
+  private readonly _snappedTarget = new THREE.Vector3();
+
+  private readonly _boundResize: () => void;
+  private readonly _boundContextLost: (e: Event) => void;
+  private readonly _boundContextRestored: () => void;
+
+  constructor(canvas: HTMLCanvasElement, onContextStateChange?: (lost: boolean) => void) {
+    this.canvas = canvas;
+    this.onContextStateChange = onContextStateChange;
+    this.worldUniforms = getSharedWorldUniforms();
+
     this.renderer = new THREE.WebGLRenderer({
       canvas,
       antialias: true,
       powerPreference: 'high-performance',
     });
+
     const gl = this.renderer.getContext();
     const dbg = gl.getExtension('WEBGL_debug_renderer_info');
     const rStr = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) : '';
     this.isSoftwareRenderer = /SwiftShader|llvmpipe|Software/i.test(rStr);
 
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.16;
+    this.renderer.toneMappingExposure = 1.14;
     this.renderer.shadowMap.enabled = !this.isSoftwareRenderer;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
 
     this.scene = new THREE.Scene();
-    this.scene.fog = new THREE.FogExp2('#192026', 0.011);
+    // Standard FogExp2 stays on scene for unpatched translucent particles / CombatVFX / sky blend
+    this.scene.fog = new THREE.FogExp2('#1c242d', 0.0085);
+    this.scene.environmentIntensity = 1.18;
 
-    const w = window.innerWidth || 852;
-    const h = window.innerHeight || 393;
-    this.camera = new THREE.PerspectiveCamera(62, w / h, 0.25, 380);
+    const { w, h } = this.measureViewport();
+    this.camera = new THREE.PerspectiveCamera(62, w / h, 0.22, 420);
 
-    // Storm sky dome
+    // Dual-layer procedural storm sky dome (toneMapped: true ensures exact sRGB parity with MeshStandardMaterial!)
     this.skyMat = new THREE.ShaderMaterial({
       uniforms: THREE.UniformsUtils.clone(SkyDomeShader.uniforms),
       vertexShader: SkyDomeShader.vertexShader,
       fragmentShader: SkyDomeShader.fragmentShader,
       side: THREE.BackSide,
       depthWrite: false,
+      fog: false,
+      toneMapped: true,
     });
-    this.skyDome = new THREE.Mesh(new THREE.SphereGeometry(260, 24, 16), this.skyMat);
+    this.skyDome = new THREE.Mesh(new THREE.SphereGeometry(340, 28, 18), this.skyMat);
+    this.skyDome.frustumCulled = false;
     this.scene.add(this.skyDome);
 
-    // Overcast storm lighting
-    this.hemiLight = new THREE.HemisphereLight(0x8899aa, 0x26211e, 0.85);
+    // Overcast storm lighting: Hemisphere + Shadow-casting Key + Backlit Rim
+    this.hemiLight = new THREE.HemisphereLight(0x8ea4ba, 0x262320, 0.9);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xdce6f0, this.baseSunIntensity);
-    this.sunLight.position.set(42, 68, -32);
+    this.shadowMapSize = this.isSoftwareRenderer ? 512 : 2048;
+    this.sunLight = new THREE.DirectionalLight(0xd8e4f2, this.baseSunIntensity);
+    this.sunLight.position.copy(SUN_OFFSET);
     this.sunLight.castShadow = !this.isSoftwareRenderer;
-    const smSize = this.isSoftwareRenderer ? 512 : 2048;
-    this.sunLight.shadow.mapSize.set(smSize, smSize);
+    this.sunLight.shadow.mapSize.set(this.shadowMapSize, this.shadowMapSize);
     this.sunLight.shadow.camera.near = 6;
-    this.sunLight.shadow.camera.far = 185;
-    const d = 48;
-    this.sunLight.shadow.camera.left = -d;
-    this.sunLight.shadow.camera.right = d;
-    this.sunLight.shadow.camera.top = d;
-    this.sunLight.shadow.camera.bottom = -d;
-    this.sunLight.shadow.bias = -0.0005;
+    this.sunLight.shadow.camera.far = 210;
+    this.sunLight.shadow.camera.left = -SHADOW_HALF_EXTENT;
+    this.sunLight.shadow.camera.right = SHADOW_HALF_EXTENT;
+    this.sunLight.shadow.camera.top = SHADOW_HALF_EXTENT;
+    this.sunLight.shadow.camera.bottom = -SHADOW_HALF_EXTENT;
+    this.sunLight.shadow.bias = -0.00045;
+    this.sunLight.shadow.normalBias = 0.03;
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
+
+    this.rimLight = new THREE.DirectionalLight(0x7ea4c8, 0.68);
+    this.rimLight.position.copy(RIM_OFFSET);
+    this.rimLight.castShadow = false;
+    this.scene.add(this.rimLight);
+    this.scene.add(this.rimLight.target);
+
+    // Pre-allocate ALL 6 PointLights at startup (intensity = 0) -> ZERO runtime shader recompiles!
+    for (let i = 0; i < POOL_SIZE; i++) {
+      const light = new THREE.PointLight(0xffffff, 0, 22, 1.7);
+      light.castShadow = false;
+      light.position.set(0, -100, 0);
+      this.scene.add(light);
+      this.lightPool.push({
+        light,
+        isPulse: false,
+        ttl: 0,
+        maxTtl: 0,
+        peakIntensity: 0,
+        pinnedManual: false,
+      });
+    }
 
     // Post-processing pipeline
     this.composer = new EffectComposer(this.renderer);
     this.renderPass = new RenderPass(this.scene, this.camera);
-    this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.52, 0.38, 0.86);
+    this.bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), 0.42, 0.36, 0.9);
     this.filmicPass = new ShaderPass(FilmicPostShader);
-    const outPass = new OutputPass();
+    this.outputPass = new OutputPass();
 
     this.composer.addPass(this.renderPass);
     this.composer.addPass(this.bloomPass);
     this.composer.addPass(this.filmicPass);
-    this.composer.addPass(outPass);
+    this.composer.addPass(this.outputPass);
 
     this.pmremGen = new THREE.PMREMGenerator(this.renderer);
     this.pmremGen.compileEquirectangularShader();
 
-    this.resize();
+    // Bake default storm reflection environment immediately
+    this.bakeStormEnvironment();
+
+    // Mobile-safe resize + orientation + WebGL context loss handlers
+    this._boundResize = () => this.resize();
+    this._boundContextLost = (e: Event) => {
+      e.preventDefault();
+      this.contextLost = true;
+      this.onContextStateChange?.(true);
+    };
+    this._boundContextRestored = () => {
+      this.contextLost = false;
+      this.pmremGen.dispose();
+      this.pmremGen = new THREE.PMREMGenerator(this.renderer);
+      this.pmremGen.compileEquirectangularShader();
+      this.sunLight.shadow.map?.dispose();
+      this.sunLight.shadow.map = null;
+      if (this.lastChapter) {
+        this.applyChapterAtmosphere(this.lastChapter, this.lastBlackout);
+      } else {
+        this.bakeStormEnvironment();
+      }
+      this.applyGraphicsPreset(this.preset);
+      this.resize();
+      this.onContextStateChange?.(false);
+    };
+
+    window.addEventListener('resize', this._boundResize);
+    window.addEventListener('orientationchange', this._boundResize);
+    window.visualViewport?.addEventListener('resize', this._boundResize);
+    this.canvas.addEventListener('webglcontextlost', this._boundContextLost, false);
+    this.canvas.addEventListener('webglcontextrestored', this._boundContextRestored, false);
+
+    this.applyGraphicsPreset(this.isSoftwareRenderer ? 'performance' : 'ultra');
+  }
+
+  private measureViewport(): { w: number; h: number } {
+    const parent = this.canvas.parentElement;
+    const vv = window.visualViewport;
+    const rawW = parent?.clientWidth || vv?.width || window.innerWidth || 852;
+    const rawH = parent?.clientHeight || vv?.height || window.innerHeight || 393;
+    return {
+      w: Math.max(320, Math.round(rawW)),
+      h: Math.max(240, Math.round(rawH)),
+    };
+  }
+
+  private bakeStormEnvironment(): void {
+    const envScene = new THREE.Scene();
+    const envGeo = new THREE.SphereGeometry(40, 20, 14);
+    const skyCopy = new THREE.Mesh(envGeo, this.skyMat);
+    envScene.add(skyCopy);
+
+    if (this.envTarget) {
+      this.envTarget.dispose();
+      this.envTarget = null;
+    }
+    this.envTarget = this.pmremGen.fromScene(envScene, 0.035);
+    this.scene.environment = this.envTarget.texture;
+
+    // Immediately dispose temporary geometry so zero GPU buffers leak on chapter switch (P1-1)
+    envScene.remove(skyCopy);
+    envGeo.dispose();
   }
 
   getMaxAnisotropy(): number {
-    return this.renderer.capabilities.getMaxAnisotropy();
+    return Math.min(4, this.renderer.capabilities.getMaxAnisotropy());
   }
 
-  applyChapterAtmosphere(chapter: ChapterDef, blackoutMode: boolean): void {
-    const fogMult = blackoutMode ? 1.38 : 1.0;
-    const bg = new THREE.Color(blackoutMode ? '#090c10' : chapter.fogColor);
-    this.scene.fog = new THREE.FogExp2(bg, chapter.fogDensity * fogMult);
+  getPointLightCount(): number {
+    return this.lightPool.length;
+  }
 
-    this.skyMat.uniforms.uTopColor.value.set(blackoutMode ? '#05070a' : chapter.skyTop);
-    this.skyMat.uniforms.uHorizonColor.value.set(blackoutMode ? '#1e1c22' : chapter.skyHorizon);
+  isContextLost(): boolean {
+    return this.contextLost;
+  }
 
+  /**
+   * Configures one of the 6 pre-allocated PointLights (slots 0-2 dynamic/flare, slots 3-5 map landmarks/extract beacons).
+   */
+  setPooledLight(
+    slot: number,
+    pos: THREE.Vector3,
+    color: number,
+    intensity: number,
+    distance: number
+  ): void {
+    const idx = Math.max(0, Math.min(POOL_SIZE - 1, Math.floor(slot)));
+    const entry = this.lightPool[idx];
+    entry.light.position.copy(pos);
+    entry.light.color.setHex(color);
+    entry.light.intensity = Math.max(0, intensity);
+    entry.light.distance = Math.max(1, distance);
+    entry.isPulse = false;
+    entry.ttl = 0;
+    entry.maxTtl = 0;
+    entry.peakIntensity = entry.light.intensity;
+    entry.pinnedManual = intensity > 0.001;
+  }
+
+  clearPooledLight(slot: number): void {
+    const idx = Math.max(0, Math.min(POOL_SIZE - 1, Math.floor(slot)));
+    const entry = this.lightPool[idx];
+    entry.light.intensity = 0;
+    entry.isPulse = false;
+    entry.ttl = 0;
+    entry.maxTtl = 0;
+    entry.peakIntensity = 0;
+    entry.pinnedManual = false;
+  }
+
+  /**
+   * Fires a decaying combat/muzzle/beam/explosion light pulse using pre-allocated slots 0..2
+   * without ever adding or removing PointLights from the Three.js scene.
+   */
+  pulseLight(
+    pos: THREE.Vector3,
+    color: number,
+    intensity: number,
+    distance: number,
+    ttl: number
+  ): void {
+    const safeTtl = Math.max(0.03, ttl);
+    let chosenIdx = -1;
+    let lowestTtl = Infinity;
+
+    // Prefer an idle slot among 0..2, else preempt the pulse closest to expiring (skipping pinned flare slot if possible)
+    for (let i = 0; i < PULSE_SLOT_END; i++) {
+      const slot = this.lightPool[i];
+      if (!slot.pinnedManual && (!slot.isPulse || slot.ttl <= 0)) {
+        chosenIdx = i;
+        break;
+      }
+      if (!slot.pinnedManual && slot.ttl < lowestTtl) {
+        lowestTtl = slot.ttl;
+        chosenIdx = i;
+      }
+    }
+    if (chosenIdx < 0) chosenIdx = 0;
+
+    const entry = this.lightPool[chosenIdx];
+    entry.light.position.copy(pos);
+    entry.light.color.setHex(color);
+    entry.light.intensity = Math.max(0, intensity);
+    entry.light.distance = Math.max(1, distance);
+    entry.isPulse = true;
+    entry.ttl = safeTtl;
+    entry.maxTtl = safeTtl;
+    entry.peakIntensity = Math.max(0, intensity);
+    entry.pinnedManual = false;
+  }
+
+  resetPooledLights(): void {
+    for (let i = 0; i < POOL_SIZE; i++) {
+      this.clearPooledLight(i);
+      this.lightPool[i].light.position.set(0, -100, 0);
+    }
+  }
+
+  applyChapterAtmosphere(chapter: ChapterDef, blackoutMode = false): void {
+    this.lastChapter = chapter;
+    this.lastBlackout = blackoutMode;
+
+    const spec = CHAPTER_ATMOSPHERE[chapter.id] ?? CHAPTER_ATMOSPHERE.prologue;
+    const fogMult = blackoutMode ? 1.32 : 1.0;
+    const lowFogCol = blackoutMode ? '#10151d' : spec.fogColorLow;
+    const highFogCol = blackoutMode ? '#222b38' : spec.fogColorHigh;
+
+    // Keep Three.js scene.fog aligned for unpatched particle/VFX materials
+    this.scene.fog = new THREE.FogExp2(lowFogCol, chapter.fogDensity * 0.72 * fogMult);
+
+    this.skyMat.uniforms.uTopColor.value.set(blackoutMode ? '#0e141d' : spec.skyTop);
+    this.skyMat.uniforms.uHorizonColor.value.set(blackoutMode ? '#273242' : spec.skyHorizon);
+    this.skyMat.uniforms.uEmberColor.value.set(blackoutMode ? '#2f1410' : spec.emberColor);
+    this.skyMat.uniforms.uGroundBounce.value.set(blackoutMode ? '#0a0e14' : lowFogCol);
+
+    this.hemiLight.color.setHex(spec.hemiSky);
+    this.hemiLight.groundColor.setHex(spec.hemiGround);
     this.hemiLight.intensity = blackoutMode ? chapter.ambientLight * 0.45 : chapter.ambientLight;
-    this.baseSunIntensity = blackoutMode ? 0.72 : 1.65;
+
+    this.baseSunIntensity = blackoutMode ? spec.sunIntensity * 0.44 : spec.sunIntensity;
+    this.sunLight.color.setHex(spec.sunColor);
     this.sunLight.intensity = this.baseSunIntensity;
 
-    // Bake realistic PMREM reflection environment from storm sky
-    const envScene = new THREE.Scene();
-    const skyCopy = new THREE.Mesh(new THREE.SphereGeometry(40, 16, 12), this.skyMat);
-    envScene.add(skyCopy);
-    if (this.envTarget) this.envTarget.dispose();
-    this.envTarget = this.pmremGen.fromScene(envScene, 0.04);
-    this.scene.environment = this.envTarget.texture;
+    this.rimLight.color.setHex(spec.rimColor);
+    this.rimLight.intensity = blackoutMode ? spec.rimIntensity * 0.55 : spec.rimIntensity;
+
+    this.scene.environmentIntensity = blackoutMode ? 0.68 : 1.22;
+
+    // Update global WorldShaderUniforms (dual-layer height fog + wetness + Mie horizon glow)
+    updateWorldShaderUniforms(this.worldUniforms, {
+      wetness: blackoutMode ? Math.min(1.0, spec.wetness + 0.08) : spec.wetness,
+      fogColorLow: lowFogCol,
+      fogColorHigh: highFogCol,
+      fogDensityLow: spec.fogDensityLow * fogMult,
+      fogDensityHigh: spec.fogDensityHigh * fogMult,
+      fogHeightScale: spec.fogHeightScale,
+      fogBaseHeight: spec.fogBaseHeight,
+      fogMaxOpacity: blackoutMode ? 0.96 : spec.fogMaxOpacity,
+      sunDir: SUN_OFFSET.clone().normalize(),
+      sunGlowColor: blackoutMode ? '#2b3342' : spec.sunGlowColor,
+    });
+
+    this.bakeStormEnvironment();
   }
 
   applyGraphicsPreset(preset: GraphicsPreset): void {
@@ -257,23 +661,28 @@ export class SceneRenderer {
       this.bloomPass.enabled = false;
       this.renderer.shadowMap.enabled = false;
       this.sunLight.castShadow = false;
+      this.shadowMapSize = 512;
     } else if (preset === 'ultra') {
       this.usePost = true;
       this.bloomPass.enabled = true;
       this.renderer.shadowMap.enabled = true;
       this.sunLight.castShadow = true;
+      this.shadowMapSize = 2048;
       this.sunLight.shadow.mapSize.set(2048, 2048);
     } else if (preset === 'balanced') {
       this.usePost = true;
       this.bloomPass.enabled = true;
       this.renderer.shadowMap.enabled = true;
       this.sunLight.castShadow = true;
+      this.shadowMapSize = 1024;
       this.sunLight.shadow.mapSize.set(1024, 1024);
     } else {
-      this.usePost = false;
+      // Keep lightweight FilmicPostShader enabled on hardware 'performance' preset so blood/suppression/lightning still render!
+      this.usePost = true;
       this.bloomPass.enabled = false;
       this.renderer.shadowMap.enabled = true;
       this.sunLight.castShadow = true;
+      this.shadowMapSize = 1024;
       this.sunLight.shadow.mapSize.set(1024, 1024);
     }
     this.sunLight.shadow.map?.dispose();
@@ -282,9 +691,14 @@ export class SceneRenderer {
   }
 
   resize(): void {
-    const w = Math.max(320, window.innerWidth);
-    const h = Math.max(240, window.innerHeight);
-    const maxDpr = this.isSoftwareRenderer ? 0.75 : this.preset === 'ultra' ? 2.0 : this.preset === 'balanced' ? 1.5 : 1.0;
+    const { w, h } = this.measureViewport();
+    const maxDpr = this.isSoftwareRenderer
+      ? 0.75
+      : this.preset === 'ultra'
+      ? 2.0
+      : this.preset === 'balanced'
+      ? 1.5
+      : 1.0;
     const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
 
     this.camera.aspect = w / h;
@@ -297,6 +711,57 @@ export class SceneRenderer {
     this.bloomPass.setSize(w, h);
   }
 
+  private updateTexelSnappedShadow(anchor: THREE.Vector3): void {
+    // Snap shadow camera target onto exact shadow-map texel grid in light-space to eliminate shadow shimmer
+    this._sunDir.copy(SUN_OFFSET).normalize();
+    this._sunRight.crossVectors(this._worldUp, this._sunDir).normalize();
+    this._sunUp.crossVectors(this._sunDir, this._sunRight).normalize();
+
+    const texelWorldSize = (SHADOW_HALF_EXTENT * 2) / Math.max(256, this.shadowMapSize);
+    const projR = anchor.dot(this._sunRight);
+    const projU = anchor.dot(this._sunUp);
+    const projD = anchor.dot(this._sunDir);
+
+    const snappedR = Math.floor(projR / texelWorldSize) * texelWorldSize;
+    const snappedU = Math.floor(projU / texelWorldSize) * texelWorldSize;
+
+    this._snappedTarget
+      .set(0, 0, 0)
+      .addScaledVector(this._sunRight, snappedR)
+      .addScaledVector(this._sunUp, snappedU)
+      .addScaledVector(this._sunDir, projD);
+
+    this.sunLight.target.position.copy(this._snappedTarget);
+    this.sunLight.position.copy(this._snappedTarget).add(SUN_OFFSET);
+    this.sunLight.target.updateMatrixWorld();
+
+    this.rimLight.target.position.set(anchor.x, anchor.y, anchor.z);
+    this.rimLight.position.set(
+      anchor.x + RIM_OFFSET.x,
+      anchor.y + RIM_OFFSET.y,
+      anchor.z + RIM_OFFSET.z
+    );
+    this.rimLight.target.updateMatrixWorld();
+  }
+
+  private stepPooledLights(dt: number): void {
+    if (dt <= 0) return;
+    for (let i = 0; i < PULSE_SLOT_END; i++) {
+      const slot = this.lightPool[i];
+      if (!slot.isPulse) continue;
+      slot.ttl -= dt;
+      if (slot.ttl <= 0) {
+        slot.ttl = 0;
+        slot.isPulse = false;
+        slot.light.intensity = 0;
+      } else {
+        const frac = slot.ttl / Math.max(0.001, slot.maxTtl);
+        // Snappy quadratic falloff for crisp muzzle flashes & explosions
+        slot.light.intensity = slot.peakIntensity * frac * frac;
+      }
+    }
+  }
+
   updatePostAndLights(
     playerPos: THREE.Vector3,
     timeSec: number,
@@ -304,14 +769,18 @@ export class SceneRenderer {
     suppressionLevel: number,
     lightningLevel: number
   ): void {
-    this.skyDome.position.set(playerPos.x, 0, playerPos.z);
+    this.elapsedTime = timeSec;
+    this.timeSyncedThisFrame = true;
+
+    this.skyDome.position.copy(this.camera.position);
     this.skyMat.uniforms.uTime.value = timeSec;
     this.skyMat.uniforms.uLightning.value = lightningLevel;
 
-    // Keep shadow frustum locked tightly around player for crisp shadows
-    this.sunLight.position.set(playerPos.x + 42, 68, playerPos.z - 32);
-    this.sunLight.target.position.set(playerPos.x, 0, playerPos.z);
-    this.sunLight.intensity = this.baseSunIntensity + lightningLevel * 3.8;
+    this.updateTexelSnappedShadow(playerPos);
+    this.sunLight.intensity = this.baseSunIntensity + lightningLevel * 3.6;
+
+    this.worldUniforms.uTime.value = timeSec;
+    this.worldUniforms.uLightningFlash.value = lightningLevel;
 
     this.filmicPass.uniforms.uTime.value = timeSec;
     this.filmicPass.uniforms.uBlood.value = bloodLevel;
@@ -319,11 +788,44 @@ export class SceneRenderer {
     this.filmicPass.uniforms.uLightning.value = lightningLevel;
   }
 
-  render(): void {
+  render(dt = 0): void {
+    if (this.contextLost) return;
+
+    if (dt > 0) {
+      this.stepPooledLights(dt);
+      if (!this.timeSyncedThisFrame) {
+        this.elapsedTime += dt;
+        this.skyMat.uniforms.uTime.value = this.elapsedTime;
+        this.worldUniforms.uTime.value = this.elapsedTime;
+        this.filmicPass.uniforms.uTime.value = this.elapsedTime;
+        this.skyDome.position.copy(this.camera.position);
+      }
+    }
+    this.timeSyncedThisFrame = false;
+
     if (this.usePost) {
       this.composer.render();
     } else {
       this.renderer.render(this.scene, this.camera);
     }
+  }
+
+  dispose(): void {
+    window.removeEventListener('resize', this._boundResize);
+    window.removeEventListener('orientationchange', this._boundResize);
+    window.visualViewport?.removeEventListener('resize', this._boundResize);
+    this.canvas.removeEventListener('webglcontextlost', this._boundContextLost);
+    this.canvas.removeEventListener('webglcontextrestored', this._boundContextRestored);
+
+    this.resetPooledLights();
+    if (this.envTarget) {
+      this.envTarget.dispose();
+      this.envTarget = null;
+    }
+    this.pmremGen.dispose();
+    this.skyDome.geometry.dispose();
+    this.skyMat.dispose();
+    this.composer.dispose();
+    this.renderer.dispose();
   }
 }

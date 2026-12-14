@@ -1,71 +1,142 @@
 import { audioManager } from '../audio/AudioManager';
 import { saveManager } from '../core/SaveManager';
 
+export interface ConfirmRequest {
+  title: string;
+  message: string;
+  confirmLabel: string;
+  cancelLabel?: string;
+  danger?: boolean;
+  onConfirm: () => void;
+}
+
+export interface TitleScreenCallbacks {
+  onEnterHub: () => void;
+  onStartPrologue: () => void;
+  onOpenSettings: () => void;
+  onRequestConfirm: (req: ConfirmRequest) => void;
+}
+
 export class TitleScreen {
   readonly el: HTMLDivElement;
+  private callbacks: TitleScreenCallbacks;
 
-  constructor(onEnterHub: () => void, onStartPrologue: () => void) {
+  constructor(callbacks: TitleScreenCallbacks) {
     this.el = document.createElement('div');
-    this.el.className = 'screen-overlay';
-    this.render(onEnterHub, onStartPrologue);
+    this.el.id = 'title-screen';
+    this.el.className = 'screen-overlay hidden';
+    this.callbacks = callbacks;
+    this.render();
   }
 
-  render(onEnterHub: () => void, onStartPrologue: () => void): void {
+  render(): void {
     const save = saveManager.get();
     const isFresh = save.stats.raids === 0 && !save.tutorialDone;
     const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent);
-    const isStandalone = window.matchMedia('(display-mode: standalone)').matches || (navigator as unknown as { standalone?: boolean }).standalone;
+    const isStandalone =
+      window.matchMedia('(display-mode: standalone)').matches ||
+      Boolean((navigator as unknown as { standalone?: boolean }).standalone);
 
     this.el.innerHTML = `
       <div class="title-bg" style="background-image:url('./assets/art/title_keyart.jpg')"></div>
       <div class="title-scrim"></div>
       <div class="title-content">
-        <div>
+        <div class="title-top-bar">
           <div class="title-kicker">SECTOR 04 // SURFACE EXTRACTION SURVIVAL</div>
-          <h1 class="title-logo">ASHLINE</h1>
-          <p class="title-tagline">
-            Day 47 after the First Harmonic. Scavenge the ash-choked surface, outwit ruthless survivor factions, and evade the 34-meter alien TriPods hunting every acoustic signature.
-          </p>
-          <div class="title-actions">
-            <button class="btn-tactical primary" id="btn-title-play">
-              ${isFresh ? 'BEGIN PROLOGUE // TUTORIAL' : 'ENTER STATION 14 BUNKER'}
-            </button>
-            ${!isFresh ? '<button class="btn-tactical" id="btn-title-prologue">REPLAY PROLOGUE</button>' : ''}
-            <button class="btn-tactical" id="btn-title-reset">NEW CAMPAIGN</button>
+          <div style="display:flex; align-items:center; gap:6px;">
+            <button class="hud-pill-btn accent-emerald" id="btn-title-audio" type="button">AUDIO READY</button>
           </div>
         </div>
+
+        <div class="title-hero">
+          <h1 class="title-logo">ASHLINE</h1>
+          <p class="title-tagline">
+            Day 47 after the First Harmonic. Scavenge the rain-choked ruins, outmaneuver rival survivor factions, and survive the 34-meter alien TriPods hunting every acoustic signature.
+          </p>
+          <div class="title-actions">
+            <button class="btn-tactical primary" id="btn-title-play" type="button">
+              ${isFresh ? 'BEGIN PROLOGUE' : 'ENTER STATION 14'}
+            </button>
+            ${
+              isFresh
+                ? '<button class="btn-tactical" id="btn-title-hub" type="button">STATION 14 BUNKER</button>'
+                : '<button class="btn-tactical" id="btn-title-prologue" type="button">REPLAY PROLOGUE</button>'
+            }
+            <button class="btn-tactical" id="btn-title-settings" type="button">SETTINGS</button>
+            <button class="btn-tactical" id="btn-title-reset" type="button">NEW CAMPAIGN</button>
+          </div>
+        </div>
+
         <div class="title-footer">
-          <span>ORCHESTRAL & CHOIR SCORE ACTIVE</span>
-          <span>${save.stats.extractions} EXTRACTIONS // ${save.stats.tripodsDestroyed} TRIPODS DOWN</span>
-          ${isIOS && !isStandalone ? '<span style="color:#f0a44b;">SAFARI TIP: SHARE → ADD TO HOME SCREEN FOR FULLSCREEN</span>' : ''}
+          <span>ADAPTIVE ORCHESTRAL SCORE</span>
+          <span>${save.stats.extractions} EXTRACTIONS // ${save.stats.tripodsDestroyed} TRIPODS DOWN // ${save.discoveredLogs.length}/10 LOGS</span>
+          ${
+            isIOS && !isStandalone
+              ? '<span style="color:var(--amber-bright);">SAFARI TIP: SHARE → ADD TO HOME SCREEN FOR FULLSCREEN</span>'
+              : ''
+          }
         </div>
       </div>
     `;
 
+    this.el.querySelector('#btn-title-audio')?.addEventListener('click', (e) => {
+      audioManager.ensureContext();
+      audioManager.setMusicMood('menu');
+      audioManager.playSfx('ui_click');
+      const btn = e.currentTarget as HTMLButtonElement;
+      btn.textContent = 'AUDIO ACTIVE';
+    });
+
+    this.el.querySelector('#btn-title-settings')?.addEventListener('click', () => {
+      audioManager.ensureContext();
+      audioManager.playSfx('ui_click');
+      this.callbacks.onOpenSettings();
+    });
+
     this.el.querySelector('#btn-title-play')?.addEventListener('click', () => {
       audioManager.ensureContext();
       audioManager.playSfx('ui_click');
-      if (isFresh) onStartPrologue();
-      else onEnterHub();
+      if (isFresh) this.callbacks.onStartPrologue();
+      else this.callbacks.onEnterHub();
+    });
+
+    this.el.querySelector('#btn-title-hub')?.addEventListener('click', () => {
+      audioManager.ensureContext();
+      audioManager.playSfx('ui_click');
+      this.callbacks.onEnterHub();
     });
 
     this.el.querySelector('#btn-title-prologue')?.addEventListener('click', () => {
       audioManager.ensureContext();
       audioManager.playSfx('ui_click');
-      onStartPrologue();
+      this.callbacks.onStartPrologue();
     });
 
     this.el.querySelector('#btn-title-reset')?.addEventListener('click', () => {
       audioManager.ensureContext();
       audioManager.playSfx('ui_click');
-      if (save.stats.raids === 0 || window.confirm('Reset campaign progression, stash, and bunker upgrades?')) {
+      const doReset = () => {
         saveManager.resetCampaign();
-        onEnterHub();
+        this.render();
+        this.callbacks.onStartPrologue();
+      };
+      if (save.stats.raids === 0 && save.completedChapters.length === 0) {
+        doReset();
+      } else {
+        this.callbacks.onRequestConfirm({
+          title: 'START NEW CAMPAIGN?',
+          message:
+            'This erases your current Station 14 Scrip, unlocked weapons, stash, bunker upgrades, and Signal Logs, then drops you into Day 47: The Dead Overpass.',
+          confirmLabel: 'RESET & BEGIN PROLOGUE',
+          danger: true,
+          onConfirm: doReset,
+        });
       }
     });
   }
 
   show(): void {
+    this.render();
     this.el.classList.remove('hidden');
     audioManager.setMusicMood('menu');
   }

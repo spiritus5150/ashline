@@ -23,7 +23,8 @@ export const LOOT_ITEMS: Record<string, LootItemDef> = {
     rarity: 'uncommon',
     value: 165,
     weight: 1.0,
-    description: 'Vacuum-sealed brass rounds untouched by acid rain.',
+    usableInRaid: 'ammo',
+    description: 'Vacuum-sealed brass rounds untouched by acid rain. Usable in-raid (1.5s) to replenish reserve magazines.',
   },
   suture_kit: {
     id: 'suture_kit',
@@ -31,7 +32,8 @@ export const LOOT_ITEMS: Record<string, LootItemDef> = {
     rarity: 'uncommon',
     value: 210,
     weight: 0.5,
-    description: 'Sterile surgical clamps, antibiotics, and plasma expanders.',
+    usableInRaid: 'heal',
+    description: 'Sterile surgical clamps, antibiotics, and plasma expanders. Usable in-raid (2.6s) to cure bleed, heal leg trauma, and restore +80 HP.',
   },
   armor_plate: {
     id: 'armor_plate',
@@ -39,7 +41,17 @@ export const LOOT_ITEMS: Record<string, LootItemDef> = {
     rarity: 'rare',
     value: 340,
     weight: 1.5,
-    description: 'Intact Level-IV torso insert prized by Quartermasters.',
+    usableInRaid: 'plate',
+    description: 'Intact Level-IV torso insert prized by Quartermasters. Usable in-raid (2.4s) to restore +50% armor integrity (or strap on salvaged Tier-1 protection).',
+  },
+  conduit_keycard: {
+    id: 'conduit_keycard',
+    name: 'Metro Conduit Keycard',
+    rarity: 'uncommon',
+    value: 280,
+    weight: 0.1,
+    usableInRaid: 'keycard',
+    description: 'Encrypted transit maintenance card. Silently unlocks Security Vaults (1.0s) or powers Silent Conduit Extraction hatches without sounding a siren.',
   },
   stalker_lens: {
     id: 'stalker_lens',
@@ -106,9 +118,9 @@ export const BUNKER_UPGRADES: BunkerUpgradeDef[] = [
       { scrip: 1600, scrap: 6, cores: 2 },
     ],
     effectSummary: [
-      'Start every raid with +15 Max HP & 1 free Hemostatic Wrap.',
+      'Start every raid with +15 Max HP & 1 guaranteed Hemostatic Wrap.',
       'Start every raid with +30 Max HP & 25% slower bleed rate.',
-      'Start every raid with +45 Max HP & 1 free Trauma Auto-Injector.',
+      'Start every raid with +45 Max HP, 25% slower bleed & 1 guaranteed Trauma Auto-Injector.',
     ],
   },
   {
@@ -123,7 +135,7 @@ export const BUNKER_UPGRADES: BunkerUpgradeDef[] = [
     effectSummary: [
       '+15% starting reserve ammo & 10% faster reloads.',
       '+30% starting reserve ammo & 20% faster reloads.',
-      '20% Trader discount & +15% weapon weak-point damage.',
+      '+45% reserve ammo, 25% faster reloads, 20% Quartermaster discount & +15% crit/weak-point damage.',
     ],
   },
   {
@@ -135,8 +147,8 @@ export const BUNKER_UPGRADES: BunkerUpgradeDef[] = [
       { scrip: 1500, scrap: 5, cores: 2 },
     ],
     effectSummary: [
-      'Expands Safe Lockbox from 2 slots to 3 slots (never lost on death).',
-      'Expands Safe Lockbox to 4 slots + +2 kg carry capacity.',
+      'Expands Safe Lockbox from 2 slots to 3 slots (never lost on KIA).',
+      'Expands Safe Lockbox to 4 slots & +2 kg carry capacity (16 kg max).',
     ],
   },
   {
@@ -148,8 +160,8 @@ export const BUNKER_UPGRADES: BunkerUpgradeDef[] = [
       { scrip: 1200, scrap: 4, cores: 2 },
     ],
     effectSummary: [
-      '+35% Tactical Radar range & earlier TriPod War-Horn warning.',
-      'Reveals Iron Choir & Stalker-Probe stealth cones on Tactical Map.',
+      '+35% Tactical Radar range (92m) & early TriPod War-Horn / Thermal Sweep alert.',
+      '+70% Radar range (116m) & reveals Iron Choir and Stalker-Probe positions + stealth cones on Tactical Map.',
     ],
   },
 ];

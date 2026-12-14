@@ -1,8 +1,14 @@
 import * as THREE from 'three';
-import { assetLoader } from '../core/AssetLoader';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { assetLoader, ModelKey } from '../core/AssetLoader';
 import { WorldCollider } from '../rendering/MapBuilder';
-import { ActiveFlare, WeatherFX } from '../rendering/WeatherFX';
-import { hasLineOfSight, raycastWorld } from '../gameplay/PhysicsHelper';
+import { ActiveFlare } from '../rendering/WeatherFX';
+import { CombatVFX } from '../rendering/CombatVFX';
+import {
+  hasLineOfSight,
+  raycastWorld,
+  resolveCylinderCollisions,
+} from '../gameplay/PhysicsHelper';
 
 export interface HumanTarget {
   id: string;
@@ -10,31 +16,402 @@ export interface HumanTarget {
   pos: THREE.Vector3;
   eyeHeight: number;
   noiseLevel: number;
+  isCrouching: boolean;
+  inCover: boolean;
+  underRoof: boolean;
+  lastLoudShotAge: number;
   alive: boolean;
-  applyDamage: (dmg: number, armorPen: number, bleedChance: number, source: string) => void;
+  applyDamage: (
+    dmg: number,
+    armorPen: number,
+    bleedChance: number,
+    source: string,
+    attackerPos?: THREE.Vector3,
+    isHeavyTrauma?: boolean
+  ) => void;
+}
+
+export type TriPodWeakpointKind = 'eye' | 'vent' | 'knee' | 'hull';
+
+export interface TriPodHitResult {
+  dmg: number;
+  isCrit: boolean;
+  weakpoint: TriPodWeakpointKind;
+  interruptedBeam: boolean;
+  interruptedShriek: boolean;
+  crippledKnee: boolean;
 }
 
 interface IKLeg {
-  hipLocal: THREE.Vector3;
+  index: number;
+  batchSlot: number;
+  hipSocket: THREE.Object3D | null;
+  hipFallbackLocal: THREE.Vector3;
   restLocal: THREE.Vector3;
   footPos: THREE.Vector3;
   startFoot: THREE.Vector3;
   targetFoot: THREE.Vector3;
+  kneeWorldPos: THREE.Vector3;
   stepping: boolean;
   stepProgress: number;
-  upperMesh: THREE.Group;
-  lowerMesh: THREE.Group;
+  kneeDamageAccum: number;
+  crippleTimer: number;
   upperLen: number;
   lowerLen: number;
+  legThick: number;
+  kneeScale: number;
+  footScale: number;
+  buckled: boolean;
 }
 
 export type TriPodKind = 'harvester' | 'stalker';
-export type TriPodState = 'patrol' | 'investigate' | 'charging' | 'firing' | 'venting' | 'stunned';
+export type TriPodState =
+  | 'patrol'
+  | 'investigate'
+  | 'shrieking'
+  | 'charging'
+  | 'firing'
+  | 'venting'
+  | 'stunned';
+
+const UP_AXIS = new THREE.Vector3(0, 1, 0);
+const DOWN_AXIS = new THREE.Vector3(0, -1, 0);
+const ZERO_MAT = new THREE.Matrix4().makeScale(0, 0, 0);
+
+function clamp(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+/**
+ * Normalizes a mesh BufferGeometry to non-indexed {position, normal, uv, color(Float32 RGB)}
+ * transformed by `mat4`, baking its material albedo tint into vertex COLOR_0 so multi-material
+ * submeshes merge cleanly into 1 single draw call while retaining tonal contrast.
+ */
+function prepareNormalizedPartGeometry(
+  mesh: THREE.Mesh,
+  relMatrix: THREE.Matrix4,
+  baseMatTint?: THREE.Color
+): THREE.BufferGeometry | null {
+  const src = mesh.geometry;
+  if (!src || !src.attributes.position) return null;
+
+  const g = src.index ? src.toNonIndexed() : src.clone();
+  g.applyMatrix4(relMatrix);
+
+  const pos = g.attributes.position;
+  const count = pos.count;
+  if (count === 0) {
+    g.dispose();
+    return null;
+  }
+
+  if (!g.attributes.normal) {
+    g.computeVertexNormals();
+  }
+  if (!g.attributes.uv) {
+    g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(count * 2), 2));
+  }
+
+  // Determine relative material tint so dark_alloy / gunmetal parts stay visually crisp inside merged carapace
+  const mat = (Array.isArray(mesh.material) ? mesh.material[0] : mesh.material) as THREE.MeshStandardMaterial | undefined;
+  const matCol = mat?.color ?? new THREE.Color(1, 1, 1);
+  const tintR = baseMatTint ? clamp(matCol.r / Math.max(0.12, baseMatTint.r), 0.25, 1.35) : matCol.r;
+  const tintG = baseMatTint ? clamp(matCol.g / Math.max(0.12, baseMatTint.g), 0.25, 1.35) : matCol.g;
+  const tintB = baseMatTint ? clamp(matCol.b / Math.max(0.12, baseMatTint.b), 0.25, 1.35) : matCol.b;
+
+  const oldCol = g.attributes.color;
+  const colArr = new Float32Array(count * 3);
+  if (oldCol) {
+    for (let i = 0; i < count; i++) {
+      colArr[i * 3] = oldCol.getX(i) * tintR;
+      colArr[i * 3 + 1] = oldCol.getY(i) * tintG;
+      colArr[i * 3 + 2] = oldCol.getZ(i) * tintB;
+    }
+  } else {
+    for (let i = 0; i < count; i++) {
+      colArr[i * 3] = tintR;
+      colArr[i * 3 + 1] = tintG;
+      colArr[i * 3 + 2] = tintB;
+    }
+  }
+  g.setAttribute('color', new THREE.BufferAttribute(colArr, 3));
+
+  // Keep ONLY canonical attributes so mergeGeometries never rejects mismatched schemas
+  for (const attrName of Object.keys(g.attributes)) {
+    if (attrName !== 'position' && attrName !== 'normal' && attrName !== 'uv' && attrName !== 'color') {
+      g.deleteAttribute(attrName);
+    }
+  }
+  g.clearGroups();
+  return g;
+}
+
+/**
+ * Extracts and merges matching submeshes from a GLB template into a single BufferGeometry
+ * in the root template's local coordinate frame.
+ */
+function buildMergedTemplateGeometry(
+  modelKey: ModelKey,
+  predicate?: (obj: THREE.Object3D) => boolean,
+  baseMatTint?: THREE.Color
+): THREE.BufferGeometry {
+  const tmpl = assetLoader.getTemplate(modelKey);
+  tmpl.updateMatrixWorld(true);
+  const invRoot = new THREE.Matrix4().copy(tmpl.matrixWorld).invert();
+  const parts: THREE.BufferGeometry[] = [];
+
+  tmpl.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (!m.isMesh) return;
+    if (predicate && !predicate(o)) return;
+    const rel = new THREE.Matrix4().multiplyMatrices(invRoot, o.matrixWorld);
+    const g = prepareNormalizedPartGeometry(m, rel, baseMatTint);
+    if (g) parts.push(g);
+  });
+
+  if (parts.length === 0) {
+    return new THREE.BoxGeometry(0.1, 0.1, 0.1);
+  }
+  const merged = mergeGeometries(parts, false);
+  for (const p of parts) p.dispose();
+  if (!merged) {
+    return new THREE.BoxGeometry(0.1, 0.1, 0.1);
+  }
+  return merged;
+}
+
+/**
+ * Merges static submeshes under `parent` whose root-relative nodes match `nodes` into a single
+ * 1-draw-call mesh, removing the original multi-primitive nodes cleanly.
+ */
+function collapseNodesToMergedMesh(
+  parent: THREE.Object3D,
+  nodes: THREE.Object3D[],
+  sharedMat: THREE.MeshStandardMaterial,
+  name: string,
+  ownedGeos: THREE.BufferGeometry[],
+  castShadow = true
+): THREE.Mesh | null {
+  parent.updateMatrixWorld(true);
+  const invParent = new THREE.Matrix4().copy(parent.matrixWorld).invert();
+  const parts: THREE.BufferGeometry[] = [];
+  const toRemove: THREE.Object3D[] = [];
+
+  for (const node of nodes) {
+    toRemove.push(node);
+    node.traverse((o) => {
+      const m = o as THREE.Mesh;
+      if (!m.isMesh) return;
+      const rel = new THREE.Matrix4().multiplyMatrices(invParent, o.matrixWorld);
+      const g = prepareNormalizedPartGeometry(m, rel, sharedMat.color);
+      if (g) parts.push(g);
+    });
+  }
+
+  if (parts.length === 0) return null;
+  const merged = mergeGeometries(parts, false);
+  for (const p of parts) p.dispose();
+  if (!merged) return null;
+
+  for (const node of toRemove) {
+    node.parent?.remove(node);
+  }
+
+  ownedGeos.push(merged);
+  const mesh = new THREE.Mesh(merged, sharedMat);
+  mesh.name = name;
+  mesh.castShadow = castShadow;
+  mesh.receiveShadow = true;
+  parent.add(mesh);
+  return mesh;
+}
+
+/**
+ * Shared InstancedMesh batcher rendering ALL TriPod articulated legs (upper, lower,
+ * armored knee, glowing hydraulic Knee_Core, foot pad, and 3x animated claws per leg)
+ * across the entire raid in ONLY 6 draw calls total (down from ~285 on Ch3/Ch4 — Gate 8!).
+ */
+export class TriPodLegBatcher {
+  readonly root = new THREE.Group();
+  private readonly maxLegs: number;
+  private allocated = 0;
+
+  private upperInst: THREE.InstancedMesh;
+  private lowerInst: THREE.InstancedMesh;
+  private kneeArmorInst: THREE.InstancedMesh;
+  private kneeCoreInst: THREE.InstancedMesh;
+  private footPadInst: THREE.InstancedMesh;
+  private clawInst: THREE.InstancedMesh;
+
+  private ownedGeos: THREE.BufferGeometry[] = [];
+  private ownedMats: THREE.Material[] = [];
+
+  // Cached local claw mount transforms from tripod_foot_claw.glb
+  readonly clawMountLocalMatrices: THREE.Matrix4[] = [];
+
+  private dirty = false;
+
+  constructor(maxLegs: number, scene: THREE.Scene) {
+    this.maxLegs = Math.max(3, maxLegs);
+    const carapaceMat = assetLoader.getSharedMaterial('pbr_carapace');
+    const darkAlloyMat = assetLoader.getSharedMaterial('pbr_dark_alloy');
+
+    // Dedicated glowing knee-core material supporting per-instance HDR color tinting (amber vs crippled cyan)
+    const kneeCoreMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      fog: true,
+    });
+    this.ownedMats.push(kneeCoreMat);
+
+    const upperGeo = buildMergedTemplateGeometry('tripod_leg_upper', undefined, carapaceMat.color);
+    const lowerGeo = buildMergedTemplateGeometry('tripod_leg_lower', undefined, carapaceMat.color);
+    const kneeArmorGeo = buildMergedTemplateGeometry(
+      'tripod_knee_joint',
+      (o) => !o.name.includes('Knee_Core'),
+      carapaceMat.color
+    );
+    const kneeCoreGeo = buildMergedTemplateGeometry(
+      'tripod_knee_joint',
+      (o) => o.name.includes('Knee_Core')
+    );
+    const footPadGeo = buildMergedTemplateGeometry(
+      'tripod_foot_claw',
+      (o) => o.name.includes('Foot_Pad') || (!o.name.includes('Claw_') && !o.parent?.name.includes('Claw_')),
+      carapaceMat.color
+    );
+
+    // Extract single claw geometry in Claw_0's own local pivot frame + cache all 3 Claw_Mount_0..2 matrices!
+    const footTmpl = assetLoader.getTemplate('tripod_foot_claw');
+    footTmpl.updateMatrixWorld(true);
+    const invFoot = new THREE.Matrix4().copy(footTmpl.matrixWorld).invert();
+    for (let c = 0; c < 3; c++) {
+      const mount = footTmpl.getObjectByName(`Claw_Mount_${c}`) ?? footTmpl.getObjectByName(`Claw_${c}`);
+      if (mount) {
+        this.clawMountLocalMatrices.push(new THREE.Matrix4().multiplyMatrices(invFoot, mount.matrixWorld));
+      } else {
+        const ang = (c * Math.PI * 2) / 3;
+        const m = new THREE.Matrix4().makeRotationY(ang);
+        m.setPosition(Math.sin(ang) * 0.45, 0.14, Math.cos(ang) * 0.45);
+        this.clawMountLocalMatrices.push(m);
+      }
+    }
+
+    const claw0 = footTmpl.getObjectByName('Claw_0');
+    let clawGeo: THREE.BufferGeometry;
+    if (claw0) {
+      const invClaw0 = new THREE.Matrix4().copy(claw0.matrixWorld).invert();
+      const parts: THREE.BufferGeometry[] = [];
+      claw0.traverse((o) => {
+        const m = o as THREE.Mesh;
+        if (!m.isMesh) return;
+        const rel = new THREE.Matrix4().multiplyMatrices(invClaw0, o.matrixWorld);
+        const g = prepareNormalizedPartGeometry(m, rel, darkAlloyMat.color);
+        if (g) parts.push(g);
+      });
+      clawGeo = parts.length > 0 ? (mergeGeometries(parts, false) ?? new THREE.BoxGeometry(0.15, 0.15, 0.5)) : new THREE.BoxGeometry(0.15, 0.15, 0.5);
+      for (const p of parts) p.dispose();
+    } else {
+      clawGeo = new THREE.BoxGeometry(0.16, 0.14, 0.52);
+    }
+
+    this.ownedGeos.push(upperGeo, lowerGeo, kneeArmorGeo, kneeCoreGeo, footPadGeo, clawGeo);
+
+    this.upperInst = new THREE.InstancedMesh(upperGeo, carapaceMat, this.maxLegs);
+    this.lowerInst = new THREE.InstancedMesh(lowerGeo, carapaceMat, this.maxLegs);
+    this.kneeArmorInst = new THREE.InstancedMesh(kneeArmorGeo, carapaceMat, this.maxLegs);
+    this.kneeCoreInst = new THREE.InstancedMesh(kneeCoreGeo, kneeCoreMat, this.maxLegs);
+    this.footPadInst = new THREE.InstancedMesh(footPadGeo, carapaceMat, this.maxLegs);
+    this.clawInst = new THREE.InstancedMesh(clawGeo, darkAlloyMat, this.maxLegs * 3);
+
+    const allInst = [
+      this.upperInst,
+      this.lowerInst,
+      this.kneeArmorInst,
+      this.kneeCoreInst,
+      this.footPadInst,
+      this.clawInst,
+    ];
+    for (const inst of allInst) {
+      inst.frustumCulled = false;
+      inst.castShadow = inst !== this.kneeCoreInst && inst !== this.clawInst;
+      inst.receiveShadow = inst !== this.kneeCoreInst;
+      for (let i = 0; i < inst.count; i++) {
+        inst.setMatrixAt(i, ZERO_MAT);
+      }
+      inst.instanceMatrix.needsUpdate = true;
+      this.root.add(inst);
+    }
+
+    const defaultAmber = new THREE.Color(1.9, 0.95, 0.22);
+    for (let i = 0; i < this.maxLegs; i++) {
+      this.kneeCoreInst.setColorAt(i, defaultAmber);
+    }
+    if (this.kneeCoreInst.instanceColor) this.kneeCoreInst.instanceColor.needsUpdate = true;
+
+    scene.add(this.root);
+  }
+
+  allocateLegSlot(): number {
+    if (this.allocated >= this.maxLegs) return -1;
+    return this.allocated++;
+  }
+
+  updateLeg(
+    slot: number,
+    upperMat: THREE.Matrix4,
+    lowerMat: THREE.Matrix4,
+    kneeMat: THREE.Matrix4,
+    kneeCoreColor: THREE.Color,
+    footMat: THREE.Matrix4,
+    clawMats: readonly [THREE.Matrix4, THREE.Matrix4, THREE.Matrix4]
+  ): void {
+    if (slot < 0 || slot >= this.maxLegs) return;
+    this.upperInst.setMatrixAt(slot, upperMat);
+    this.lowerInst.setMatrixAt(slot, lowerMat);
+    this.kneeArmorInst.setMatrixAt(slot, kneeMat);
+    this.kneeCoreInst.setMatrixAt(slot, kneeMat);
+    this.kneeCoreInst.setColorAt(slot, kneeCoreColor);
+    this.footPadInst.setMatrixAt(slot, footMat);
+    const base = slot * 3;
+    this.clawInst.setMatrixAt(base, clawMats[0]);
+    this.clawInst.setMatrixAt(base + 1, clawMats[1]);
+    this.clawInst.setMatrixAt(base + 2, clawMats[2]);
+    this.dirty = true;
+  }
+
+  commit(): void {
+    if (!this.dirty) return;
+    this.dirty = false;
+    this.upperInst.instanceMatrix.needsUpdate = true;
+    this.lowerInst.instanceMatrix.needsUpdate = true;
+    this.kneeArmorInst.instanceMatrix.needsUpdate = true;
+    this.kneeCoreInst.instanceMatrix.needsUpdate = true;
+    if (this.kneeCoreInst.instanceColor) this.kneeCoreInst.instanceColor.needsUpdate = true;
+    this.footPadInst.instanceMatrix.needsUpdate = true;
+    this.clawInst.instanceMatrix.needsUpdate = true;
+  }
+
+  dispose(scene: THREE.Scene): void {
+    scene.remove(this.root);
+    this.upperInst.dispose();
+    this.lowerInst.dispose();
+    this.kneeArmorInst.dispose();
+    this.kneeCoreInst.dispose();
+    this.footPadInst.dispose();
+    this.clawInst.dispose();
+    for (const g of this.ownedGeos) g.dispose();
+    for (const m of this.ownedMats) m.dispose();
+    this.ownedGeos.length = 0;
+    this.ownedMats.length = 0;
+    this.root.clear();
+  }
+}
 
 export class TriPodAI {
   readonly id: string;
   readonly kind: TriPodKind;
   readonly isBoss: boolean;
+  readonly scaleMult: number;
   readonly root = new THREE.Group();
   readonly bodyGroup = new THREE.Group();
   readonly pos = new THREE.Vector3();
@@ -46,8 +423,19 @@ export class TriPodAI {
   state: TriPodState = 'patrol';
   stateTimer = 0;
   stunTimer = 0;
+  awareness = 0; // 0..100 overall awareness (any human)
+  playerAwareness = 0; // 0..100 specifically against the player (prevents false-positive HUD alerts!)
   alerted = false;
 
+  // Exposed world-space hitbox & weakpoint anchors updated every frame
+  readonly hullWorldPos = new THREE.Vector3();
+  readonly eyeWorldPos = new THREE.Vector3();
+  readonly ventWorldPos = new THREE.Vector3();
+  readonly beamMuzzleWorldPos = new THREE.Vector3();
+  readonly kneeWorldPositions: THREE.Vector3[] = [];
+  ventsOpenAmount = 0; // 0..1 (true open weakpoint when > 0.45)
+
+  // Combat & AI internals
   private route: THREE.Vector3[];
   private routeIdx = 0;
   private investigatePos: THREE.Vector3 | null = null;
@@ -55,22 +443,70 @@ export class TriPodAI {
   private beamCurrentGround = new THREE.Vector3();
   private beamTargetStart = new THREE.Vector3();
   private beamTargetEnd = new THREE.Vector3();
+  private beamChargeDuration = 1.6;
+  private chargeEyeDamageAccum = 0;
+  private shriekDamageAccum = 0;
+  private shriekCooldown = 2.6; // 2.5s+ spawn grace prevents Frame-1 Shriek spam (Blocker #4B)
+  private shriekRingTimer = 0;
+  private stalkerFireCd = 0;
+  private hornCooldown = 2.6; // 2.5s+ spawn grace prevents Frame-1 Horn spam (Blocker #4B)
+  private steamAccum = 0;
 
+  // Shared leg batcher (6 draw calls for ALL TriPod legs across the raid!)
+  private legBatcher: TriPodLegBatcher | null;
   private legs: IKLeg[] = [];
-  private hullHoverY: number;
+  private baseHoverY: number;
+  private hullDip = 0;
+  private hullDipVel = 0;
+  private hullTiltX = 0;
+  private hullTiltZ = 0;
+  private collapseStage: 0 | 1 | 2 | 3 = 0;
+  private collapseTimer = 0;
+  private collapseVelY = 0;
+  private collapseSpinX = 0;
+  private collapseSpinZ = 0;
+  private collapseGrounded = false;
+  private collapseSmokeTimer = 0;
+
+  // Named GLB animated sub-nodes (#17)
+  private scannerRing: THREE.Object3D | null = null;
+  private eyeNode: THREE.Object3D | null = null;
+  private ventCoreNode: THREE.Object3D | null = null;
+  private ventFlapL: THREE.Object3D | null = null;
+  private ventFlapR: THREE.Object3D | null = null;
+  private emitterTurret: THREE.Object3D | null = null;
+  private emitterBarrel: THREE.Object3D | null = null;
+  private beamMuzzleNode: THREE.Object3D | null = null;
+  private stalkerHeadPivot: THREE.Object3D | null = null;
+  private tendrilsMesh: THREE.Object3D | null = null;
+
   private eyeMat: THREE.MeshStandardMaterial | null = null;
   private ventMat: THREE.MeshStandardMaterial | null = null;
   private coneMesh: THREE.Mesh;
-  private beamMesh: THREE.Mesh;
-  private beamLight: THREE.PointLight | null = null;
-  private eyeLight: THREE.PointLight | null = null;
-  private stalkerFireCd = 0;
-  private hornCooldown = 0;
+  private coneGeo: THREE.BufferGeometry;
+  private coneMat: THREE.ShaderMaterial;
+  private ownedMaterials: THREE.Material[] = [];
+  private ownedGeometries: THREE.BufferGeometry[] = [];
 
-  // Hitboxes / Weak point offsets in world space updated each frame
-  readonly hullWorldPos = new THREE.Vector3();
-  readonly eyeWorldPos = new THREE.Vector3();
-  readonly ventWorldPos = new THREE.Vector3();
+  // Scratch vectors & matrices (zero per-frame heap allocations in IK leg loop!)
+  private readonly _v0 = new THREE.Vector3();
+  private readonly _v1 = new THREE.Vector3();
+  private readonly _v2 = new THREE.Vector3();
+  private readonly _v3 = new THREE.Vector3();
+  private readonly _vScale = new THREE.Vector3();
+  private readonly _q0 = new THREE.Quaternion();
+  private readonly _qClaw = new THREE.Quaternion();
+  private readonly _mUpper = new THREE.Matrix4();
+  private readonly _mLower = new THREE.Matrix4();
+  private readonly _mKnee = new THREE.Matrix4();
+  private readonly _mFoot = new THREE.Matrix4();
+  private readonly _mClawRot = new THREE.Matrix4();
+  private readonly _mClaws: [THREE.Matrix4, THREE.Matrix4, THREE.Matrix4] = [
+    new THREE.Matrix4(),
+    new THREE.Matrix4(),
+    new THREE.Matrix4(),
+  ];
+  private readonly _cKnee = new THREE.Color();
 
   constructor(
     id: string,
@@ -78,54 +514,85 @@ export class TriPodAI {
     route: THREE.Vector3[],
     scene: THREE.Scene,
     blackoutMode: boolean,
-    isBoss = false
+    isBoss = false,
+    getHeightAt?: (x: number, z: number) => number,
+    legBatcher: TriPodLegBatcher | null = null
   ) {
     this.id = id;
     this.kind = kind;
     this.isBoss = isBoss;
+    this.scaleMult = isBoss ? 1.18 : 1.0;
+    this.legBatcher = legBatcher;
     this.route = route.map((v) => v.clone());
     this.pos.copy(route[0]);
+    if (getHeightAt) {
+      this.pos.y = getHeightAt(this.pos.x, this.pos.z);
+    }
 
-    const hpMult = blackoutMode ? 1.35 : 1.0;
+    const hpMult = blackoutMode ? 1.32 : 1.0;
     if (kind === 'harvester') {
-      this.maxHp = Math.round((isBoss ? 2200 : 1200) * hpMult);
-      this.hullHoverY = isBoss ? 29.0 : 25.5;
+      this.maxHp = Math.round((isBoss ? 2250 : 1250) * hpMult);
+      this.baseHoverY = isBoss ? 28.5 : 24.8;
     } else {
-      this.maxHp = Math.round(240 * hpMult);
-      this.hullHoverY = 5.4;
+      this.maxHp = Math.round(250 * hpMult);
+      this.baseHoverY = 5.2;
     }
     this.hp = this.maxHp;
 
+    // Clone body using SHARED materials first, then selectively clone ONLY dynamic emissive materials (Eye_Core, Vent_Core)
+    // and collapse static multi-primitive submeshes into lean 1-draw-call shells (Blocker #1B + #2C!)
     const bodyModel = assetLoader.cloneModel(
       kind === 'harvester' ? 'tripod_harvester_body' : 'tripod_stalker_body',
-      true
+      false
     );
-    if (isBoss) bodyModel.scale.setScalar(1.18);
+    if (this.scaleMult !== 1.0) {
+      bodyModel.scale.setScalar(this.scaleMult);
+    }
     this.bodyGroup.add(bodyModel);
-    this.bodyGroup.position.set(this.pos.x, this.hullHoverY, this.pos.z);
+    this.bodyGroup.position.set(this.pos.x, this.pos.y + this.baseHoverY, this.pos.z);
     this.root.add(this.bodyGroup);
 
+    this.optimizeBodyDrawCalls(bodyModel);
+
+    // Clone ONLY Eye_Core & Vent_Core/WeakPoint_Core materials so per-TriPod color state stays isolated with 0 leaks
     bodyModel.traverse((o) => {
-      if ((o as THREE.Mesh).isMesh) {
-        const mesh = o as THREE.Mesh;
-        if (mesh.name.includes('Eye_Core')) {
-          this.eyeMat = mesh.material as THREE.MeshStandardMaterial;
-        } else if (mesh.name.includes('Vent_Core') || mesh.name.includes('WeakPoint_Core')) {
-          this.ventMat = mesh.material as THREE.MeshStandardMaterial;
+      const mesh = o as THREE.Mesh;
+      if (mesh.isMesh) {
+        if (o.name.includes('Eye_Core')) {
+          this.eyeNode = o;
+          const srcMat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+          const cloned = (srcMat as THREE.MeshStandardMaterial).clone();
+          mesh.material = cloned;
+          this.eyeMat = cloned;
+          this.ownedMaterials.push(cloned);
+        } else if (o.name.includes('Vent_Core') || o.name.includes('WeakPoint_Core')) {
+          this.ventCoreNode = o;
+          const srcMat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+          const cloned = (srcMat as THREE.MeshStandardMaterial).clone();
+          mesh.material = cloned;
+          this.ventMat = cloned;
+          this.ownedMaterials.push(cloned);
         }
       }
+      if (o.name === 'Scanner_Ring') this.scannerRing = o;
+      else if (o.name === 'Vent_Flap_L') this.ventFlapL = o;
+      else if (o.name === 'Vent_Flap_R') this.ventFlapR = o;
+      else if (o.name === 'Emitter_Turret') this.emitterTurret = o;
+      else if (o.name === 'Emitter_Barrel') this.emitterBarrel = o;
+      else if (o.name === 'Beam_Muzzle') this.beamMuzzleNode = o;
+      else if (o.name === 'Stalker_Head_Pivot') this.stalkerHeadPivot = o;
     });
 
-    // Eye point light & Volumetric Fresnel Searchlight Cone (smooth edge + length falloff)
-    const coneLen = kind === 'harvester' ? 36 : 16;
-    const coneRad = kind === 'harvester' ? 5.8 : 2.4;
-    const coneGeo = new THREE.ConeGeometry(coneRad, coneLen, 24, 1, true);
-    coneGeo.translate(0, -coneLen * 0.5, 0);
-    coneGeo.rotateX(-Math.PI * 0.24);
-    const coneShader = new THREE.ShaderMaterial({
+    // Volumetric Fresnel Searchlight Cone (ZERO new THREE.PointLight() — Gate 8 <= 6 PointLights!)
+    const coneLen = kind === 'harvester' ? 42 * this.scaleMult : 19;
+    const coneRad = kind === 'harvester' ? 11.5 * this.scaleMult : 4.2;
+    this.coneGeo = new THREE.ConeGeometry(coneRad, coneLen, 20, 1, true);
+    this.coneGeo.translate(0, -coneLen * 0.5, 0);
+    this.coneGeo.rotateX(-Math.PI * 0.28);
+    this.coneMat = new THREE.ShaderMaterial({
       uniforms: {
         uColor: { value: new THREE.Color(0xffaa3b) },
-        uOpacity: { value: 0.34 },
+        uOpacity: { value: 0.30 },
       },
       vertexShader: `
         varying vec2 vUv;
@@ -148,7 +615,7 @@ export class TriPodAI {
         void main() {
           vec3 n = normalize(vNormalView);
           vec3 v = normalize(vViewPos);
-          float fresnel = pow(abs(dot(n, v)), 1.75);
+          float fresnel = pow(abs(dot(n, v)), 1.65);
           float along = smoothstep(0.0, 0.72, vUv.y) * (1.0 - smoothstep(0.88, 1.0, vUv.y));
           float alpha = fresnel * along * uOpacity;
           gl_FragColor = vec4(uColor, alpha);
@@ -159,122 +626,398 @@ export class TriPodAI {
       depthWrite: false,
       blending: THREE.AdditiveBlending,
     });
-    this.coneMesh = new THREE.Mesh(coneGeo, coneShader);
-    this.coneMesh.position.set(0, -0.4, kind === 'harvester' ? 4.8 : 1.6);
-    this.bodyGroup.add(this.coneMesh);
-
-    if (kind === 'harvester') {
-      this.eyeLight = new THREE.PointLight(0xff9b38, 36, 78);
-      this.eyeLight.position.set(0, -0.8, 5.2);
-      this.bodyGroup.add(this.eyeLight);
+    this.coneMesh = new THREE.Mesh(this.coneGeo, this.coneMat);
+    if (this.stalkerHeadPivot) {
+      this.coneMesh.position.set(0, -0.05, 0.95);
+      this.stalkerHeadPivot.add(this.coneMesh);
+    } else {
+      this.coneMesh.position.set(0, -0.6 * this.scaleMult, 4.9 * this.scaleMult);
+      this.bodyGroup.add(this.coneMesh);
     }
 
-    // Thermal Heat-Ray Beam mesh
-    const beamGeo = new THREE.CylinderGeometry(0.28, 0.62, 1.0, 10);
-    beamGeo.rotateX(Math.PI / 2);
-    this.beamMesh = new THREE.Mesh(
-      beamGeo,
-      new THREE.MeshBasicMaterial({ color: 0xffc66e, transparent: true, opacity: 0.96 })
-    );
-    this.beamMesh.visible = false;
-    this.root.add(this.beamMesh);
-
-    if (kind === 'harvester') {
-      this.beamLight = new THREE.PointLight(0xff6b21, 0, 28);
-      this.root.add(this.beamLight);
-    }
-
-    // 3 Analytical 2-Bone IK Legs
-    const legUpper = kind === 'harvester' ? 16.5 : 3.6;
-    const legLower = kind === 'harvester' ? 17.5 : 3.9;
-    const restDist = kind === 'harvester' ? 10.5 : 2.9;
-    const hipRad = kind === 'harvester' ? 3.2 : 0.72;
-    const legThick = kind === 'harvester' ? 1.85 : 0.45;
+    // Allocate 3 Instanced Articulated IK Legs from shared TriPodLegBatcher
+    const legUpper = (kind === 'harvester' ? 16.4 : 3.5) * this.scaleMult;
+    const legLower = (kind === 'harvester' ? 17.4 : 3.8) * this.scaleMult;
+    const restDist = (kind === 'harvester' ? 10.8 : 2.95) * this.scaleMult;
+    const hipRad = (kind === 'harvester' ? 3.3 : 0.95) * this.scaleMult;
+    const legThick = (kind === 'harvester' ? 2.1 : 0.56) * this.scaleMult;
+    const kneeScale = (kind === 'harvester' ? 1.75 : 0.48) * this.scaleMult;
+    const footScale = (kind === 'harvester' ? 1.55 : 0.44) * this.scaleMult;
 
     for (let i = 0; i < 3; i++) {
       const ang = (i * Math.PI * 2) / 3 + Math.PI / 6;
-      const upperMesh = assetLoader.cloneModel('tripod_leg_segment');
-      const lowerMesh = assetLoader.cloneModel('tripod_leg_segment');
-      upperMesh.scale.set(legThick, legUpper, legThick);
-      lowerMesh.scale.set(legThick * 0.85, legLower, legThick * 0.85);
-      this.root.add(upperMesh);
-      this.root.add(lowerMesh);
+      const hipSocket = bodyModel.getObjectByName(`Hip_Socket_${i}`) ?? null;
+      const batchSlot = this.legBatcher ? this.legBatcher.allocateLegSlot() : -1;
 
-      const footWorld = new THREE.Vector3(
-        this.pos.x + Math.cos(ang) * restDist,
-        0,
-        this.pos.z + Math.sin(ang) * restDist
-      );
+      const fx = this.pos.x + Math.cos(ang) * restDist;
+      const fz = this.pos.z + Math.sin(ang) * restDist;
+      const fy = getHeightAt ? getHeightAt(fx, fz) : this.pos.y;
+      const footWorld = new THREE.Vector3(fx, fy, fz);
+      const kneeWorldPos = new THREE.Vector3(fx, fy + legLower * 0.8, fz);
+      this.kneeWorldPositions.push(kneeWorldPos);
+
       this.legs.push({
-        hipLocal: new THREE.Vector3(Math.cos(ang) * hipRad, -1.2, Math.sin(ang) * hipRad),
+        index: i,
+        batchSlot,
+        hipSocket,
+        hipFallbackLocal: new THREE.Vector3(
+          Math.cos(ang) * hipRad,
+          (kind === 'harvester' ? -1.3 : -0.35) * this.scaleMult,
+          Math.sin(ang) * hipRad
+        ),
         restLocal: new THREE.Vector3(Math.cos(ang) * restDist, 0, Math.sin(ang) * restDist),
         footPos: footWorld.clone(),
         startFoot: footWorld.clone(),
         targetFoot: footWorld.clone(),
+        kneeWorldPos,
         stepping: false,
         stepProgress: 0,
-        upperMesh,
-        lowerMesh,
+        kneeDamageAccum: 0,
+        crippleTimer: 0,
         upperLen: legUpper,
         lowerLen: legLower,
+        legThick,
+        kneeScale,
+        footScale,
+        buckled: false,
       });
     }
 
-    this.updateIKLegs(0.016, 0, () => {});
+    this.bodyGroup.updateMatrixWorld(true);
+    this.updateWorldMarkers();
+    this.updateIKLegs(0.016, 0, getHeightAt ?? (() => 0), () => {});
     scene.add(this.root);
   }
 
-  private setConeVisual(hexColor: number, opacity: number): void {
-    const shader = this.coneMesh.material as THREE.ShaderMaterial;
-    if (shader.uniforms?.uColor) {
-      shader.uniforms.uColor.value.setHex(hexColor);
-      shader.uniforms.uOpacity.value = opacity;
+  /**
+   * Collapses multi-primitive static body parts into lean 1-draw-call merged meshes while
+   * keeping all animated sub-nodes (`Scanner_Ring`, `Eye_Core`, `Emitter_Turret`, `Vent_Flap_L/R`,
+   * `Vent_Core`/`WeakPoint_Core`, `Stalker_Head_Pivot`, `Hip_Socket_0..2`) fully intact!
+   */
+  private optimizeBodyDrawCalls(bodyModel: THREE.Group): void {
+    const carapaceMat = assetLoader.getSharedMaterial('pbr_carapace');
+    const darkAlloyMat = assetLoader.getSharedMaterial('pbr_dark_alloy');
+
+    if (this.kind === 'harvester') {
+      // 1. Merge Harvester_Carapace + Harvester_Frame into 1 single hull mesh (3 -> 1 call)
+      const staticHull: THREE.Object3D[] = [];
+      const hCap = bodyModel.getObjectByName('Harvester_Carapace');
+      const hFrm = bodyModel.getObjectByName('Harvester_Frame');
+      if (hCap) staticHull.push(hCap);
+      if (hFrm) staticHull.push(hFrm);
+      if (staticHull.length > 0) {
+        collapseNodesToMergedMesh(bodyModel, staticHull, carapaceMat, 'Harvester_Shell_Merged', this.ownedGeometries, true);
+      }
+
+      // 2. Merge Tendril_0..3 into 1 single swaying underbelly tendril cluster (4 -> 1 call)
+      const tendrils: THREE.Object3D[] = [];
+      for (let t = 0; t < 4; t++) {
+        const tn = bodyModel.getObjectByName(`Tendril_${t}`);
+        if (tn) tendrils.push(tn);
+      }
+      if (tendrils.length > 0) {
+        this.tendrilsMesh = collapseNodesToMergedMesh(
+          bodyModel,
+          tendrils,
+          darkAlloyMat,
+          'Harvester_Tendrils_Merged',
+          this.ownedGeometries,
+          false
+        );
+      }
+
+      // 3. Merge multi-primitive Vent_Flap_L & Vent_Flap_R in-place (preserving exact hinge pivot!)
+      for (const flapName of ['Vent_Flap_L', 'Vent_Flap_R']) {
+        const flap = bodyModel.getObjectByName(flapName);
+        if (flap && flap.children.length > 1) {
+          collapseNodesToMergedMesh(flap, [...flap.children], carapaceMat, `${flapName}_Merged`, this.ownedGeometries, false);
+        }
+      }
+
+      // 4. Merge multi-primitive Emitter_Barrel children while preserving Beam_Muzzle Empty!
+      const barrel = bodyModel.getObjectByName('Emitter_Barrel');
+      if (barrel) {
+        const meshKids = barrel.children.filter((c) => c.name !== 'Beam_Muzzle');
+        if (meshKids.length > 1) {
+          collapseNodesToMergedMesh(barrel, meshKids, darkAlloyMat, 'Emitter_Barrel_Merged', this.ownedGeometries, false);
+        }
+      }
+    } else {
+      // Stalker: merge Carapace + Frame into 1 mesh (2 -> 1 call)
+      const staticHull: THREE.Object3D[] = [];
+      const sCap = bodyModel.getObjectByName('Stalker_Carapace');
+      const sFrm = bodyModel.getObjectByName('Stalker_Frame');
+      if (sCap) staticHull.push(sCap);
+      if (sFrm) staticHull.push(sFrm);
+      if (staticHull.length > 0) {
+        collapseNodesToMergedMesh(bodyModel, staticHull, carapaceMat, 'Stalker_Shell_Merged', this.ownedGeometries, true);
+      }
+
+      // Stalker_Head_Pivot: merge Stalker_Head_Mesh + Barrel_L + Barrel_R into 1 mesh (6 -> 1 call!)
+      const headPivot = bodyModel.getObjectByName('Stalker_Head_Pivot');
+      if (headPivot) {
+        const headStatic: THREE.Object3D[] = [];
+        for (const n of ['Stalker_Head_Mesh', 'Barrel_L', 'Barrel_R']) {
+          const obj = headPivot.getObjectByName(n);
+          if (obj) headStatic.push(obj);
+        }
+        if (headStatic.length > 0) {
+          collapseNodesToMergedMesh(headPivot, headStatic, carapaceMat, 'Stalker_Head_Merged', this.ownedGeometries, true);
+        }
+      }
     }
   }
 
-  alertToNoise(noisePos: THREE.Vector3, radius: number): void {
+  /** Overall TriPod awareness (0..1) across any target. */
+  getAlertLevel(): number {
+    if (!this.alive) return 0;
+    if (this.state === 'charging' || this.state === 'firing' || this.state === 'shrieking') return 1;
+    return clamp(this.awareness / 100, 0, 1);
+  }
+
+  /** Player-scoped alert level (0..1) so Rival-vs-TriPod skirmishes across the map never trigger false red HUD banners (Blocker #4B!). */
+  getPlayerAlertLevel(playerPos: THREE.Vector3): number {
+    if (!this.alive) return 0;
+    if (this.isBeamLockingPlayer(playerPos)) return 1.0;
+    if (this.state === 'shrieking' && this.lockTarget?.faction === 'player') return 1.0;
+    return clamp(this.playerAwareness / 100, 0, 1);
+  }
+
+  isBeamLocking(): boolean {
+    return this.alive && this.kind === 'harvester' && (this.state === 'charging' || this.state === 'firing');
+  }
+
+  /** True ONLY when Harvester Heat-Ray targets the player OR sweeps within 26m of player (Blocker #4B!). */
+  isBeamLockingPlayer(playerPos: THREE.Vector3): boolean {
+    if (!this.isBeamLocking()) return false;
+    if (this.lockTarget?.faction === 'player') return true;
+    const dEnd = Math.hypot(this.beamTargetEnd.x - playerPos.x, this.beamTargetEnd.z - playerPos.z);
+    const dCur = Math.hypot(this.beamCurrentGround.x - playerPos.x, this.beamCurrentGround.z - playerPos.z);
+    return dEnd < 26 || dCur < 26;
+  }
+
+  getWeakpointRadii(): { eye: number; vent: number; knee: number; hull: number } {
+    if (this.kind === 'harvester') {
+      return {
+        eye: 2.35 * this.scaleMult,
+        vent: (this.ventsOpenAmount > 0.35 ? 3.2 : 2.3) * this.scaleMult,
+        knee: 1.95 * this.scaleMult,
+        hull: 5.5 * this.scaleMult,
+      };
+    }
+    return {
+      eye: 0.92,
+      vent: 1.05,
+      knee: 0.55,
+      hull: 1.7,
+    };
+  }
+
+  private setConeVisual(hexColor: number, opacity: number): void {
+    this.coneMat.uniforms.uColor.value.setHex(hexColor);
+    this.coneMat.uniforms.uOpacity.value = opacity;
+  }
+
+  alertToNoise(noisePos: THREE.Vector3, radius: number, boostAwareness = 28, fromPlayer = false): void {
     if (!this.alive || this.state === 'stunned' || this.state === 'firing') return;
-    if (this.pos.distanceTo(noisePos) <= radius + (this.kind === 'harvester' ? 28 : 16)) {
+    const extra = this.kind === 'harvester' ? 24 : 16;
+    const dist = Math.hypot(this.pos.x - noisePos.x, this.pos.z - noisePos.z);
+    if (dist <= radius + extra) {
       this.investigatePos = noisePos.clone();
-      if (this.state === 'patrol') {
-        this.state = 'investigate';
-        this.stateTimer = 8.0;
+      const prox = 1 - clamp(dist / Math.max(1, radius + extra), 0, 1);
+      const gain = boostAwareness * (0.45 + 0.55 * prox);
+      this.awareness = clamp(this.awareness + gain, 0, 96);
+      if (fromPlayer) {
+        this.playerAwareness = clamp(this.playerAwareness + gain, 0, 96);
       }
+      if (this.state === 'patrol' && this.awareness >= 32) {
+        this.state = 'investigate';
+        this.stateTimer = 9.0;
+      }
+    }
+  }
+
+  /** Called when a Stalker-Probe completes its 2.2s Telemetry Shriek! */
+  receiveTelemetryRelay(targetPos: THREE.Vector3, target: HumanTarget | null): void {
+    if (!this.alive || this.kind !== 'harvester' || this.state === 'stunned') return;
+    this.investigatePos = targetPos.clone();
+    this.awareness = Math.max(this.awareness, 85);
+    if (target?.faction === 'player') {
+      this.playerAwareness = Math.max(this.playerAwareness, 85);
+    }
+    if (
+      target &&
+      target.alive &&
+      this.pos.distanceTo(targetPos) < 58 &&
+      this.state !== 'firing' &&
+      this.state !== 'charging'
+    ) {
+      this.lockTarget = target;
+      this.state = 'charging';
+      this.stateTimer = this.beamChargeDuration;
+      this.chargeEyeDamageAccum = 0;
+    } else if (this.state === 'patrol') {
+      this.state = 'investigate';
+      this.stateTimer = 14.0;
     }
   }
 
   applyEmpStun(center: THREE.Vector3, radius: number): boolean {
     if (!this.alive) return false;
     const d = Math.hypot(this.pos.x - center.x, this.pos.z - center.z);
-    if (d <= radius + (this.kind === 'harvester' ? 8 : 3)) {
+    if (d <= radius + (this.kind === 'harvester' ? 8.5 : 3.2)) {
       this.stunTimer = 8.0;
       this.state = 'stunned';
-      this.beamMesh.visible = false;
-      if (this.beamLight) this.beamLight.intensity = 0;
+      this.awareness = Math.max(0, this.awareness - 35);
+      this.playerAwareness = Math.max(0, this.playerAwareness - 35);
+      this.chargeEyeDamageAccum = 0;
+      this.shriekDamageAccum = 0;
       return true;
     }
     return false;
   }
 
-  applyHitDamage(hitPoint: THREE.Vector3, rawDmg: number, armorPen: number): { dmg: number; isCrit: boolean } {
-    if (!this.alive) return { dmg: 0, isCrit: false };
-    const eyeDist = hitPoint.distanceTo(this.eyeWorldPos);
-    const ventDist = hitPoint.distanceTo(this.ventWorldPos);
-    const critThresh = this.kind === 'harvester' ? 3.2 : 1.25;
-    const isCrit = eyeDist < critThresh || ventDist < critThresh || (this.state === 'venting' && hitPoint.y > this.hullHoverY - 2);
+  applyHitDamage(
+    hitPoint: THREE.Vector3,
+    rawDmg: number,
+    armorPen: number,
+    explicitWeakpoint?: TriPodWeakpointKind,
+    kneeIndex = -1,
+    fromPlayer = true
+  ): TriPodHitResult {
+    if (!this.alive) {
+      return {
+        dmg: 0,
+        isCrit: false,
+        weakpoint: 'hull',
+        interruptedBeam: false,
+        interruptedShriek: false,
+        crippledKnee: false,
+      };
+    }
 
-    const armorMult = isCrit ? (this.state === 'venting' ? 3.4 : 2.6) : 0.35 + armorPen * 0.65;
-    const finalDmg = rawDmg * armorMult;
+    const radii = this.getWeakpointRadii();
+    let wp: TriPodWeakpointKind = explicitWeakpoint ?? 'hull';
+    let hitKneeIdx = kneeIndex;
+
+    if (!explicitWeakpoint) {
+      const eyeDist = hitPoint.distanceTo(this.eyeWorldPos);
+      const ventDist = hitPoint.distanceTo(this.ventWorldPos);
+      if (eyeDist < radii.eye * 1.15) {
+        wp = 'eye';
+      } else if (ventDist < radii.vent * 1.15) {
+        wp = 'vent';
+      } else {
+        for (let i = 0; i < this.legs.length; i++) {
+          if (hitPoint.distanceTo(this.legs[i].kneeWorldPos) < radii.knee * 1.15) {
+            wp = 'knee';
+            hitKneeIdx = i;
+            break;
+          }
+        }
+      }
+    }
+
+    let mult = 0.35 + armorPen * 0.65;
+    let isCrit = false;
+
+    if (wp === 'eye') {
+      mult = 2.0;
+      isCrit = true;
+    } else if (wp === 'vent') {
+      if (this.kind === 'stalker') {
+        mult = 2.5;
+        isCrit = true;
+      } else if (this.state === 'venting' || this.ventsOpenAmount > 0.45) {
+        mult = this.state === 'venting' ? 3.2 : 2.5;
+        isCrit = true;
+      } else {
+        mult = 1.45;
+        isCrit = true;
+      }
+    } else if (wp === 'knee') {
+      mult = 1.6;
+      isCrit = true;
+    } else if (this.isBoss && this.state !== 'venting' && this.state !== 'stunned') {
+      mult = 0.25 + armorPen * 0.2;
+    }
+
+    const finalDmg = rawDmg * mult;
     this.hp = Math.max(0, this.hp - finalDmg);
+    this.awareness = Math.min(100, this.awareness + 26);
+    if (fromPlayer) {
+      this.playerAwareness = Math.min(100, this.playerAwareness + 32);
+    }
+
+    let interruptedBeam = false;
+    let interruptedShriek = false;
+    let crippledKnee = false;
+
+    if (this.kind === 'harvester' && this.state === 'charging' && wp === 'eye') {
+      this.chargeEyeDamageAccum += finalDmg;
+      if (this.chargeEyeDamageAccum >= 110) {
+        interruptedBeam = true;
+        this.chargeEyeDamageAccum = 0;
+        this.state = 'venting';
+        this.stateTimer = 3.6;
+        this.hullDipVel -= 5.2;
+      }
+    }
+
+    if (this.kind === 'stalker' && this.state === 'shrieking') {
+      this.shriekDamageAccum += finalDmg;
+      if (wp === 'eye' || wp === 'vent' || this.shriekDamageAccum >= 32) {
+        interruptedShriek = true;
+        this.shriekDamageAccum = 0;
+        this.stunTimer = 3.0;
+        this.state = 'stunned';
+        this.shriekCooldown = 14.0;
+      }
+    }
+
+    if (wp === 'knee' && hitKneeIdx >= 0 && hitKneeIdx < this.legs.length) {
+      const leg = this.legs[hitKneeIdx];
+      leg.kneeDamageAccum += finalDmg;
+      const thresh = this.kind === 'harvester' ? 85 : 42;
+      if (leg.kneeDamageAccum >= thresh && leg.crippleTimer <= 0) {
+        leg.kneeDamageAccum = 0;
+        leg.crippleTimer = 7.0;
+        crippledKnee = true;
+        this.hullDipVel -= this.kind === 'harvester' ? 6.5 : 2.8;
+      }
+    }
 
     if (this.hp <= 0) {
-      this.alive = false;
-      this.beamMesh.visible = false;
-      if (this.beamLight) this.beamLight.intensity = 0;
-      this.coneMesh.visible = false;
-      if (this.eyeLight) this.eyeLight.intensity = 0;
+      this.beginCollapse();
     }
-    return { dmg: finalDmg, isCrit };
+
+    return {
+      dmg: finalDmg,
+      isCrit,
+      weakpoint: wp,
+      interruptedBeam,
+      interruptedShriek,
+      crippledKnee,
+    };
+  }
+
+  private beginCollapse(): void {
+    this.alive = false;
+    this.hp = 0;
+    this.coneMesh.visible = false;
+    this.collapseStage = 1;
+    this.collapseTimer = 0;
+    this.collapseVelY = this.kind === 'harvester' ? 2.5 : 1.2;
+    this.collapseSpinX = (Math.random() > 0.5 ? 1 : -1) * (this.kind === 'harvester' ? 0.36 : 0.72);
+    this.collapseSpinZ = (Math.random() > 0.5 ? 1 : -1) * (this.kind === 'harvester' ? 0.52 : 0.95);
+    this.collapseGrounded = false;
+  }
+
+  private isAnyKneeCrippled(): boolean {
+    for (let i = 0; i < this.legs.length; i++) {
+      if (this.legs[i].crippleTimer > 0) return true;
+    }
+    return false;
   }
 
   update(
@@ -283,305 +1026,611 @@ export class TriPodAI {
     targets: HumanTarget[],
     flares: ActiveFlare[],
     colliders: WorldCollider[],
+    mapHalfSize: number,
+    getHeightAt: (x: number, z: number) => number,
     blackoutMode: boolean,
+    combatVfx: CombatVFX,
     callbacks: {
       onStep: (pos: THREE.Vector3, isHarvester: boolean) => void;
-      onHorn: (pos: THREE.Vector3) => void;
-      onBeamStart: (pos: THREE.Vector3) => void;
+      onHorn: (pos: THREE.Vector3, targetsPlayer: boolean) => void;
+      onBeamStart: (pos: THREE.Vector3, targetsPlayer: boolean) => void;
+      onShriekStart: (pos: THREE.Vector3, targetsPlayer: boolean) => void;
+      onTelemetryRelay: (targetPos: THREE.Vector3, target: HumanTarget | null, targetsPlayer: boolean) => void;
       onStalkerBolt: (from: THREE.Vector3, to: THREE.Vector3, target: HumanTarget) => void;
-      fx: WeatherFX;
+      onCollapseImpact?: (pos: THREE.Vector3, isHarvester: boolean) => void;
     }
   ): void {
     if (!this.alive) {
-      // Dramatic collapse animation on destruction
-      if (this.bodyGroup.position.y > 2.2) {
-        this.bodyGroup.position.y = Math.max(2.0, this.bodyGroup.position.y - dt * 16);
-        this.bodyGroup.rotation.z += dt * 0.7;
-        this.bodyGroup.rotation.x += dt * 0.4;
-        this.updateIKLegs(dt, timeSec, () => {});
-      }
+      this.updateCollapse(dt, timeSec, getHeightAt, combatVfx, callbacks.onCollapseImpact);
       return;
     }
 
     this.hornCooldown = Math.max(0, this.hornCooldown - dt);
     this.stalkerFireCd = Math.max(0, this.stalkerFireCd - dt);
+    this.shriekCooldown = Math.max(0, this.shriekCooldown - dt);
 
-    // 1. Check EMP stun
+    // Tick crippled knees & vent hydraulic steam
+    let crippledLegIdx = -1;
+    for (let i = 0; i < this.legs.length; i++) {
+      const leg = this.legs[i];
+      if (leg.crippleTimer > 0) {
+        leg.crippleTimer = Math.max(0, leg.crippleTimer - dt);
+        crippledLegIdx = i;
+      }
+    }
+
+    if (crippledLegIdx >= 0) {
+      this.steamAccum += dt;
+      if (this.steamAccum >= 0.16) {
+        this.steamAccum = 0;
+        this._v0.set(Math.random() - 0.5, 0.8, Math.random() - 0.5).normalize();
+        combatVfx.spawnVentSteam(this.legs[crippledLegIdx].kneeWorldPos, this._v0);
+      }
+    }
+
+    // 1. EMP / Interrupt Stun
     if (this.stunTimer > 0) {
       this.stunTimer -= dt;
       this.state = 'stunned';
-      this.setConeVisual(0x46d8ff, 0.22 + Math.sin(timeSec * 36) * 0.12);
-      this.eyeLight?.color.setHex(0x46d8ff);
-      if (this.eyeMat) this.eyeMat.emissive.setHex(0x46d8ff);
-      this.bodyGroup.position.y = this.hullHoverY + Math.sin(timeSec * 32) * 0.16;
+      this.alerted = false;
+      this.awareness = Math.max(0, this.awareness - dt * 28);
+      this.playerAwareness = Math.max(0, this.playerAwareness - dt * 28);
+      this.setConeVisual(0x46d8ff, 0.2 + Math.sin(timeSec * 36) * 0.1);
+      if (this.eyeMat) {
+        this.eyeMat.emissive.setHex(0x46d8ff);
+        this.eyeMat.emissiveIntensity = 3.5 + Math.sin(timeSec * 32) * 1.5;
+      }
+      if (this.scannerRing) {
+        this.scannerRing.rotation.z += Math.sin(timeSec * 42) * dt * 8;
+      }
+      this.animateVentFlaps(dt, 0.72);
+      const groundY = getHeightAt(this.pos.x, this.pos.z);
+      this.bodyGroup.position.set(
+        this.pos.x,
+        groundY + this.baseHoverY - 0.8 + Math.sin(timeSec * 32) * 0.16,
+        this.pos.z
+      );
+      this.bodyGroup.updateMatrixWorld(true);
+      this.updateWorldMarkers();
+      this.updateIKLegs(dt, timeSec, getHeightAt, () => {});
       if (this.stunTimer <= 0) {
         this.state = 'patrol';
       }
-      this.updateWorldMarkers();
       return;
     }
 
-    // 2. Active Flares pull attention first!
+    // 2. Active Flares
     let activeFlare: ActiveFlare | null = null;
-    for (const f of flares) {
-      if (this.pos.distanceTo(f.pos) < 62) {
+    for (let i = 0; i < flares.length; i++) {
+      const f = flares[i];
+      if (Math.hypot(this.pos.x - f.pos.x, this.pos.z - f.pos.z) < 64) {
         activeFlare = f;
         break;
       }
     }
 
-    // 3. Scan for visible/audible Human targets (crouching cuts visual lock range sharply!)
-    const baseDetect = this.kind === 'harvester' ? 48 : 34;
+    // 3. Progressive Awareness Detection (0..100) with separate playerAwareness tracking (Blocker #4B!)
+    const baseDetect = this.kind === 'harvester' ? 54 : 38;
+    const fwdX = Math.sin(this.yaw);
+    const fwdZ = Math.cos(this.yaw);
     let bestTarget: HumanTarget | null = null;
     let bestScore = -1;
+    let maxBuildRate = 0;
+    let playerBuildRate = 0;
+    let flareOverriddenByGunfire = false;
 
-    if (!activeFlare) {
-      for (const t of targets) {
-        if (!t.alive) continue;
-        const dist = Math.hypot(t.pos.x - this.pos.x, t.pos.z - this.pos.z);
-        const isCrouched = t.eyeHeight < 1.1;
-        const visRange = isCrouched ? baseDetect * 0.56 : baseDetect;
-        if (dist > Math.max(visRange, t.noiseLevel * 0.75)) continue;
+    for (let i = 0; i < targets.length; i++) {
+      const t = targets[i];
+      if (!t.alive) continue;
+      const dx = t.pos.x - this.pos.x;
+      const dz = t.pos.z - this.pos.z;
+      const dist = Math.hypot(dx, dz);
+      const visRange = t.isCrouching ? baseDetect * 0.68 : baseDetect;
+      const maxListen = Math.max(visRange, t.noiseLevel * 0.9);
+      if (dist > maxListen) continue;
 
-        const eyePos = new THREE.Vector3(this.pos.x, this.hullHoverY - 0.8, this.pos.z);
-        const tgtPoint = new THREE.Vector3(t.pos.x, t.eyeHeight, t.pos.z);
-        const los = hasLineOfSight(eyePos, tgtPoint, colliders);
-        if (!los) continue;
+      const eyeOrigin = this._v0.set(this.pos.x, this.bodyGroup.position.y - 0.5, this.pos.z);
+      const tgtEye = this._v1.set(t.pos.x, t.pos.y + t.eyeHeight, t.pos.z);
+      const los = hasLineOfSight(eyeOrigin, tgtEye, colliders, getHeightAt);
 
-        const toTgt = new THREE.Vector3(t.pos.x - this.pos.x, 0, t.pos.z - this.pos.z).normalize();
-        const fwd = new THREE.Vector3(Math.sin(this.yaw), 0, Math.cos(this.yaw));
-        const dot = fwd.dot(toTgt);
-        const inCone = dot > 0.48 && dist <= visRange;
-        const heard = dist < t.noiseLevel * 0.65;
+      const invDist = dist > 0.01 ? 1 / dist : 0;
+      const dot = (dx * fwdX + dz * fwdZ) * invDist;
+      const coneDot = this.kind === 'harvester' ? 0.66 : 0.58;
+      const inCone = los && dot > coneDot && dist <= visRange;
 
-        if (inCone || heard) {
-          const score = (inCone ? 100 : 40) - dist + t.noiseLevel * 0.4;
-          if (score > bestScore) {
-            bestScore = score;
-            bestTarget = t;
-          }
+      const effNoiseRange = t.noiseLevel * (los ? 0.85 : 0.58);
+      const heard = dist < effNoiseRange;
+
+      if (inCone && t.lastLoudShotAge < 2.5 && dist < 26) {
+        flareOverriddenByGunfire = true;
+      }
+
+      if (inCone || heard) {
+        let rate = 0;
+        if (inCone) {
+          let visRate = t.isCrouching ? 34 : 68;
+          if (t.inCover) visRate *= 0.42;
+          if (t.underRoof) visRate *= 0.35;
+          const distFactor = 1.15 - 0.55 * clamp(dist / visRange, 0, 1);
+          rate += visRate * distFactor;
+        }
+        if (heard) {
+          const excess = clamp(1 - dist / Math.max(1, effNoiseRange), 0, 1);
+          rate += excess * 56;
+        }
+
+        if (t.faction === 'player') {
+          playerBuildRate = Math.max(playerBuildRate, rate);
+        }
+
+        const score = (inCone ? 120 : 45) - dist + t.noiseLevel * 0.4 + rate * 0.3;
+        if (score > bestScore) {
+          bestScore = score;
+          bestTarget = t;
+          maxBuildRate = rate;
         }
       }
     }
 
-    const speedMult = blackoutMode ? 1.25 : 1.0;
+    const effectiveFlare = activeFlare && !flareOverriddenByGunfire ? activeFlare : null;
+    const blackoutBoost = blackoutMode ? 1.2 : 1.0;
 
-    // 4. State machine
-    if (this.kind === 'harvester') {
-      this.updateHarvesterBehavior(dt, timeSec, bestTarget, activeFlare, speedMult, colliders, callbacks);
-    } else {
-      this.updateStalkerBehavior(dt, timeSec, bestTarget, activeFlare, speedMult, callbacks);
+    if (effectiveFlare) {
+      this.awareness = Math.max(25, this.awareness - dt * 16);
+      this.playerAwareness = Math.max(0, this.playerAwareness - dt * 22);
+    } else if (bestTarget && maxBuildRate > 0) {
+      this.awareness = clamp(this.awareness + maxBuildRate * blackoutBoost * dt, 0, 100);
+      this.investigatePos = bestTarget.pos.clone();
+    } else if (this.state !== 'firing' && this.state !== 'charging' && this.state !== 'shrieking') {
+      this.awareness = Math.max(0, this.awareness - dt * 18);
     }
 
-    // Subtle mechanical hull bob from stepping stride
-    const bob = Math.sin(timeSec * (this.kind === 'harvester' ? 2.1 : 5.2)) * (this.kind === 'harvester' ? 0.38 : 0.15);
-    this.bodyGroup.position.set(this.pos.x, this.hullHoverY + bob, this.pos.z);
-    this.bodyGroup.rotation.y = this.yaw;
+    if (!effectiveFlare && playerBuildRate > 0) {
+      this.playerAwareness = clamp(this.playerAwareness + playerBuildRate * blackoutBoost * dt, 0, 100);
+    } else if (this.lockTarget?.faction !== 'player' || (this.state !== 'firing' && this.state !== 'charging')) {
+      this.playerAwareness = Math.max(0, this.playerAwareness - dt * 20);
+    }
+
+    const crippledMult = this.isAnyKneeCrippled() ? 0.55 : 1.0;
+    const speedMult = (blackoutMode ? 1.22 : 1.0) * crippledMult;
+
+    // 4. Behavior FSM
+    if (this.kind === 'harvester') {
+      this.updateHarvesterBehavior(
+        dt,
+        timeSec,
+        targets,
+        bestTarget,
+        effectiveFlare,
+        speedMult,
+        colliders,
+        mapHalfSize,
+        getHeightAt,
+        combatVfx,
+        callbacks
+      );
+    } else {
+      this.updateStalkerBehavior(
+        dt,
+        timeSec,
+        bestTarget,
+        effectiveFlare,
+        speedMult,
+        colliders,
+        mapHalfSize,
+        getHeightAt,
+        combatVfx,
+        callbacks
+      );
+    }
+
+    // 5. Biomechanical Sub-Node Animations
+    if (this.scannerRing) {
+      const spinSpd =
+        this.state === 'charging' || this.state === 'firing'
+          ? 12.5
+          : this.state === 'investigate' || this.state === 'shrieking'
+          ? 5.0
+          : 1.5;
+      this.scannerRing.rotation.z += dt * spinSpd;
+    }
+
+    if (this.tendrilsMesh) {
+      this.tendrilsMesh.rotation.x = Math.sin(timeSec * 1.9) * 0.12;
+      this.tendrilsMesh.rotation.z = Math.cos(timeSec * 1.5) * 0.1;
+    }
+
+    const springAcc = -this.hullDip * 28 - this.hullDipVel * 6.5;
+    this.hullDipVel += springAcc * dt;
+    this.hullDip = clamp(this.hullDip + this.hullDipVel * dt, -4.5, 1.5);
+
+    const crippleDrop = crippledLegIdx >= 0 ? (this.kind === 'harvester' ? -3.1 : -0.75) : 0;
+    const chargeBrace = this.state === 'charging' ? -1.35 : 0;
+    const bob =
+      Math.sin(timeSec * (this.kind === 'harvester' ? 2.1 : 5.4)) *
+      (this.kind === 'harvester' ? 0.34 : 0.14);
+
+    const groundY = getHeightAt(this.pos.x, this.pos.z);
+    this.pos.y = groundY;
+    this.bodyGroup.position.set(
+      this.pos.x,
+      groundY + this.baseHoverY + bob + this.hullDip + crippleDrop + chargeBrace,
+      this.pos.z
+    );
+
+    const targetTiltZ = crippledLegIdx >= 0 ? (crippledLegIdx === 0 ? -0.18 : 0.18) : 0;
+    this.hullTiltZ += (targetTiltZ - this.hullTiltZ) * Math.min(1, dt * 4);
+    this.hullTiltX += (0 - this.hullTiltX) * Math.min(1, dt * 4);
+
+    this.bodyGroup.rotation.set(this.hullTiltX, this.yaw, this.hullTiltZ);
+    this.bodyGroup.updateMatrixWorld(true);
 
     this.updateWorldMarkers();
-    this.updateIKLegs(dt, timeSec, (footPos) => {
+    this.updateIKLegs(dt, timeSec, getHeightAt, (footPos) => {
       callbacks.onStep(footPos, this.kind === 'harvester');
-      if (this.kind === 'harvester') {
-        callbacks.fx.spawnShockRing(footPos, 0x80888f, 6.2, 0.65);
-      }
+      this.hullDipVel -= this.kind === 'harvester' ? 2.6 : 0.7;
+      combatVfx.spawnFootstepDust(footPos, this.kind === 'harvester' ? 1.15 * this.scaleMult : 0.36);
     });
+  }
+
+  private animateVentFlaps(dt: number, targetOpen: number): void {
+    this.ventsOpenAmount += (targetOpen - this.ventsOpenAmount) * Math.min(1, dt * 6.5);
+    const openRad = this.ventsOpenAmount * 1.18;
+    if (this.ventFlapL) this.ventFlapL.rotation.z = -openRad;
+    if (this.ventFlapR) this.ventFlapR.rotation.z = openRad;
+  }
+
+  private aimEmitterAt(targetPos: THREE.Vector3, dt: number): void {
+    if (!this.emitterTurret) return;
+    const localTarget = this._v2.copy(targetPos);
+    this.bodyGroup.worldToLocal(localTarget);
+    const dx = localTarget.x - this.emitterTurret.position.x;
+    const dy = localTarget.y - this.emitterTurret.position.y;
+    const dz = localTarget.z - this.emitterTurret.position.z;
+    const desiredY = Math.atan2(dx, dz);
+    this.emitterTurret.rotation.y += (desiredY - this.emitterTurret.rotation.y) * Math.min(1, dt * 8);
+    if (this.emitterBarrel) {
+      const horiz = Math.max(0.1, Math.hypot(dx, dz));
+      const desiredPitch = -Math.atan2(dy, horiz);
+      this.emitterBarrel.rotation.x += (desiredPitch - this.emitterBarrel.rotation.x) * Math.min(1, dt * 8);
+    }
   }
 
   private updateHarvesterBehavior(
     dt: number,
     timeSec: number,
+    allTargets: HumanTarget[],
     bestTarget: HumanTarget | null,
     activeFlare: ActiveFlare | null,
     speedMult: number,
     colliders: WorldCollider[],
+    mapHalfSize: number,
+    getHeightAt: (x: number, z: number) => number,
+    combatVfx: CombatVFX,
     callbacks: {
-      onHorn: (pos: THREE.Vector3) => void;
-      onBeamStart: (pos: THREE.Vector3) => void;
-      fx: WeatherFX;
+      onHorn: (pos: THREE.Vector3, targetsPlayer: boolean) => void;
+      onBeamStart: (pos: THREE.Vector3, targetsPlayer: boolean) => void;
     }
   ): void {
-    this.alerted = this.state === 'charging' || this.state === 'firing' || bestTarget !== null;
+    this.alerted =
+      this.state === 'charging' ||
+      this.state === 'firing' ||
+      this.awareness >= 40;
 
     if (this.state === 'charging') {
       this.stateTimer -= dt;
-      this.setConeVisual(0xff2211, 0.45 + Math.sin(timeSec * 30) * 0.14);
-      this.eyeLight?.color.setHex(0xff2a14);
-      this.eyeMat?.emissive.setHex(0xff2208);
+      const chargeProgress = clamp(1 - this.stateTimer / this.beamChargeDuration, 0, 1);
+      this.setConeVisual(0xff2412, 0.36 + chargeProgress * 0.25 + Math.sin(timeSec * 32) * 0.08);
+      if (this.eyeMat) {
+        this.eyeMat.emissive.setHex(chargeProgress > 0.72 ? 0xfff0d0 : 0xff2208);
+        this.eyeMat.emissiveIntensity = 4.0 + chargeProgress * 8.0;
+      }
+      this.animateVentFlaps(dt, 0.24);
 
-      if (this.lockTarget && this.lockTarget.alive) {
+      if (activeFlare) {
+        this.turnToward(activeFlare.pos, dt * 2.2);
+        this.beamTargetEnd.copy(activeFlare.pos);
+      } else if (this.lockTarget && this.lockTarget.alive) {
         this.turnToward(this.lockTarget.pos, dt * 2.2);
         this.beamTargetEnd.copy(this.lockTarget.pos);
       }
+
+      this.aimEmitterAt(this.beamTargetEnd, dt);
+
+      const beamOrigin = this.beamMuzzleWorldPos;
+      const dir = this._v0.subVectors(
+        this._v1.set(
+          this.beamTargetEnd.x,
+          getHeightAt(this.beamTargetEnd.x, this.beamTargetEnd.z) + 0.35,
+          this.beamTargetEnd.z
+        ),
+        beamOrigin
+      );
+      const dist = dir.length();
+      if (dist > 0.2) {
+        dir.multiplyScalar(1 / dist);
+        const hit = raycastWorld(beamOrigin, dir, dist + 2, colliders, getHeightAt);
+        const telegraphPt = hit ? hit.point : this._v1;
+        combatVfx.updateHeatRay(this.id, beamOrigin, telegraphPt, false, dt, chargeProgress);
+      }
+
       if (this.stateTimer <= 0) {
         this.state = 'firing';
-        this.stateTimer = 2.1;
-        this.beamTargetStart.copy(this.beamTargetEnd).add(new THREE.Vector3(-4, 0, -3));
+        this.stateTimer = 2.2;
+        this.chargeEyeDamageAccum = 0;
+        const sideX = Math.cos(this.yaw) * 4.5;
+        const sideZ = -Math.sin(this.yaw) * 4.5;
+        this.beamTargetStart.set(
+          this.beamTargetEnd.x - sideX,
+          getHeightAt(this.beamTargetEnd.x - sideX, this.beamTargetEnd.z - sideZ),
+          this.beamTargetEnd.z - sideZ
+        );
         this.beamCurrentGround.copy(this.beamTargetStart);
-        callbacks.onBeamStart(this.pos);
+        callbacks.onBeamStart(this.pos, this.lockTarget?.faction === 'player');
       }
       return;
     }
 
     if (this.state === 'firing') {
       this.stateTimer -= dt;
-      const frac = 1 - Math.max(0, this.stateTimer) / 2.1;
-      if (this.lockTarget && this.lockTarget.alive) {
-        this.beamTargetEnd.lerp(this.lockTarget.pos, dt * 1.6);
+      const frac = clamp(1 - this.stateTimer / 2.2, 0, 1);
+      if (activeFlare) {
+        this.beamTargetEnd.lerp(activeFlare.pos, dt * 2.4);
+      } else if (this.lockTarget && this.lockTarget.alive) {
+        this.beamTargetEnd.lerp(this.lockTarget.pos, dt * 1.45);
       }
-      this.beamCurrentGround.lerpVectors(this.beamTargetStart, this.beamTargetEnd, Math.min(1, frac * 1.15));
+      this.beamCurrentGround.lerpVectors(this.beamTargetStart, this.beamTargetEnd, Math.min(1, frac * 1.12));
+      this.beamCurrentGround.y = getHeightAt(this.beamCurrentGround.x, this.beamCurrentGround.z);
 
-      // Raycast from Eye down toward sweeping beam ground spot so tall cover/cars protect crouched players!
-      const beamOrigin = this.eyeWorldPos.clone();
-      const dir = new THREE.Vector3().subVectors(
-        new THREE.Vector3(this.beamCurrentGround.x, 0.2, this.beamCurrentGround.z),
-        beamOrigin
-      );
+      this.aimEmitterAt(this.beamCurrentGround, dt);
+      this.animateVentFlaps(dt, 0.32);
+
+      const beamOrigin = this.beamMuzzleWorldPos;
+      const aimPt = this._v1.set(this.beamCurrentGround.x, this.beamCurrentGround.y + 0.15, this.beamCurrentGround.z);
+      const dir = this._v0.subVectors(aimPt, beamOrigin);
       const len = dir.length();
-      dir.normalize();
-      const hit = raycastWorld(beamOrigin, dir, len + 2, colliders);
-      const impactPt = hit ? hit.point : new THREE.Vector3(this.beamCurrentGround.x, 0.15, this.beamCurrentGround.z);
+      if (len > 0.2) dir.multiplyScalar(1 / len);
 
-      this.beamMesh.visible = true;
-      const beamLen = beamOrigin.distanceTo(impactPt);
-      this.beamMesh.position.copy(beamOrigin).lerp(impactPt, 0.5);
-      this.beamMesh.lookAt(impactPt);
-      this.beamMesh.scale.set(1, 1, beamLen);
+      const hit = raycastWorld(beamOrigin, dir, len + 3.0, colliders, getHeightAt);
+      const impactPt = hit ? hit.point : aimPt;
 
-      if (this.beamLight) {
-        this.beamLight.position.copy(impactPt).setY(impactPt.y + 1.4);
-        this.beamLight.intensity = 22 + Math.sin(timeSec * 45) * 6;
-      }
+      combatVfx.updateHeatRay(this.id, beamOrigin, impactPt, true, dt, 1.0);
 
-      if (Math.random() < 0.35) {
-        callbacks.fx.spawnShockRing(impactPt, 0xff5b1c, 2.4, 0.28);
-      }
-
-      // Check damage to ALL humans near beam impact (Player, Ash-Runners, Iron Choir!)
-      if (this.lockTarget && this.lockTarget.alive) {
-        const dImpact = Math.hypot(this.lockTarget.pos.x - impactPt.x, this.lockTarget.pos.z - impactPt.z);
-        if (dImpact < 3.4) {
-          this.lockTarget.applyDamage(56 * dt, 0.72, 0.45 * dt, 'Incinerated by Harvester Heat-Ray');
+      for (let i = 0; i < allTargets.length; i++) {
+        const t = allTargets[i];
+        if (!t.alive) continue;
+        const horizDist = Math.hypot(t.pos.x - impactPt.x, t.pos.z - impactPt.z);
+        const vertDist = Math.abs(t.pos.y + 0.85 - impactPt.y);
+        if (horizDist <= 2.45 && vertDist <= 2.4) {
+          const torsoPt = this._v2.set(t.pos.x, t.pos.y + (t.isCrouching ? 0.65 : 1.0), t.pos.z);
+          if (hasLineOfSight(beamOrigin, torsoPt, colliders, getHeightAt)) {
+            t.applyDamage(58 * dt, 0.74, 0.8 * dt, 'Incinerated by Harvester Heat-Ray', impactPt, true);
+          }
         }
       }
 
       if (this.stateTimer <= 0) {
-        this.beamMesh.visible = false;
-        if (this.beamLight) this.beamLight.intensity = 0;
         this.state = 'venting';
-        this.stateTimer = 3.2;
+        this.stateTimer = 3.6;
+        this.awareness = 65;
       }
       return;
     }
 
     if (this.state === 'venting') {
       this.stateTimer -= dt;
-      this.setConeVisual(0x46c8ff, 0.18);
-      this.ventMat?.emissive.setHex(0x3be6ff);
-      if (this.ventMat) this.ventMat.emissiveIntensity = 8.0;
+      this.setConeVisual(0x46c8ff, 0.16);
+      this.animateVentFlaps(dt, 1.0);
+      if (this.ventMat) {
+        this.ventMat.emissive.setHex(0x3be6ff);
+        this.ventMat.emissiveIntensity = 7.5 + Math.sin(timeSec * 14) * 1.8;
+      }
+      if (this.eyeMat) {
+        this.eyeMat.emissive.setHex(0x46c8ff);
+        this.eyeMat.emissiveIntensity = 3.2;
+      }
+      this.steamAccum += dt;
+      if (this.steamAccum >= 0.14) {
+        this.steamAccum = 0;
+        this._v0.set(-Math.sin(this.yaw) * 0.35, 0.92, -Math.cos(this.yaw) * 0.35).normalize();
+        combatVfx.spawnVentSteam(this.ventWorldPos, this._v0);
+      }
+
       if (this.stateTimer <= 0) {
-        if (this.ventMat) this.ventMat.emissiveIntensity = 4.2;
+        if (this.ventMat) this.ventMat.emissiveIntensity = 2.6;
         this.state = 'patrol';
         this.lockTarget = null;
       }
       return;
     }
 
-    // Normal Patrol / Investigate
-    this.beamMesh.visible = false;
-    if (this.beamLight) this.beamLight.intensity = 0;
+    this.animateVentFlaps(dt, 0.0);
+    if (this.ventMat) {
+      this.ventMat.emissive.setHex(0xff6b22);
+      this.ventMat.emissiveIntensity = 1.6;
+    }
 
-    if (bestTarget) {
+    if (bestTarget && this.awareness >= 99.5) {
       this.lockTarget = bestTarget;
       this.state = 'charging';
-      this.stateTimer = 1.65;
+      this.stateTimer = this.beamChargeDuration;
+      this.chargeEyeDamageAccum = 0;
+      this.beamTargetEnd.copy(bestTarget.pos);
       if (this.hornCooldown <= 0) {
-        this.hornCooldown = 10.0;
-        callbacks.onHorn(this.pos);
+        this.hornCooldown = 10.5;
+        callbacks.onHorn(this.pos, bestTarget.faction === 'player');
       }
       return;
     }
 
     if (activeFlare) {
-      this.setConeVisual(0xff6b22, 0.36);
-      this.eyeLight?.color.setHex(0xff6b22);
-      this.eyeMat?.emissive.setHex(0xff6b22);
-      this.moveToward(activeFlare.pos, 4.4 * speedMult, dt);
+      this.setConeVisual(0xff6b22, 0.34);
+      if (this.eyeMat) {
+        this.eyeMat.emissive.setHex(0xff6b22);
+        this.eyeMat.emissiveIntensity = 4.2;
+      }
+      this.moveHarvesterToward(activeFlare.pos, 4.3 * speedMult, dt, mapHalfSize);
       return;
     }
 
-    if (this.state === 'investigate' && this.investigatePos) {
-      this.stateTimer -= dt;
-      this.setConeVisual(0xff8e2b, 0.35);
-      this.eyeMat?.emissive.setHex(0xff8e2b);
-      this.moveToward(this.investigatePos, 4.2 * speedMult, dt);
-      if (this.stateTimer <= 0 || Math.hypot(this.pos.x - this.investigatePos.x, this.pos.z - this.investigatePos.z) < 6) {
-        this.state = 'patrol';
-        this.investigatePos = null;
+    if (this.awareness >= 35 && this.investigatePos) {
+      this.state = 'investigate';
+      const pulse = 0.32 + Math.sin(timeSec * 10) * 0.08;
+      this.setConeVisual(0xff7d1e, pulse);
+      if (this.eyeMat) {
+        this.eyeMat.emissive.setHex(0xff741c);
+        this.eyeMat.emissiveIntensity = 4.8;
+      }
+      this.moveHarvesterToward(this.investigatePos, 4.2 * speedMult, dt, mapHalfSize);
+      if (Math.hypot(this.pos.x - this.investigatePos.x, this.pos.z - this.investigatePos.z) < 9.0) {
+        this.turnToward(this.investigatePos, dt * 1.8);
       }
       return;
     }
 
-    // Waypoint patrol
-    this.setConeVisual(0xffae3d, 0.3);
-    this.eyeLight?.color.setHex(0xff9b38);
-    this.eyeMat?.emissive.setHex(0xff8a24);
+    this.state = 'patrol';
+    this.setConeVisual(0xffae3d, 0.26);
+    if (this.eyeMat) {
+      this.eyeMat.emissive.setHex(0xff8a24);
+      this.eyeMat.emissiveIntensity = 3.2;
+    }
     const wp = this.route[this.routeIdx];
-    this.moveToward(wp, 3.8 * speedMult, dt);
-    if (Math.hypot(this.pos.x - wp.x, this.pos.z - wp.z) < 5.0) {
+    this.moveHarvesterToward(wp, 3.7 * speedMult, dt, mapHalfSize);
+    if (Math.hypot(this.pos.x - wp.x, this.pos.z - wp.z) < 5.5) {
       this.routeIdx = (this.routeIdx + 1) % this.route.length;
     }
   }
 
   private updateStalkerBehavior(
     dt: number,
-    _timeSec: number,
+    timeSec: number,
     bestTarget: HumanTarget | null,
     activeFlare: ActiveFlare | null,
     speedMult: number,
+    colliders: WorldCollider[],
+    mapHalfSize: number,
+    getHeightAt: (x: number, z: number) => number,
+    combatVfx: CombatVFX,
     callbacks: {
+      onShriekStart: (pos: THREE.Vector3, targetsPlayer: boolean) => void;
+      onTelemetryRelay: (targetPos: THREE.Vector3, target: HumanTarget | null, targetsPlayer: boolean) => void;
       onStalkerBolt: (from: THREE.Vector3, to: THREE.Vector3, target: HumanTarget) => void;
     }
   ): void {
-    this.alerted = bestTarget !== null;
+    this.alerted = this.state === 'shrieking' || this.awareness >= 42 || bestTarget !== null;
+
+    if (this.state === 'shrieking') {
+      this.stateTimer -= dt;
+      this.shriekRingTimer -= dt;
+      this.setConeVisual(0xff1424, 0.48 + Math.sin(timeSec * 36) * 0.12);
+      if (this.eyeMat) {
+        this.eyeMat.emissive.setHex(0xff1220);
+        this.eyeMat.emissiveIntensity = 8.5 + Math.sin(timeSec * 38) * 2.5;
+      }
+      if (this.stalkerHeadPivot) {
+        const targetPitch = -0.82 + Math.sin(timeSec * 42) * 0.04;
+        this.stalkerHeadPivot.rotation.x += (targetPitch - this.stalkerHeadPivot.rotation.x) * Math.min(1, dt * 8);
+        this.stalkerHeadPivot.rotation.y *= Math.exp(-8 * dt);
+      }
+      this.animateVentFlaps(dt, 0.95);
+
+      if (this.shriekRingTimer <= 0) {
+        this.shriekRingTimer = 0.42;
+        combatVfx.spawnShockRing(this.eyeWorldPos, UP_AXIS, 0xff2238, 12.5, 0.65);
+      }
+
+      if (this.stateTimer <= 0) {
+        const tgt = this.lockTarget?.alive ? this.lockTarget : null;
+        const relayPos = (tgt ? tgt.pos : this.investigatePos ?? this.pos).clone();
+        callbacks.onTelemetryRelay(relayPos, tgt, tgt?.faction === 'player');
+        this.shriekCooldown = 20.0;
+        this.state = 'investigate';
+      }
+      return;
+    }
+
+    if (this.stalkerHeadPivot) {
+      this.stalkerHeadPivot.rotation.x += (0 - this.stalkerHeadPivot.rotation.x) * Math.min(1, dt * 6);
+      const scanY = bestTarget ? 0 : Math.sin(timeSec * 1.8) * 0.55;
+      this.stalkerHeadPivot.rotation.y += (scanY - this.stalkerHeadPivot.rotation.y) * Math.min(1, dt * 5);
+    }
 
     if (activeFlare) {
+      this.animateVentFlaps(dt, 0.15);
       this.setConeVisual(0xff6b22, 0.34);
-      this.moveToward(activeFlare.pos, 6.2 * speedMult, dt);
+      if (this.eyeMat) {
+        this.eyeMat.emissive.setHex(0xff6b22);
+        this.eyeMat.emissiveIntensity = 3.6;
+      }
+      this.moveStalkerWithSteering(activeFlare.pos, 6.0 * speedMult, dt, colliders, mapHalfSize, getHeightAt);
       return;
     }
 
-    if (bestTarget) {
+    if (bestTarget && this.awareness >= 98) {
+      this.lockTarget = bestTarget;
+
+      // Initiate 2.2s Telemetry Shriek once spawn grace / cooldown expires
+      if (this.shriekCooldown <= 0) {
+        this.state = 'shrieking';
+        this.stateTimer = 2.2;
+        this.shriekDamageAccum = 0;
+        this.shriekRingTimer = 0.05;
+        callbacks.onShriekStart(this.pos, bestTarget.faction === 'player');
+        return;
+      }
+
+      this.animateVentFlaps(dt, 0.45);
       this.setConeVisual(0xff2414, 0.42);
-      this.eyeLight?.color.setHex(0xff2414);
+      if (this.eyeMat) {
+        this.eyeMat.emissive.setHex(0xff2014);
+        this.eyeMat.emissiveIntensity = 6.2;
+      }
+
       const dist = Math.hypot(bestTarget.pos.x - this.pos.x, bestTarget.pos.z - this.pos.z);
-      if (dist > 14) {
-        this.moveToward(bestTarget.pos, 6.6 * speedMult, dt);
+      if (dist > 15) {
+        this.moveStalkerWithSteering(bestTarget.pos, 6.5 * speedMult, dt, colliders, mapHalfSize, getHeightAt);
       } else {
-        this.turnToward(bestTarget.pos, dt * 4.2);
+        this.turnToward(bestTarget.pos, dt * 4.5);
       }
-      if (this.stalkerFireCd <= 0 && dist < 42) {
-        this.stalkerFireCd = 1.35;
-        const tgtPt = new THREE.Vector3(bestTarget.pos.x, bestTarget.eyeHeight - 0.15, bestTarget.pos.z);
-        callbacks.onStalkerBolt(this.eyeWorldPos.clone(), tgtPt, bestTarget);
+
+      if (this.stalkerFireCd <= 0 && dist < 44) {
+        const targetPt = new THREE.Vector3(
+          bestTarget.pos.x,
+          bestTarget.pos.y + bestTarget.eyeHeight - 0.2,
+          bestTarget.pos.z
+        );
+        if (hasLineOfSight(this.eyeWorldPos, targetPt, colliders, getHeightAt)) {
+          this.stalkerFireCd = 1.32;
+          callbacks.onStalkerBolt(this.eyeWorldPos.clone(), targetPt, bestTarget);
+        }
       }
       return;
     }
 
-    if (this.state === 'investigate' && this.investigatePos) {
-      this.stateTimer -= dt;
-      this.setConeVisual(0xff7722, 0.32);
-      this.moveToward(this.investigatePos, 5.8 * speedMult, dt);
-      if (this.stateTimer <= 0 || Math.hypot(this.pos.x - this.investigatePos.x, this.pos.z - this.investigatePos.z) < 3.5) {
-        this.state = 'patrol';
+    this.animateVentFlaps(dt, 0.05);
+    if (this.awareness >= 35 && this.investigatePos) {
+      this.state = 'investigate';
+      this.setConeVisual(0xff7722, 0.34);
+      if (this.eyeMat) {
+        this.eyeMat.emissive.setHex(0xff7722);
+        this.eyeMat.emissiveIntensity = 4.2;
+      }
+      this.moveStalkerWithSteering(this.investigatePos, 5.7 * speedMult, dt, colliders, mapHalfSize, getHeightAt);
+      if (Math.hypot(this.pos.x - this.investigatePos.x, this.pos.z - this.investigatePos.z) < 4.0) {
+        this.investigatePos = null;
       }
       return;
     }
 
+    this.state = 'patrol';
     this.setConeVisual(0xff5224, 0.28);
-    this.eyeLight?.color.setHex(0xff5224);
+    if (this.eyeMat) {
+      this.eyeMat.emissive.setHex(0xff5224);
+      this.eyeMat.emissiveIntensity = 3.0;
+    }
     const wp = this.route[this.routeIdx];
-    this.moveToward(wp, 5.2 * speedMult, dt);
-    if (Math.hypot(this.pos.x - wp.x, this.pos.z - wp.z) < 3.5) {
+    this.moveStalkerWithSteering(wp, 5.0 * speedMult, dt, colliders, mapHalfSize, getHeightAt);
+    if (Math.hypot(this.pos.x - wp.x, this.pos.z - wp.z) < 4.0) {
       this.routeIdx = (this.routeIdx + 1) % this.route.length;
     }
   }
@@ -591,42 +1640,183 @@ export class TriPodAI {
     let diff = desired - this.yaw;
     while (diff > Math.PI) diff -= Math.PI * 2;
     while (diff < -Math.PI) diff += Math.PI * 2;
-    this.yaw += Math.max(-maxTurn, Math.min(maxTurn, diff));
+    this.yaw += clamp(diff, -maxTurn, maxTurn);
   }
 
-  private moveToward(target: THREE.Vector3, speed: number, dt: number): void {
+  private moveHarvesterToward(target: THREE.Vector3, speed: number, dt: number, mapHalfSize: number): void {
     const dx = target.x - this.pos.x;
     const dz = target.z - this.pos.z;
     const dist = Math.hypot(dx, dz);
-    if (dist < 0.2) return;
-    this.turnToward(target, dt * (this.kind === 'harvester' ? 1.15 : 3.2));
-    this.pos.x += (dx / dist) * speed * dt;
-    this.pos.z += (dz / dist) * speed * dt;
+    if (dist < 0.25) return;
+    this.turnToward(target, dt * 1.15);
+    const limit = mapHalfSize - 10;
+    this.pos.x = clamp(this.pos.x + (dx / dist) * speed * dt, -limit, limit);
+    this.pos.z = clamp(this.pos.z + (dz / dist) * speed * dt, -limit, limit);
+  }
+
+  private moveStalkerWithSteering(
+    target: THREE.Vector3,
+    speed: number,
+    dt: number,
+    colliders: WorldCollider[],
+    mapHalfSize: number,
+    getHeightAt: (x: number, z: number) => number
+  ): void {
+    const dx = target.x - this.pos.x;
+    const dz = target.z - this.pos.z;
+    const dist = Math.hypot(dx, dz);
+    if (dist < 0.25) return;
+
+    const baseAng = Math.atan2(dx, dz);
+    const probeOrigin = this._v0.set(this.pos.x, getHeightAt(this.pos.x, this.pos.z) + 1.35, this.pos.z);
+    const probeDist = Math.min(6.2, dist);
+    const offsets = [0, 0.55, -0.55, 1.1, -1.1, 1.65, -1.65];
+
+    let chosenAng = baseAng;
+    let bestClearance = -1;
+    for (let i = 0; i < offsets.length; i++) {
+      const ang = baseAng + offsets[i];
+      const dir = this._v1.set(Math.sin(ang), 0, Math.cos(ang));
+      const hit = raycastWorld(probeOrigin, dir, probeDist, colliders);
+      const clearance = hit ? hit.distance : probeDist + 2.0;
+      if (!hit) {
+        chosenAng = ang;
+        break;
+      }
+      if (clearance > bestClearance) {
+        bestClearance = clearance;
+        chosenAng = ang;
+      }
+    }
+
+    const steerTarget = this._v2.set(
+      this.pos.x + Math.sin(chosenAng) * 5,
+      this.pos.y,
+      this.pos.z + Math.cos(chosenAng) * 5
+    );
+    this.turnToward(steerTarget, dt * 3.8);
+    this.pos.x += Math.sin(chosenAng) * speed * dt;
+    this.pos.z += Math.cos(chosenAng) * speed * dt;
+    resolveCylinderCollisions(this.pos, 1.1, colliders, mapHalfSize, 3.2);
+  }
+
+  private updateCollapse(
+    dt: number,
+    timeSec: number,
+    getHeightAt: (x: number, z: number) => number,
+    combatVfx: CombatVFX,
+    onCollapseImpact?: (pos: THREE.Vector3, isHarvester: boolean) => void
+  ): void {
+    if (this.collapseStage === 1 && this.collapseTimer === 0) {
+      combatVfx.spawnTriPodCollapseExplosion(this.hullWorldPos, 1);
+      if (this.eyeMat) this.eyeMat.emissiveIntensity = 0.2;
+      if (this.ventMat) this.ventMat.emissiveIntensity = 0.3;
+    }
+
+    this.collapseTimer += dt;
+    const stage2Time = this.kind === 'harvester' ? 0.8 : 0.32;
+
+    if (this.collapseStage === 1 && this.collapseTimer >= stage2Time) {
+      this.collapseStage = 2;
+      this.legs[0].buckled = true;
+      combatVfx.spawnTriPodCollapseExplosion(this.legs[0].kneeWorldPos, 2);
+      if (this.kind === 'harvester') {
+        combatVfx.spawnTriPodCollapseExplosion(this.ventWorldPos, 2);
+      }
+    }
+
+    const groundY = getHeightAt(this.pos.x, this.pos.z);
+    const restY = groundY + (this.kind === 'harvester' ? 2.6 * this.scaleMult : 0.85);
+
+    if (!this.collapseGrounded) {
+      if (this.collapseStage >= 2) {
+        this.collapseVelY -= 18.0 * dt;
+        this.bodyGroup.position.y += this.collapseVelY * dt;
+        this.bodyGroup.rotation.x += this.collapseSpinX * dt;
+        this.bodyGroup.rotation.z += this.collapseSpinZ * dt;
+
+        if (this.bodyGroup.position.y <= restY) {
+          this.bodyGroup.position.y = restY;
+          if (this.collapseStage < 3) {
+            this.collapseStage = 3;
+            this.collapseVelY = this.kind === 'harvester' ? 3.8 : 1.6;
+            this.collapseSpinX *= 0.3;
+            this.collapseSpinZ *= 0.3;
+            combatVfx.spawnTriPodCollapseExplosion(this.bodyGroup.position, 3);
+            onCollapseImpact?.(this.bodyGroup.position, this.kind === 'harvester');
+          } else {
+            this.collapseGrounded = true;
+            this.collapseVelY = 0;
+          }
+        }
+      } else {
+        this.bodyGroup.position.y += this.collapseVelY * dt;
+        this.collapseVelY -= 8.0 * dt;
+        this.bodyGroup.rotation.z += Math.sin(timeSec * 28) * dt * 0.45;
+      }
+
+      this.bodyGroup.updateMatrixWorld(true);
+      this.updateWorldMarkers();
+      this.updateIKLegs(dt, timeSec, getHeightAt, () => {});
+    } else if (this.kind === 'harvester') {
+      this.collapseSmokeTimer += dt;
+      if (this.collapseSmokeTimer >= 0.45) {
+        this.collapseSmokeTimer = 0;
+        combatVfx.spawnVentSteam(this.bodyGroup.position, UP_AXIS);
+      }
+    }
   }
 
   private updateWorldMarkers(): void {
     this.hullWorldPos.copy(this.bodyGroup.position);
-    const fwd = new THREE.Vector3(Math.sin(this.yaw), 0, Math.cos(this.yaw));
-    this.eyeWorldPos
-      .copy(this.bodyGroup.position)
-      .addScaledVector(fwd, this.kind === 'harvester' ? 5.0 : 1.7)
-      .add(new THREE.Vector3(0, 0.3, 0));
-    this.ventWorldPos
-      .copy(this.bodyGroup.position)
-      .addScaledVector(fwd, this.kind === 'harvester' ? -3.2 : -1.55)
-      .add(new THREE.Vector3(0, this.kind === 'harvester' ? 1.9 : 0.2, 0));
+
+    if (this.eyeNode) {
+      this.eyeNode.getWorldPosition(this.eyeWorldPos);
+    } else {
+      const fwdX = Math.sin(this.yaw);
+      const fwdZ = Math.cos(this.yaw);
+      const off = (this.kind === 'harvester' ? 5.0 : 1.7) * this.scaleMult;
+      this.eyeWorldPos.set(
+        this.bodyGroup.position.x + fwdX * off,
+        this.bodyGroup.position.y + 0.25,
+        this.bodyGroup.position.z + fwdZ * off
+      );
+    }
+
+    if (this.ventCoreNode) {
+      this.ventCoreNode.getWorldPosition(this.ventWorldPos);
+    } else {
+      const fwdX = Math.sin(this.yaw);
+      const fwdZ = Math.cos(this.yaw);
+      const off = (this.kind === 'harvester' ? -3.1 : -1.55) * this.scaleMult;
+      this.ventWorldPos.set(
+        this.bodyGroup.position.x + fwdX * off,
+        this.bodyGroup.position.y + (this.kind === 'harvester' ? 1.9 : 0.2) * this.scaleMult,
+        this.bodyGroup.position.z + fwdZ * off
+      );
+    }
+
+    if (this.beamMuzzleNode) {
+      this.beamMuzzleNode.getWorldPosition(this.beamMuzzleWorldPos);
+    } else {
+      this.beamMuzzleWorldPos.copy(this.eyeWorldPos);
+    }
   }
 
-  private updateIKLegs(dt: number, _timeSec: number, onFootPlant: (foot: THREE.Vector3) => void): void {
+  private updateIKLegs(
+    dt: number,
+    timeSec: number,
+    getHeightAt: (x: number, z: number) => number,
+    onFootPlant: (foot: THREE.Vector3) => void
+  ): void {
     const cosY = Math.cos(this.yaw);
     const sinY = Math.sin(this.yaw);
     const anyStepping = this.legs.some((l) => l.stepping);
-    const stepTrigger = this.kind === 'harvester' ? 7.8 : 2.1;
-    const stepLift = this.kind === 'harvester' ? 5.4 : 1.45;
-    const stepSpeed = this.kind === 'harvester' ? 2.1 : 5.2;
+    const stepTrigger = (this.kind === 'harvester' ? 7.6 : 2.1) * this.scaleMult;
+    const stepLift = (this.kind === 'harvester' ? 5.2 : 1.4) * this.scaleMult;
+    const stepSpeed = this.kind === 'harvester' ? 2.15 : 5.3;
 
-    // Step triggering (staggered 3-phase tripod gait)
-    if (!anyStepping) {
+    if (this.alive && !anyStepping) {
       let worstIdx = -1;
       let worstDist = stepTrigger;
       for (let i = 0; i < this.legs.length; i++) {
@@ -646,64 +1836,146 @@ export class TriPodAI {
         leg.startFoot.copy(leg.footPos);
         const rx = this.pos.x + leg.restLocal.x * cosY + leg.restLocal.z * sinY;
         const rz = this.pos.z - leg.restLocal.x * sinY + leg.restLocal.z * cosY;
-        leg.targetFoot.set(rx, 0, rz);
+        leg.targetFoot.set(rx, getHeightAt(rx, rz), rz);
       }
     }
 
-    // Solve 2-Bone Analytical IK for each leg
-    const downAxis = new THREE.Vector3(0, -1, 0);
     for (let i = 0; i < this.legs.length; i++) {
       const leg = this.legs[i];
-      if (leg.stepping) {
+      let clawClench = 0;
+
+      if (this.alive && leg.stepping) {
         leg.stepProgress += dt * stepSpeed;
         if (leg.stepProgress >= 1) {
           leg.stepping = false;
           leg.footPos.copy(leg.targetFoot);
-          leg.footPos.y = 0;
+          leg.footPos.y = getHeightAt(leg.footPos.x, leg.footPos.z);
           onFootPlant(leg.footPos);
         } else {
           leg.footPos.lerpVectors(leg.startFoot, leg.targetFoot, leg.stepProgress);
-          leg.footPos.y = Math.sin(leg.stepProgress * Math.PI) * stepLift;
+          const baseGround = getHeightAt(leg.footPos.x, leg.footPos.z);
+          const arc = Math.sin(leg.stepProgress * Math.PI);
+          leg.footPos.y = baseGround + arc * stepLift;
+          clawClench = arc * 0.48;
         }
+      } else if (!this.alive && leg.buckled) {
+        leg.footPos.y = getHeightAt(leg.footPos.x, leg.footPos.z);
       }
 
-      const hipWorld = new THREE.Vector3(
-        this.bodyGroup.position.x + leg.hipLocal.x * cosY + leg.hipLocal.z * sinY,
-        this.bodyGroup.position.y + leg.hipLocal.y,
-        this.bodyGroup.position.z - leg.hipLocal.x * sinY + leg.hipLocal.z * cosY
-      );
+      // Live Hip_Socket world anchor
+      const hipWorld = this._v0;
+      if (leg.hipSocket) {
+        leg.hipSocket.getWorldPosition(hipWorld);
+      } else {
+        hipWorld.set(
+          this.bodyGroup.position.x + leg.hipFallbackLocal.x * cosY + leg.hipFallbackLocal.z * sinY,
+          this.bodyGroup.position.y + leg.hipFallbackLocal.y,
+          this.bodyGroup.position.z - leg.hipFallbackLocal.x * sinY + leg.hipFallbackLocal.z * cosY
+        );
+      }
 
-      const toFoot = new THREE.Vector3().subVectors(leg.footPos, hipWorld);
+      const toFoot = this._v1.subVectors(leg.footPos, hipWorld);
       const maxReach = (leg.upperLen + leg.lowerLen) * 0.985;
-      const dist = Math.min(maxReach, Math.max(0.5, toFoot.length()));
+      const dist = clamp(toFoot.length(), 0.5, maxReach);
       const dir = toFoot.clone().normalize();
 
-      // Outward knee pole vector away from body center
-      const outward = new THREE.Vector3(hipWorld.x - this.pos.x, 0.35, hipWorld.z - this.pos.z).normalize();
-      const perp = outward.clone().addScaledVector(dir, -outward.dot(dir)).normalize();
+      const outward = this._v2
+        .set(
+          hipWorld.x - this.bodyGroup.position.x,
+          leg.buckled ? -0.4 : 0.38,
+          hipWorld.z - this.bodyGroup.position.z
+        )
+        .normalize();
+      const perp = this._v3.copy(outward).addScaledVector(dir, -outward.dot(dir));
+      if (perp.lengthSq() < 1e-4) perp.set(1, 0, 0);
+      else perp.normalize();
 
-      const cosAlpha = Math.max(
+      const cosAlpha = clamp(
+        (leg.upperLen * leg.upperLen + dist * dist - leg.lowerLen * leg.lowerLen) /
+          (2 * leg.upperLen * dist),
         -0.98,
-        Math.min(0.98, (leg.upperLen * leg.upperLen + dist * dist - leg.lowerLen * leg.lowerLen) / (2 * leg.upperLen * dist))
+        0.98
       );
       const sinAlpha = Math.sqrt(Math.max(0, 1 - cosAlpha * cosAlpha));
-      const kneeWorld = hipWorld
-        .clone()
+      leg.kneeWorldPos
+        .copy(hipWorld)
         .addScaledVector(dir, leg.upperLen * cosAlpha)
         .addScaledVector(perp, leg.upperLen * sinAlpha);
 
-      // Orient upper & lower Blender segments (which span 0 -> -1 along Y)
-      const uDir = new THREE.Vector3().subVectors(kneeWorld, hipWorld).normalize();
-      leg.upperMesh.position.copy(hipWorld);
-      leg.upperMesh.quaternion.setFromUnitVectors(downAxis, uDir);
+      if (this.legBatcher && leg.batchSlot >= 0) {
+        // Upper leg instance matrix
+        const uDir = this._v1.subVectors(leg.kneeWorldPos, hipWorld).normalize();
+        this._q0.setFromUnitVectors(DOWN_AXIS, uDir);
+        this._vScale.set(leg.legThick, leg.upperLen, leg.legThick);
+        this._mUpper.compose(hipWorld, this._q0, this._vScale);
 
-      const lDir = new THREE.Vector3().subVectors(leg.footPos, kneeWorld).normalize();
-      leg.lowerMesh.position.copy(kneeWorld);
-      leg.lowerMesh.quaternion.setFromUnitVectors(downAxis, lDir);
+        // Lower leg instance matrix
+        const lDir = this._v2.subVectors(leg.footPos, leg.kneeWorldPos).normalize();
+        this._q0.setFromUnitVectors(DOWN_AXIS, lDir);
+        this._vScale.set(leg.legThick * 0.88, leg.lowerLen, leg.legThick * 0.88);
+        this._mLower.compose(leg.kneeWorldPos, this._q0, this._vScale);
+
+        // Knee joint matrix oriented along bisector
+        const bisector = this._v3.copy(uDir).add(lDir);
+        if (bisector.lengthSq() > 1e-4) {
+          bisector.normalize();
+          this._q0.setFromUnitVectors(DOWN_AXIS, bisector);
+        } else {
+          this._q0.identity();
+        }
+        this._vScale.setScalar(leg.kneeScale);
+        this._mKnee.compose(leg.kneeWorldPos, this._q0, this._vScale);
+
+        // Knee core glow color (HDR amber normal vs flashing cyan when hydraulic-crippled)
+        if (!this.alive) {
+          this._cKnee.setRGB(0.2, 0.12, 0.08);
+        } else if (leg.crippleTimer > 0) {
+          const pulse = 1.6 + Math.sin(timeSec * 22) * 0.6;
+          this._cKnee.setRGB(0.32 * pulse, 2.2 * pulse, 2.6 * pulse);
+        } else {
+          this._cKnee.setRGB(1.9, 0.92, 0.22);
+        }
+
+        // Grounded foot pad matrix
+        const footYaw = Math.atan2(leg.footPos.x - this.pos.x, leg.footPos.z - this.pos.z);
+        this._q0.setFromAxisAngle(UP_AXIS, footYaw);
+        this._vScale.setScalar(leg.footScale);
+        this._mFoot.compose(leg.footPos, this._q0, this._vScale);
+
+        // 3 articulated claw toe matrices (footMat * clawMountLocal * rotX(clawClench))
+        this._qClaw.setFromAxisAngle(this._v1.set(1, 0, 0), clawClench);
+        this._mClawRot.makeRotationFromQuaternion(this._qClaw);
+        for (let c = 0; c < 3; c++) {
+          this._mClaws[c]
+            .multiplyMatrices(this._mFoot, this.legBatcher.clawMountLocalMatrices[c])
+            .multiply(this._mClawRot);
+        }
+
+        this.legBatcher.updateLeg(
+          leg.batchSlot,
+          this._mUpper,
+          this._mLower,
+          this._mKnee,
+          this._cKnee,
+          this._mFoot,
+          this._mClaws
+        );
+      }
     }
   }
 
   dispose(scene: THREE.Scene): void {
     scene.remove(this.root);
+    this.coneGeo.dispose();
+    this.coneMat.dispose();
+    for (const g of this.ownedGeometries) {
+      g.dispose();
+    }
+    this.ownedGeometries.length = 0;
+    for (const m of this.ownedMaterials) {
+      m.dispose();
+    }
+    this.ownedMaterials.length = 0;
+    this.root.clear();
   }
 }

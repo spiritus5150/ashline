@@ -1,140 +1,437 @@
 #!/usr/bin/env python3
 """
-Headless Blender 4.0 procedural 3D asset generator for ASHLINE.
-Produces 12 metric-scale, UV-unwrapped, PBR-textured .glb assets in public/assets/models/.
+Headless Blender 4.0 AAA procedural 3D asset & rigging pipeline for ASHLINE.
+
+Produces 41 metric-scale, zero-embedded-texture .glb assets in public/assets/models/:
+- 21 named shared PBR materials (remapped by AssetLoader.ts to shared GPU textures)
+- Baked Vertex Color AO (COLOR_0) with ground contact, overhang/crevice darkening & ash dust
+- Consistent world-meter triplanar UVs (0.25-0.33 UV/m for architecture)
+- 3 articulated 24-bone Identity-Rest-Frame SkinnedMesh humanoids
+- 5 socketed weapons with Grip_L, Muzzle_Point, Eject_Port, Mag_Pivot & animated parts
+- Heavy biomechanical Harvester & Stalker TriPod kits with sockets, vent flaps & clawed feet
+- 21+ enterable architectural kits, vehicles, industrial cover, clutter & interactive props
 """
 import math
 import os
+import random
 import bpy
 import bmesh
-from mathutils import Vector, Euler
+from mathutils import Vector, Euler, Matrix
 
 OUT_DIR = "/home/antigravity/ashline/public/assets/models"
-TEX_DIR = "/home/antigravity/ashline/public/assets/textures"
+
+# ==============================================================================
+# 21 EXACT SHARED PBR MATERIAL DEFINITIONS (Zero Embedded PNG Textures!)
+# ==============================================================================
+MAT_DEFS = {
+    "pbr_concrete": {
+        "color": (0.58, 0.57, 0.55, 1.0),
+        "metallic": 0.04,
+        "roughness": 0.88,
+        "double_sided": False,
+    },
+    "pbr_asphalt": {
+        "color": (0.22, 0.23, 0.25, 1.0),
+        "metallic": 0.06,
+        "roughness": 0.56,
+        "double_sided": False,
+    },
+    "pbr_sidewalk": {
+        "color": (0.52, 0.51, 0.49, 1.0),
+        "metallic": 0.04,
+        "roughness": 0.85,
+        "double_sided": False,
+    },
+    "pbr_brick_ruin": {
+        "color": (0.44, 0.25, 0.19, 1.0),
+        "metallic": 0.04,
+        "roughness": 0.90,
+        "double_sided": False,
+    },
+    "pbr_corrugated": {
+        "color": (0.64, 0.66, 0.68, 1.0),
+        "metallic": 0.62,
+        "roughness": 0.58,
+        "double_sided": True,
+    },
+    "pbr_gothic_stone": {
+        "color": (0.45, 0.44, 0.42, 1.0),
+        "metallic": 0.04,
+        "roughness": 0.86,
+        "double_sided": False,
+    },
+    "pbr_rusted_metal": {
+        "color": (0.46, 0.35, 0.28, 1.0),
+        "metallic": 0.68,
+        "roughness": 0.64,
+        "double_sided": False,
+    },
+    "pbr_ash_earth": {
+        "color": (0.24, 0.23, 0.22, 1.0),
+        "metallic": 0.02,
+        "roughness": 0.94,
+        "double_sided": False,
+    },
+    "pbr_sandbag": {
+        "color": (0.46, 0.42, 0.32, 1.0),
+        "metallic": 0.02,
+        "roughness": 0.92,
+        "double_sided": False,
+    },
+    "pbr_window_facade": {
+        "color": (0.11, 0.14, 0.17, 1.0),
+        "metallic": 0.55,
+        "roughness": 0.24,
+        "double_sided": True,
+    },
+    "pbr_carapace": {
+        "color": (0.19, 0.21, 0.25, 1.0),
+        "metallic": 0.84,
+        "roughness": 0.32,
+        "double_sided": False,
+    },
+    "pbr_tactical_fabric": {
+        "color": (0.38, 0.40, 0.37, 1.0),
+        "metallic": 0.05,
+        "roughness": 0.78,
+        "double_sided": True,
+    },
+    "pbr_dark_alloy": {
+        "color": (0.13, 0.14, 0.16, 1.0),
+        "metallic": 0.82,
+        "roughness": 0.38,
+        "double_sided": False,
+    },
+    "pbr_gunmetal": {
+        "color": (0.22, 0.23, 0.26, 1.0),
+        "metallic": 0.88,
+        "roughness": 0.28,
+        "double_sided": False,
+    },
+    "pbr_polymer": {
+        "color": (0.09, 0.095, 0.10, 1.0),
+        "metallic": 0.12,
+        "roughness": 0.76,
+        "double_sided": False,
+    },
+    "pbr_painted_chassis": {
+        "color": (0.72, 0.72, 0.72, 1.0),
+        "metallic": 0.48,
+        "roughness": 0.50,
+        "double_sided": False,
+    },
+    "pbr_emissive_amber": {
+        "color": (1.0, 0.56, 0.14, 1.0),
+        "metallic": 0.10,
+        "roughness": 0.18,
+        "emission": (1.0, 0.48, 0.10, 1.0),
+        "emission_strength": 5.5,
+        "double_sided": False,
+    },
+    "pbr_emissive_crimson": {
+        "color": (1.0, 0.16, 0.08, 1.0),
+        "metallic": 0.10,
+        "roughness": 0.16,
+        "emission": (1.0, 0.12, 0.06, 1.0),
+        "emission_strength": 6.5,
+        "double_sided": False,
+    },
+    "pbr_emissive_cyan": {
+        "color": (0.20, 0.86, 1.0, 1.0),
+        "metallic": 0.12,
+        "roughness": 0.16,
+        "emission": (0.16, 0.84, 1.0, 1.0),
+        "emission_strength": 5.5,
+        "double_sided": False,
+    },
+    "pbr_emissive_emerald": {
+        "color": (0.20, 0.96, 0.54, 1.0),
+        "metallic": 0.12,
+        "roughness": 0.16,
+        "emission": (0.18, 1.0, 0.52, 1.0),
+        "emission_strength": 6.0,
+        "double_sided": False,
+    },
+    "pbr_emissive_visor": {
+        "color": (0.18, 0.65, 0.78, 1.0),
+        "metallic": 0.85,
+        "roughness": 0.14,
+        "emission": (0.22, 0.76, 0.90, 1.0),
+        "emission_strength": 2.8,
+        "double_sided": False,
+    },
+}
+
+_SCENE_MATS: dict[str, bpy.types.Material] = {}
+_USE_BOX_BEVELS: bool = True
 
 
-def clear_scene():
+def clear_scene(arch: bool = False):
+    global _USE_BOX_BEVELS
     bpy.ops.wm.read_factory_settings(use_empty=True)
+    _SCENE_MATS.clear()
+    _USE_BOX_BEVELS = not arch
 
 
-def set_bsdf(bsdf, name, val):
+def _set_bsdf(bsdf, name: str, val):
     if name in bsdf.inputs:
         bsdf.inputs[name].default_value = val
 
 
-def make_pbr_mat(
-    name: str,
-    base_color=(0.18, 0.19, 0.2, 1.0),
-    metallic=0.2,
-    roughness=0.6,
-    emission=(0.0, 0.0, 0.0, 1.0),
-    emission_strength=0.0,
-    tex_prefix: str | None = None,
-    uv_scale: float = 1.0,
-):
+def get_mat(name: str) -> bpy.types.Material:
+    """Return cached exact-named Principled BSDF material wired with VertexColor -> Base Color."""
+    if name in _SCENE_MATS:
+        return _SCENE_MATS[name]
+    if name not in MAT_DEFS:
+        raise ValueError(f"Unknown shared PBR material: {name}")
+    cfg = MAT_DEFS[name]
     mat = bpy.data.materials.new(name=name)
     mat.use_nodes = True
+    mat.use_backface_culling = not cfg.get("double_sided", False)
+
     nt = mat.node_tree
     nt.nodes.clear()
-
     out = nt.nodes.new("ShaderNodeOutputMaterial")
     bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
     nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
 
-    set_bsdf(bsdf, "Base Color", base_color)
-    set_bsdf(bsdf, "Metallic", metallic)
-    set_bsdf(bsdf, "Roughness", roughness)
-    set_bsdf(bsdf, "Emission Color", emission)
-    set_bsdf(bsdf, "Emission", emission)
-    set_bsdf(bsdf, "Emission Strength", emission_strength)
+    # Wire VertexColor ('Col') multiplied with base_color so Blender 4.0 ALWAYS exports COLOR_0
+    vc = nt.nodes.new("ShaderNodeVertexColor")
+    vc.layer_name = "Col"
+    mix = nt.nodes.new("ShaderNodeMix")
+    mix.data_type = "RGBA"
+    mix.blend_type = "MULTIPLY"
+    mix.inputs["Factor"].default_value = 1.0
+    mix.inputs[7].default_value = cfg["color"]
+    nt.links.new(vc.outputs["Color"], mix.inputs[6])
+    nt.links.new(mix.outputs[2], bsdf.inputs["Base Color"])
 
-    if tex_prefix:
-        albedo_p = os.path.join(TEX_DIR, f"{tex_prefix}_albedo.jpg")
-        rough_p = os.path.join(TEX_DIR, f"{tex_prefix}_roughness.png")
-        norm_p = os.path.join(TEX_DIR, f"{tex_prefix}_normal.png")
+    _set_bsdf(bsdf, "Metallic", cfg["metallic"])
+    _set_bsdf(bsdf, "Roughness", cfg["roughness"])
+    em = cfg.get("emission", (0.0, 0.0, 0.0, 1.0))
+    em_s = cfg.get("emission_strength", 0.0)
+    _set_bsdf(bsdf, "Emission Color", em)
+    _set_bsdf(bsdf, "Emission", em)
+    _set_bsdf(bsdf, "Emission Strength", em_s)
 
-        tex_coord = nt.nodes.new("ShaderNodeTexCoord")
-        mapping = nt.nodes.new("ShaderNodeMapping")
-        mapping.inputs["Scale"].default_value = (uv_scale, uv_scale, uv_scale)
-        nt.links.new(tex_coord.outputs["UV"], mapping.inputs["Vector"])
-
-        if os.path.exists(albedo_p):
-            img_a = bpy.data.images.load(albedo_p, check_existing=True)
-            tex_a = nt.nodes.new("ShaderNodeTexImage")
-            tex_a.image = img_a
-            nt.links.new(mapping.outputs["Vector"], tex_a.inputs["Vector"])
-            # Tint multiplication
-            mix = nt.nodes.new("ShaderNodeMix")
-            mix.data_type = "RGBA"
-            mix.blend_type = "MULTIPLY"
-            mix.inputs["Factor"].default_value = 0.65
-            mix.inputs[7].default_value = base_color
-            nt.links.new(tex_a.outputs["Color"], mix.inputs[6])
-            nt.links.new(mix.outputs[2], bsdf.inputs["Base Color"])
-
-        if os.path.exists(rough_p):
-            img_r = bpy.data.images.load(rough_p, check_existing=True)
-            img_r.colorspace_settings.name = "Non-Color"
-            tex_r = nt.nodes.new("ShaderNodeTexImage")
-            tex_r.image = img_r
-            nt.links.new(mapping.outputs["Vector"], tex_r.inputs["Vector"])
-            nt.links.new(tex_r.outputs["Color"], bsdf.inputs["Roughness"])
-
-        if os.path.exists(norm_p):
-            img_n = bpy.data.images.load(norm_p, check_existing=True)
-            img_n.colorspace_settings.name = "Non-Color"
-            tex_n = nt.nodes.new("ShaderNodeTexImage")
-            tex_n.image = img_n
-            nt.links.new(mapping.outputs["Vector"], tex_n.inputs["Vector"])
-            nmap = nt.nodes.new("ShaderNodeNormalMap")
-            nmap.inputs["Strength"].default_value = 0.85
-            nt.links.new(tex_n.outputs["Color"], nmap.inputs["Color"])
-            nt.links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
-
+    _SCENE_MATS[name] = mat
     return mat
 
 
-def finalize_mesh_uv_and_smooth(obj, smooth=True, angle_limit=66.0):
-    bpy.context.view_layer.objects.active = obj
-    obj.select_set(True)
-    if smooth:
-        for p in obj.data.polygons:
-            p.use_smooth = True
-    # Box/Smart UV projection in bmesh
+def lin_to_srgb(c: float) -> float:
+    c = max(0.0, min(1.0, c))
+    if c <= 0.0031308:
+        return 12.92 * c
+    return 1.055 * (c ** (1.0 / 2.4)) - 0.055
+
+
+def smoothstep(edge0: float, edge1: float, x: float) -> float:
+    if edge1 == edge0:
+        return 1.0 if x >= edge1 else 0.0
+    t = max(0.0, min(1.0, (x - edge0) / (edge1 - edge0)))
+    return t * t * (3.0 - 2.0 * t)
+
+
+def clamp(v: float, lo: float, hi: float) -> float:
+    return lo if v < lo else (hi if v > hi else v)
+
+
+def finalize_mesh(
+    obj: bpy.types.Object,
+    uv_scale: float = 0.28,
+    smooth: bool = True,
+    ground_ao: bool = True,
+    ao_min: float = 0.48,
+    tint=(1.0, 1.0, 1.0),
+    z_offset: float = 0.0,
+    recalc_normals: bool = True,
+    per_vert_tints: dict[int, tuple[float, float, float]] | None = None,
+    recess_zones: list[tuple[float, float, float, float, float, float, float]] | None = None,
+):
+    """
+    Projects consistent world-meter triplanar UVs and bakes linear Vertex Color AO (COLOR_0):
+    - Ground contact darkening (z < 0.70m -> ~0.50)
+    - Overhang / underside darkening (n.z < -0.25 -> ~0.58)
+    - Local bmesh geometric concavity crevice darkening
+    - Subtle upward ash dusting lift (n.z > 0.55)
+    - Optional recess_zones: list of (minx, maxx, miny, maxy, minz, maxz, factor)
+    """
+    mesh = obj.data
     bm = bmesh.new()
-    bm.from_mesh(obj.data)
+    bm.from_mesh(mesh)
+    if recalc_normals and len(bm.faces) > 0:
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    bm.normal_update()
+    bm.verts.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+
     uv_layer = bm.loops.layers.uv.verify()
+    col_layer = bm.loops.layers.color.verify()
+
+    loc = obj.location
+    # Precompute per-vertex concavity factor from dihedral angles of incident faces
+    vert_concavity: list[float] = [1.0] * len(bm.verts)
+    for v in bm.verts:
+        conc = 0.0
+        n_edges = 0
+        for e in v.link_edges:
+            if len(e.link_faces) == 2:
+                f0, f1 = e.link_faces[0], e.link_faces[1]
+                # Vector from edge midpoint to f1 center dotted with f0 normal:
+                # positive => concave inner corner!
+                c1 = f1.calc_center_median()
+                mid = (e.verts[0].co + e.verts[1].co) * 0.5
+                d = (c1 - mid)
+                if d.length_squared > 1e-9:
+                    dot_in = d.normalized().dot(f0.normal)
+                    if dot_in > 0.12:
+                        conc += min(1.0, dot_in)
+                n_edges += 1
+        if n_edges > 0 and conc > 0.0:
+            vert_concavity[v.index] = clamp(1.0 - 0.28 * (conc / max(1, n_edges * 0.55)), 0.62, 1.0)
+
+    # Also compute bounding box for relative height subtle gradient on tall meshes
+    if len(bm.verts) > 0:
+        min_z = min(v.co.z + loc.z + z_offset for v in bm.verts)
+        max_z = max(v.co.z + loc.z + z_offset for v in bm.verts)
+        span_z = max(0.25, max_z - min_z)
+    else:
+        min_z, span_z = 0.0, 1.0
+
     for face in bm.faces:
-        n = face.normal
-        ax, ay, az = abs(n.x), abs(n.y), abs(n.z)
+        face.smooth = smooth
+        fn = face.normal
+        ax, ay, az = abs(fn.x), abs(fn.y), abs(fn.z)
+
         for loop in face.loops:
-            co = loop.vert.co
+            v = loop.vert
+            co = v.co
+            wx = co.x + loc.x
+            wy = co.y + loc.y
+            wz = co.z + loc.z + z_offset
+
+            # Triplanar world-meter UV projection
             if az >= ax and az >= ay:
-                loop[uv_layer].uv = (co.x * 0.25 + 0.5, co.y * 0.25 + 0.5)
+                loop[uv_layer].uv = (wx * uv_scale + 0.5, wy * uv_scale + 0.5)
             elif ax >= ay:
-                loop[uv_layer].uv = (co.y * 0.25 + 0.5, co.z * 0.25 + 0.5)
+                loop[uv_layer].uv = (wy * uv_scale + 0.5, wz * uv_scale + 0.5)
             else:
-                loop[uv_layer].uv = (co.x * 0.25 + 0.5, co.z * 0.25 + 0.5)
-    bm.to_mesh(obj.data)
+                loop[uv_layer].uv = (wx * uv_scale + 0.5, wz * uv_scale + 0.5)
+
+            # Use smooth vertex normal for smooth meshes, face normal for flat architecture
+            n = v.normal if (smooth and v.normal.length_squared > 1e-6) else fn
+
+            # 1. Ground contact AO
+            ao = 1.0
+            if ground_ao:
+                g_f = smoothstep(0.0, 0.72, max(0.0, wz))
+                ao *= ao_min + (1.0 - ao_min) * g_f
+
+            # 2. Underside / overhang darkening vs upward ash dusting
+            if n.z < -0.15:
+                under = smoothstep(-0.15, -0.85, n.z)
+                ao *= 1.0 - 0.36 * under
+            elif n.z > 0.45:
+                up = smoothstep(0.45, 0.95, n.z)
+                ao *= 1.0 + 0.08 * up
+
+            # 3. Geometric crevice concavity
+            ao *= vert_concavity[v.index]
+
+            # 4. Gentle vertical ambient gradient for non-ground tall elements
+            h_norm = clamp((wz - min_z) / span_z, 0.0, 1.0)
+            ao *= 0.90 + 0.12 * h_norm
+
+            # 5. Optional explicit interior / alcove recess zones
+            if recess_zones:
+                for (x0, x1, y0, y1, z0, z1, fac) in recess_zones:
+                    if x0 <= wx <= x1 and y0 <= wy <= y1 and z0 <= wz <= z1:
+                        ao *= fac
+
+            # Slight cool shadow shift in crevices, warm-neutral ash dust on tops
+            vt = per_vert_tints.get(v.index, tint) if per_vert_tints else tint
+            dust = max(0.0, n.z - 0.55) * 0.09
+            r = clamp(ao * vt[0] + dust * 0.8, 0.18, 1.0)
+            g = clamp(ao * vt[1] + dust * 0.8, 0.18, 1.0)
+            b = clamp(ao * vt[2] * (1.03 if ao < 0.72 else 1.0) + dust * 0.85, 0.18, 1.0)
+
+            loop[col_layer] = (lin_to_srgb(r), lin_to_srgb(g), lin_to_srgb(b), 1.0)
+
+    bm.to_mesh(mesh)
     bm.free()
-    obj.select_set(False)
+    if len(mesh.color_attributes) > 0:
+        mesh.color_attributes.active_color_index = 0
+        mesh.color_attributes.render_color_index = 0
 
 
-def new_mesh_obj(name: str, bm: bmesh.types.BMesh, mat=None, location=(0, 0, 0), smooth=True):
+def new_mesh_obj(
+    name: str,
+    bm: bmesh.types.BMesh,
+    mat_name: str | list[str],
+    location=(0.0, 0.0, 0.0),
+    rotation=(0.0, 0.0, 0.0),
+    parent: bpy.types.Object | None = None,
+    uv_scale: float = 0.28,
+    smooth: bool = True,
+    ground_ao: bool = True,
+    ao_min: float = 0.48,
+    tint=(1.0, 1.0, 1.0),
+    z_offset: float = 0.0,
+    recalc_normals: bool = True,
+    per_vert_tints: dict[int, tuple[float, float, float]] | None = None,
+    recess_zones=None,
+) -> bpy.types.Object:
     mesh = bpy.data.meshes.new(name)
     bm.normal_update()
     bm.to_mesh(mesh)
     bm.free()
+
     obj = bpy.data.objects.new(name, mesh)
     bpy.context.collection.objects.link(obj)
     obj.location = location
-    if mat:
-        obj.data.materials.append(mat)
-    finalize_mesh_uv_and_smooth(obj, smooth=smooth)
+    obj.rotation_euler = rotation
+    if parent is not None:
+        obj.parent = parent
+
+    if isinstance(mat_name, (list, tuple)):
+        for mn in mat_name:
+            obj.data.materials.append(get_mat(mn))
+    else:
+        obj.data.materials.append(get_mat(mat_name))
+
+    finalize_mesh(
+        obj,
+        uv_scale=uv_scale,
+        smooth=smooth,
+        ground_ao=ground_ao,
+        ao_min=ao_min,
+        tint=tint,
+        z_offset=z_offset,
+        recalc_normals=recalc_normals,
+        per_vert_tints=per_vert_tints,
+        recess_zones=recess_zones,
+    )
     return obj
 
 
-def export_glb(filename: str):
+def add_empty(
+    name: str,
+    location=(0.0, 0.0, 0.0),
+    rotation=(0.0, 0.0, 0.0),
+    parent: bpy.types.Object | None = None,
+    size: float = 0.1,
+) -> bpy.types.Object:
+    obj = bpy.data.objects.new(name, None)
+    obj.empty_display_size = size
+    obj.location = location
+    obj.rotation_euler = rotation
+    bpy.context.collection.objects.link(obj)
+    if parent is not None:
+        obj.parent = parent
+    return obj
+
+
+def export_glb(filename: str, skinned: bool = False):
     path = os.path.join(OUT_DIR, filename)
     bpy.ops.object.select_all(action="SELECT")
     bpy.ops.export_scene.gltf(
@@ -142,23 +439,37 @@ def export_glb(filename: str):
         export_format="GLB",
         use_selection=True,
         export_yup=True,
-        export_apply=True,
+        export_apply=False,
         export_normals=True,
+        export_colors=True,
         export_materials="EXPORT",
+        export_skins=skinned,
+        export_def_bones=skinned,
+        export_animations=False,
     )
     size_kb = os.path.getsize(path) / 1024.0
-    print(f"[GLB] Exported {filename} ({size_kb:.1f} KB)")
+    print(f"[GLB] Exported {filename:<36s} {size_kb:6.1f} KB")
 
 
-def add_cylinder_bm(bm, r1, r2, depth, segs=16, loc=(0, 0, 0), rot=(0, 0, 0)):
-    mat = Euler(rot, "XYZ").to_matrix().to_4x4()
-    mat.translation = Vector(loc)
-    bmesh.ops.create_cone(
-        bm, cap_ends=True, cap_tris=False, segments=segs, radius1=r1, radius2=r2, depth=depth, matrix=mat
-    )
+# ==============================================================================
+# SCULPTURAL BMESH GEOMETRY HELPERS
+# ==============================================================================
+def _tag_faces(faces, mat_idx: int):
+    if mat_idx != 0:
+        for f in faces:
+            if f.is_valid:
+                f.material_index = mat_idx
 
 
-def add_box_bm(bm, size=(1, 1, 1), loc=(0, 0, 0), rot=(0, 0, 0), bevel=0.0):
+def add_box_bm(
+    bm: bmesh.types.BMesh,
+    size=(1.0, 1.0, 1.0),
+    loc=(0.0, 0.0, 0.0),
+    rot=(0.0, 0.0, 0.0),
+    bevel: float = 0.0,
+    bevel_segs: int = 1,
+    mat_idx: int = 0,
+):
     mat = Euler(rot, "XYZ").to_matrix().to_4x4()
     mat.translation = Vector(loc)
     ret = bmesh.ops.create_cube(bm, size=1.0)
@@ -168,540 +479,3276 @@ def add_box_bm(bm, size=(1, 1, 1), loc=(0, 0, 0), rot=(0, 0, 0), bevel=0.0):
         v.co.y *= size[1]
         v.co.z *= size[2]
         v.co = mat @ v.co
-    if bevel > 0.0:
+    if bevel > 0.0 and _USE_BOX_BEVELS:
         edges = list({e for v in verts for e in v.link_edges})
-        bmesh.ops.bevel(bm, geom=edges, offset=bevel, segments=2, affect="EDGES")
+        bev = bmesh.ops.bevel(bm, geom=edges, offset=bevel, segments=bevel_segs, affect="EDGES")
+        verts = [v for v in (set(verts) | set(bev.get("verts", []))) if v.is_valid]
+    faces = list({f for v in verts for f in v.link_faces if f.is_valid})
+    _tag_faces(faces, mat_idx)
+    return verts
 
 
-def add_sphere_bm(bm, radius=1.0, scale=(1, 1, 1), loc=(0, 0, 0), rot=(0, 0, 0), segs=20, rings=12):
+def add_cylinder_bm(
+    bm: bmesh.types.BMesh,
+    r1: float,
+    r2: float,
+    depth: float,
+    segs: int = 12,
+    loc=(0.0, 0.0, 0.0),
+    rot=(0.0, 0.0, 0.0),
+    cap: bool = True,
+    mat_idx: int = 0,
+):
+    mat = Euler(rot, "XYZ").to_matrix().to_4x4()
+    mat.translation = Vector(loc)
+    ret = bmesh.ops.create_cone(
+        bm,
+        cap_ends=cap,
+        cap_tris=False,
+        segments=segs,
+        radius1=r1,
+        radius2=r2,
+        depth=depth,
+        matrix=mat,
+    )
+    verts = ret["verts"]
+    faces = list({f for v in verts for f in v.link_faces})
+    _tag_faces(faces, mat_idx)
+    return verts
+
+
+def add_sphere_bm(
+    bm: bmesh.types.BMesh,
+    radius: float = 1.0,
+    scale=(1.0, 1.0, 1.0),
+    loc=(0.0, 0.0, 0.0),
+    rot=(0.0, 0.0, 0.0),
+    segs: int = 14,
+    rings: int = 8,
+    mat_idx: int = 0,
+):
     mat = Euler(rot, "XYZ").to_matrix().to_4x4()
     mat.translation = Vector(loc)
     ret = bmesh.ops.create_uvsphere(bm, u_segments=segs, v_segments=rings, radius=radius)
-    for v in ret["verts"]:
+    verts = ret["verts"]
+    for v in verts:
         v.co.x *= scale[0]
         v.co.y *= scale[1]
         v.co.z *= scale[2]
         v.co = mat @ v.co
+    faces = list({f for v in verts for f in v.link_faces})
+    _tag_faces(faces, mat_idx)
+    return verts
+
+
+def add_prism_bm(
+    bm: bmesh.types.BMesh,
+    profile_2d: list[tuple[float, float]],
+    depth: float,
+    axis: str = "X",
+    loc=(0.0, 0.0, 0.0),
+    rot=(0.0, 0.0, 0.0),
+    mat_idx: int = 0,
+):
+    """
+    Extrude a 2D polygon profile along axis ('X', 'Y', or 'Z'), centered at 0 along that axis.
+    - axis='X': profile is (Y, Z), extruded along X in [-depth/2, +depth/2]
+    - axis='Y': profile is (X, Z), extruded along Y in [-depth/2, +depth/2]
+    - axis='Z': profile is (X, Y), extruded along Z in [-depth/2, +depth/2]
+    """
+    mat = Euler(rot, "XYZ").to_matrix().to_4x4()
+    mat.translation = Vector(loc)
+    half = depth * 0.5
+    v_a = []
+    v_b = []
+    for u, w in profile_2d:
+        if axis == "X":
+            pa = Vector((-half, u, w))
+            pb = Vector((+half, u, w))
+        elif axis == "Y":
+            pa = Vector((u, -half, w))
+            pb = Vector((u, +half, w))
+        else:
+            pa = Vector((u, w, -half))
+            pb = Vector((u, w, +half))
+        v_a.append(bm.verts.new(mat @ pa))
+        v_b.append(bm.verts.new(mat @ pb))
+
+    n = len(profile_2d)
+    created_faces = []
+    try:
+        created_faces.append(bm.faces.new(list(reversed(v_a))))
+    except ValueError:
+        pass
+    try:
+        created_faces.append(bm.faces.new(v_b))
+    except ValueError:
+        pass
+    for i in range(n):
+        j = (i + 1) % n
+        try:
+            created_faces.append(bm.faces.new([v_a[i], v_a[j], v_b[j], v_b[i]]))
+        except ValueError:
+            pass
+    _tag_faces(created_faces, mat_idx)
+    return v_a + v_b
+
+
+def add_loft_rings_bm(
+    bm: bmesh.types.BMesh,
+    rings_pts: list[list[Vector]],
+    cap_start: bool = True,
+    cap_end: bool = True,
+    closed_u: bool = True,
+    mat_idx: int = 0,
+):
+    """Bridge a sequence of equal-length 3D vertex rings into a smooth sculpted shell."""
+    n_rings = len(rings_pts)
+    n_seg = len(rings_pts[0])
+    ring_verts: list[list[bmesh.types.BMVert]] = []
+    all_verts = []
+    for ring in rings_pts:
+        rv = [bm.verts.new(p) for p in ring]
+        ring_verts.append(rv)
+        all_verts.extend(rv)
+
+    created_faces = []
+    for r in range(n_rings - 1):
+        r0 = ring_verts[r]
+        r1 = ring_verts[r + 1]
+        count = n_seg if closed_u else (n_seg - 1)
+        for i in range(count):
+            j = (i + 1) % n_seg
+            try:
+                created_faces.append(bm.faces.new([r0[i], r0[j], r1[j], r1[i]]))
+            except ValueError:
+                pass
+    if cap_start and closed_u and n_seg >= 3:
+        try:
+            created_faces.append(bm.faces.new(list(reversed(ring_verts[0]))))
+        except ValueError:
+            pass
+    if cap_end and closed_u and n_seg >= 3:
+        try:
+            created_faces.append(bm.faces.new(ring_verts[-1]))
+        except ValueError:
+            pass
+    _tag_faces(created_faces, mat_idx)
+    return all_verts
+
+
+def add_elliptical_loft_bm(
+    bm: bmesh.types.BMesh,
+    specs: list[tuple[float, float, float, float, float]],
+    segs: int = 12,
+    cap_start: bool = True,
+    cap_end: bool = True,
+    mat_idx: int = 0,
+    squircle: float = 0.0,
+):
+    """
+    Create a sculpted vertical loft from specs = [(cx, cy, z, rx, ry), ...].
+    squircle in [0, 1] blends ellipse toward rounded rectangle for tactical torsos/helmets.
+    """
+    rings = []
+    for (cx, cy, z, rx, ry) in specs:
+        ring = []
+        for i in range(segs):
+            a = (i / segs) * math.tau
+            ca, sa = math.cos(a), math.sin(a)
+            if squircle > 0.0:
+                p = 1.0 - 0.35 * squircle
+                ca = math.copysign(abs(ca) ** p, ca)
+                sa = math.copysign(abs(sa) ** p, sa)
+            ring.append(Vector((cx + ca * rx, cy + sa * ry, z)))
+        rings.append(ring)
+    return add_loft_rings_bm(bm, rings, cap_start=cap_start, cap_end=cap_end, mat_idx=mat_idx)
+
+
+def add_tube_path_bm(
+    bm: bmesh.types.BMesh,
+    points: list[Vector],
+    radii: list[float],
+    segs: int = 8,
+    cap_start: bool = True,
+    cap_end: bool = True,
+    mat_idx: int = 0,
+):
+    """Sweep a tapered circular cross-section along an arbitrary 3D polyline."""
+    rings = []
+    n = len(points)
+    prev_up = Vector((0.0, 0.0, 1.0))
+    for i, pt in enumerate(points):
+        if i == 0:
+            tan = (points[1] - points[0]).normalized()
+        elif i == n - 1:
+            tan = (points[-1] - points[-2]).normalized()
+        else:
+            t1 = (points[i] - points[i - 1]).normalized()
+            t2 = (points[i + 1] - points[i]).normalized()
+            tan = (t1 + t2)
+            tan = tan.normalized() if tan.length_squared > 1e-6 else t2
+
+        if abs(tan.dot(prev_up)) > 0.96:
+            ref = Vector((1.0, 0.0, 0.0)) if abs(tan.x) < 0.9 else Vector((0.0, 1.0, 0.0))
+        else:
+            ref = prev_up
+        side = tan.cross(ref).normalized()
+        up = side.cross(tan).normalized()
+        prev_up = up
+
+        rad = radii[i]
+        ring = []
+        for s in range(segs):
+            ang = (s / segs) * math.tau
+            ring.append(pt + side * (math.cos(ang) * rad) + up * (math.sin(ang) * rad))
+        rings.append(ring)
+    return add_loft_rings_bm(bm, rings, cap_start=cap_start, cap_end=cap_end, mat_idx=mat_idx)
+
+
+def add_gothic_arch_bm(
+    bm: bmesh.types.BMesh,
+    span: float,
+    rise: float,
+    rib_w: float,
+    rib_d: float,
+    loc=(0.0, 0.0, 0.0),
+    rot=(0.0, 0.0, 0.0),
+    segs_half: int = 7,
+    mat_idx: int = 0,
+):
+    """
+    Build a pointed Gothic stone arch spanning [-span/2, +span/2] in local X,
+    springing from z=0 up to pointed apex z=rise, extruded along Y by rib_d.
+    """
+    mat = Euler(rot, "XYZ").to_matrix().to_4x4()
+    mat.translation = Vector(loc)
+    half = span * 0.5
+    # Left & right pointed arcs
+    all_v = []
+    for side in (-1.0, 1.0):
+        pts = []
+        for k in range(segs_half + 1):
+            t = k / segs_half
+            # Pointed Gothic profile: horizontal eases in, vertical rises steeply
+            ang = t * (math.pi * 0.44)
+            x = side * half * (1.0 - math.sin(ang) / math.sin(math.pi * 0.44))
+            z = rise * math.sin(t * math.pi * 0.5) ** 0.82
+            pts.append(Vector((x, 0.0, z)))
+        # Build rectangular stone rib segments along the curve
+        rings = []
+        for k, pt in enumerate(pts):
+            if k == 0:
+                tan = (pts[1] - pts[0]).normalized()
+            elif k == len(pts) - 1:
+                tan = (pts[-1] - pts[-2]).normalized()
+            else:
+                tan = (pts[k + 1] - pts[k - 1]).normalized()
+            # Outward normal in XZ plane
+            out_n = Vector((side * abs(tan.z), 0.0, abs(tan.x))).normalized()
+            if k == len(pts) - 1:
+                out_n = Vector((0.0, 0.0, 1.0))
+            p_in = pt - out_n * (rib_w * 0.5)
+            p_out = pt + out_n * (rib_w * 0.5)
+            hd = rib_d * 0.5
+            ring = [
+                mat @ Vector((p_in.x, -hd, p_in.z)),
+                mat @ Vector((p_out.x, -hd, p_out.z)),
+                mat @ Vector((p_out.x, +hd, p_out.z)),
+                mat @ Vector((p_in.x, +hd, p_in.z)),
+            ]
+            rings.append(ring)
+        all_v.extend(add_loft_rings_bm(bm, rings, cap_start=True, cap_end=True, mat_idx=mat_idx))
+    return all_v
 
 
 # ==============================================================================
-# 1. TRIPOD HARVESTER BODY (~11m wide, ~8m tall, forward = -Y -> glTF +Z)
+# 24-BONE IDENTITY-REST-FRAME HUMANOID SKELETON FRAMEWORK (Contract #9)
+# glTF (gx, gy, gz) <-> Blender (gx, -gz, gy); +X=Left, -X=Right, -Y=Fwd, +Z=Up
 # ==============================================================================
-def build_tripod_harvester_body():
-    clear_scene()
-    m_carapace = make_pbr_mat(
-        "mat_carapace", (0.24, 0.25, 0.28, 1), metallic=0.82, roughness=0.35, tex_prefix="carapace", uv_scale=1.6
-    )
-    m_dark_alloy = make_pbr_mat("mat_dark_alloy", (0.07, 0.08, 0.09, 1), metallic=0.88, roughness=0.4)
-    m_eye = make_pbr_mat(
-        "mat_eye_glow",
-        (1.0, 0.45, 0.1, 1),
-        metallic=0.1,
-        roughness=0.15,
-        emission=(1.0, 0.42, 0.08, 1),
-        emission_strength=6.5,
-    )
-    m_vent = make_pbr_mat(
-        "mat_vent_glow",
-        (0.25, 0.78, 0.95, 1),
-        metallic=0.2,
-        roughness=0.2,
-        emission=(0.2, 0.75, 1.0, 1),
-        emission_strength=4.5,
-    )
+HUMANOID_BONES = [
+    # (name, parent, (gx, gy, gz))
+    ("Rig_Root", None, (0.0, 0.0, 0.0)),
+    ("Pelvis", "Rig_Root", (0.0, 0.95, 0.0)),
+    ("Spine", "Pelvis", (0.0, 1.07, 0.0)),
+    ("Chest", "Spine", (0.0, 1.24, 0.0)),
+    ("Neck", "Chest", (0.0, 1.47, 0.01)),
+    ("Head", "Neck", (0.0, 1.56, 0.02)),
+    ("Backpack_Bone", "Chest", (0.0, 1.30, -0.17)),
+    ("Shoulder_R", "Chest", (-0.15, 1.41, 0.0)),
+    ("UpperArm_R", "Shoulder_R", (-0.21, 1.40, 0.0)),
+    ("Forearm_R", "UpperArm_R", (-0.21, 1.12, 0.0)),
+    ("Hand_R", "Forearm_R", (-0.21, 0.86, 0.0)),
+    ("Shoulder_L", "Chest", (0.15, 1.41, 0.0)),
+    ("UpperArm_L", "Shoulder_L", (0.21, 1.40, 0.0)),
+    ("Forearm_L", "UpperArm_L", (0.21, 1.12, 0.0)),
+    ("Hand_L", "Forearm_L", (0.21, 0.86, 0.0)),
+    ("Thigh_R", "Pelvis", (-0.105, 0.91, 0.0)),
+    ("Shin_R", "Thigh_R", (-0.105, 0.48, 0.0)),
+    ("Foot_R", "Shin_R", (-0.105, 0.08, 0.02)),
+    ("Thigh_L", "Pelvis", (0.105, 0.91, 0.0)),
+    ("Shin_L", "Thigh_L", (0.105, 0.48, 0.0)),
+    ("Foot_L", "Shin_L", (0.105, 0.08, 0.02)),
+    ("CoatTail_B", "Pelvis", (0.0, 0.90, -0.14)),
+    ("CoatTail_R", "Pelvis", (-0.17, 0.90, -0.02)),
+    ("CoatTail_L", "Pelvis", (0.17, 0.90, -0.02)),
+]
 
-    # Main layered carapace hood
-    bm = bmesh.new()
-    add_sphere_bm(bm, radius=4.8, scale=(1.22, 1.45, 0.62), loc=(0, 0.2, 1.3))
-    # Sculpt brow forward (-Y) and dorsal spine sweep (+Y)
-    for v in bm.verts:
-        if v.co.y < -2.0:
-            v.co.z -= (abs(v.co.y) - 2.0) * 0.28
-            v.co.x *= 0.88
-        if v.co.y > 1.5:
-            v.co.z += (v.co.y - 1.5) * 0.22
-            v.co.x *= 0.72
-        # Flared manta side wings
-        if abs(v.co.x) > 3.2:
-            v.co.z -= (abs(v.co.x) - 3.2) * 0.42
-    # Layered armor ribs
-    for i in range(4):
-        z_off = 2.4 - i * 0.45
-        y_off = -1.6 + i * 1.55
-        add_box_bm(bm, size=(6.4 - i * 0.9, 1.8, 0.55), loc=(0, y_off, z_off), rot=(0.24, 0, 0), bevel=0.12)
-    # Lower mechanical belly cowling & mandible cheek armor
-    add_cylinder_bm(bm, 3.2, 1.8, 2.8, segs=12, loc=(0, 0.0, -0.7))
-    add_box_bm(bm, size=(1.1, 3.4, 2.2), loc=(-2.3, -2.6, 0.0), rot=(-0.25, 0.12, -0.22), bevel=0.1)
-    add_box_bm(bm, size=(1.1, 3.4, 2.2), loc=(2.3, -2.6, 0.0), rot=(-0.25, -0.12, 0.22), bevel=0.1)
-    # Dorsal sensor spines
-    for sx in (-1.2, 0.0, 1.2):
-        add_cylinder_bm(bm, 0.22, 0.04, 2.8, segs=8, loc=(sx, 2.6, 3.4), rot=(-0.55, 0, 0))
-    new_mesh_obj("Harvester_Carapace", bm, m_carapace)
 
-    # Dark mechanical chassis & 3 hip socket housings (at 120 deg)
+def gltf_to_blender(gx: float, gy: float, gz: float) -> Vector:
+    return Vector((gx, -gz, gy))
+
+
+def create_humanoid_armature(name: str = "Humanoid_Armature", scale_x: float = 1.0, scale_y: float = 1.0) -> bpy.types.Object:
+    """Create the exact 24-bone Identity-Rest-Frame armature verified for Blender 4.0.2 glTF export."""
+    arm_data = bpy.data.armatures.new(name)
+    arm_obj = bpy.data.objects.new(name, arm_data)
+    bpy.context.collection.objects.link(arm_obj)
+    bpy.context.view_layer.objects.active = arm_obj
+    bpy.ops.object.mode_set(mode="EDIT")
+
+    created: dict[str, bpy.types.EditBone] = {}
+    for bname, pname, (gx, gy, gz) in HUMANOID_BONES:
+        eb = arm_data.edit_bones.new(bname)
+        # Keep exact canonical glTF joint coordinates for Rig_Root..Foot/CoatTail
+        bx = gx * (scale_x if bname not in ("Rig_Root", "Pelvis", "Spine", "Chest", "Neck", "Head") else 1.0)
+        bz = gy * (scale_y if bname != "Rig_Root" else 1.0)
+        by = -gz
+        eb.head = Vector((bx, by, bz))
+        eb.tail = eb.head + Vector((0.0, 0.0, 0.12))
+        eb.use_connect = False
+        eb.use_deform = True
+        eb.align_roll(Vector((0.0, -1.0, 0.0)))
+        if pname is not None:
+            eb.parent = created[pname]
+        created[bname] = eb
+
+    bpy.ops.object.mode_set(mode="OBJECT")
+    return arm_obj
+
+
+def cosine_blend(z: float, z0: float, z1: float) -> float:
+    """Smooth 0 -> 1 cosine transition as z moves from z0 to z1."""
+    if z1 == z0:
+        return 1.0 if z >= z1 else 0.0
+    t = clamp((z - z0) / (z1 - z0), 0.0, 1.0)
+    return 0.5 - 0.5 * math.cos(t * math.pi)
+
+
+class SkinnedMeshBuilder:
+    """Accumulates sculpted multi-material anatomical parts with exact smooth cosine bone weights."""
+
+    def __init__(self, mat_names: list[str]):
+        self.bm = bmesh.new()
+        self.mat_names = mat_names
+        # Map BMVert -> dict[bone_name, weight]
+        self.weights: dict[bmesh.types.BMVert, dict[str, float]] = {}
+        # Map BMVert -> (r, g, b) tint
+        self.tints: dict[bmesh.types.BMVert, tuple[float, float, float]] = {}
+
+    def assign_rigid(self, verts, bone: str, tint=(1.0, 1.0, 1.0)):
+        for v in verts:
+            self.weights[v] = {bone: 1.0}
+            self.tints[v] = tint
+
+    def assign_vertical_chain(self, verts, stops: list[tuple[float, str]], blend_half: float = 0.055, tint=(1.0, 1.0, 1.0)):
+        """
+        Assign smooth cosine-blended weights along Z across an ordered list of (z_center, bone_name).
+        stops must be sorted ascending by z_center.
+        """
+        for v in verts:
+            z = v.co.z
+            wmap: dict[str, float] = {}
+            if len(stops) == 1:
+                wmap[stops[0][1]] = 1.0
+            else:
+                # Find interval
+                if z <= stops[0][0]:
+                    wmap[stops[0][1]] = 1.0
+                elif z >= stops[-1][0]:
+                    wmap[stops[-1][1]] = 1.0
+                else:
+                    for i in range(len(stops) - 1):
+                        za, ba = stops[i]
+                        zb, bb = stops[i + 1]
+                        if za <= z <= zb:
+                            mid = 0.5 * (za + zb)
+                            # Blend around midpoint +/- blend_half
+                            bh = min(blend_half, 0.45 * (zb - za))
+                            t = cosine_blend(z, mid - bh, mid + bh)
+                            if 1.0 - t > 1e-4:
+                                wmap[ba] = 1.0 - t
+                            if t > 1e-4:
+                                wmap[bb] = t
+                            break
+            self.weights[v] = wmap
+            self.tints[v] = tint
+
+    def assign_custom(self, verts, fn, tint=(1.0, 1.0, 1.0)):
+        for v in verts:
+            raw = fn(v.co)
+            tot = sum(raw.values())
+            if tot > 1e-6:
+                self.weights[v] = {k: val / tot for k, val in raw.items() if val > 1e-4}
+            else:
+                self.weights[v] = {"Pelvis": 1.0}
+            self.tints[v] = tint
+
+    def build_object(
+        self,
+        name: str,
+        arm_obj: bpy.types.Object,
+        uv_scale: float = 0.9,
+        smooth: bool = True,
+        ground_ao: bool = True,
+        ao_min: float = 0.58,
+    ) -> bpy.types.Object:
+        self.bm.verts.ensure_lookup_table()
+        # Capture weights & tints by integer index before to_mesh
+        idx_weights: list[dict[str, float]] = []
+        idx_tints: dict[int, tuple[float, float, float]] = {}
+        for i, v in enumerate(self.bm.verts):
+            idx_weights.append(self.weights.get(v, {"Pelvis": 1.0}))
+            if v in self.tints:
+                idx_tints[i] = self.tints[v]
+
+        obj = new_mesh_obj(
+            name,
+            self.bm,
+            self.mat_names,
+            parent=arm_obj,
+            uv_scale=uv_scale,
+            smooth=smooth,
+            ground_ao=ground_ao,
+            ao_min=ao_min,
+            recalc_normals=True,
+            per_vert_tints=idx_tints,
+        )
+
+        # Create vertex groups for all 24 bones
+        vgs: dict[str, bpy.types.VertexGroup] = {}
+        for bname, _, _ in HUMANOID_BONES:
+            vgs[bname] = obj.vertex_groups.new(name=bname)
+
+        for vi, wmap in enumerate(idx_weights):
+            for bname, w in wmap.items():
+                if w > 1e-4 and bname in vgs:
+                    vgs[bname].add([vi], w, "REPLACE")
+
+        mod = obj.modifiers.new("Armature", "ARMATURE")
+        mod.object = arm_obj
+        return obj
+
+
+# ==============================================================================
+# PART 2: HERO & ENTERABLE ARCHITECTURAL KITS (7 + 1 Compat Alias)
+# ==============================================================================
+
+def _add_rebar_cluster(bm, origins: list[tuple[float, float, float]], direction: Vector, length: float = 1.1, seed: int = 1):
+    rng = random.Random(seed)
+    d = direction.normalized()
+    for (ox, oy, oz) in origins:
+        p0 = Vector((ox, oy, oz))
+        mid = p0 + d * (length * 0.55) + Vector((rng.uniform(-0.12, 0.12), rng.uniform(-0.12, 0.12), rng.uniform(-0.18, 0.08)))
+        p2 = p0 + d * (length * rng.uniform(0.8, 1.25)) + Vector((rng.uniform(-0.22, 0.22), rng.uniform(-0.22, 0.22), rng.uniform(-0.32, 0.05)))
+        add_tube_path_bm(bm, [p0, mid, p2], [0.022, 0.020, 0.018], segs=5)
+
+
+# ------------------------------------------------------------------------------
+# 1. BUILDING STOREFRONT ENTERABLE (14 x 10 x 14m)
+#    Open ground floor: 4.2m front (-Y), 2.4m rear (+Y), 2.8m side breach (-X)
+#    Solid y=3.8m ceiling slab, 2 upper stories w/ recessed pbr_window_facade,
+#    exterior fire escape (+X) & rooftop HVAC
+# ------------------------------------------------------------------------------
+def build_building_storefront_enterable():
+    clear_scene(arch=True)
+    W, D = 14.0, 10.0
+    hw, hd = W * 0.5, D * 0.5
+    wall_t = 0.55
+
+    # --- Structural Concrete: floor slab, columns, ceiling slab, cornice bands, parapet, interior counter ---
+    bm_c = bmesh.new()
+    # Ground floor slab (flush low threshold so walking in is seamless)
+    add_box_bm(bm_c, size=(W - 0.1, D - 0.1, 0.08), loc=(0, 0, 0.04))
+    # Solid Ceiling Slab at Z = 3.8m (blocks TriPod LOS & heat-rays)
+    add_box_bm(bm_c, size=(W + 0.35, D + 0.35, 0.50), loc=(0, 0, 3.85), bevel=0.05)
+    # Upper floor belt cornices & roof slab
+    add_box_bm(bm_c, size=(W + 0.30, D + 0.30, 0.42), loc=(0, 0, 8.25), bevel=0.04)
+    add_box_bm(bm_c, size=(W + 0.45, D + 0.45, 0.52), loc=(0, 0, 12.65), bevel=0.05)
+
+    # Corner & storefront structural concrete piers (full height)
+    for sx in (-hw + 0.45, hw - 0.45):
+        for sy in (-hd + 0.45, hd - 0.45):
+            add_box_bm(bm_c, size=(0.92, 0.92, 12.7), loc=(sx, sy, 6.35), bevel=0.04)
+    # Front storefront door jamb piers (X = +/- 2.45 -> 4.2m clear opening [-2.1, +2.1])
+    for sx in (-2.48, 2.48):
+        add_box_bm(bm_c, size=(0.76, 0.72, 3.65), loc=(sx, -hd + 0.36, 1.825), bevel=0.03)
+    # Front lintel beam above storefront opening & display windows
+    add_box_bm(bm_c, size=(W - 0.6, 0.75, 0.65), loc=(0, -hd + 0.36, 3.35), bevel=0.03)
+    # Front low storefront display kick-walls (left & right of 4.2m entrance)
+    for sx in (-4.65, 4.65):
+        add_box_bm(bm_c, size=(3.8, 0.55, 0.92), loc=(sx, -hd + 0.32, 0.46), bevel=0.03)
+    # Interior structural columns (cover inside shop!)
+    add_box_bm(bm_c, size=(0.68, 0.68, 3.65), loc=(-3.4, 0.2, 1.825), bevel=0.03)
+    add_box_bm(bm_c, size=(0.68, 0.68, 3.65), loc=(3.4, -0.4, 1.825), bevel=0.03)
+    # Interior L-shaped ruined shop counter (crouch cover, height 1.12m)
+    add_box_bm(bm_c, size=(3.6, 0.72, 1.12), loc=(3.2, 2.2, 0.56), bevel=0.04)
+    add_box_bm(bm_c, size=(0.72, 1.8, 1.12), loc=(1.75, 3.1, 0.56), bevel=0.04)
+    # Shattered rooftop parapet (jagged urban ruin silhouette up to Z=14.0m)
+    add_box_bm(bm_c, size=(5.6, 0.48, 1.25), loc=(-4.1, -hd + 0.25, 13.45), rot=(0, 0.04, 0), bevel=0.04)
+    add_box_bm(bm_c, size=(4.4, 0.48, 0.95), loc=(4.6, -hd + 0.25, 13.30), rot=(0, -0.06, 0), bevel=0.04)
+    add_box_bm(bm_c, size=(8.2, 0.48, 1.10), loc=(2.4, hd - 0.25, 13.38), bevel=0.04)
+    add_box_bm(bm_c, size=(0.48, 6.4, 1.15), loc=(-hw + 0.25, -1.6, 13.40), bevel=0.04)
+    add_box_bm(bm_c, size=(0.48, 8.8, 0.95), loc=(hw - 0.25, 0.4, 13.30), bevel=0.04)
+    # Upper window sills & lintels (deep 3D shadow relief)
+    for fz in (4.95, 9.35):
+        for wx in (-4.4, 0.0, 4.4):
+            add_box_bm(bm_c, size=(2.65, 0.42, 0.22), loc=(wx, -hd - 0.05, fz), bevel=0.02)
+            add_box_bm(bm_c, size=(2.65, 0.36, 0.26), loc=(wx, -hd - 0.02, fz + 2.35), bevel=0.02)
+            add_box_bm(bm_c, size=(2.65, 0.42, 0.22), loc=(wx, hd + 0.05, fz), bevel=0.02)
+            add_box_bm(bm_c, size=(2.65, 0.36, 0.26), loc=(wx, hd + 0.02, fz + 2.35), bevel=0.02)
+        for wy in (-2.2, 2.2):
+            for side_x in (-hw - 0.04, hw + 0.04):
+                add_box_bm(bm_c, size=(0.38, 2.45, 0.22), loc=(side_x, wy, fz), bevel=0.02)
+                add_box_bm(bm_c, size=(0.34, 2.45, 0.24), loc=(side_x, wy, fz + 2.35), bevel=0.02)
+    # Blasted concrete debris flanking -X side breach
+    add_box_bm(bm_c, size=(0.75, 0.9, 0.55), loc=(-hw - 0.25, -1.75, 0.38), rot=(0.12, 0.14, 0.4), bevel=0.04)
+    add_box_bm(bm_c, size=(0.65, 0.7, 0.42), loc=(-hw + 0.4, 1.7, 0.28), rot=(-0.08, 0.12, -0.35), bevel=0.04)
+
+    recess = [(-6.4, 6.4, -4.4, 4.4, 0.0, 3.85, 0.74)]
+    new_mesh_obj("Storefront_Concrete", bm_c, "pbr_concrete", smooth=False, recess_zones=recess)
+
+    # --- Brick Ruin Walls (ground walls with openings + upper story masonry piers) ---
+    bm_b = bmesh.new()
+    # Rear ground wall (+Y = +5.0) with 2.4m wide central alley door (X in [-1.2, +1.2], Z < 3.0)
+    add_box_bm(bm_b, size=(5.3, wall_t, 3.65), loc=(-4.15, hd - 0.28, 1.825))
+    add_box_bm(bm_b, size=(5.3, wall_t, 3.65), loc=(4.15, hd - 0.28, 1.825))
+    add_box_bm(bm_b, size=(2.5, wall_t, 0.72), loc=(0.0, hd - 0.28, 3.30))
+    # Left ground wall (-X = -7.0) with 2.8m blasted side breach (Y in [-1.4, +1.4], Z < 3.05)
+    add_box_bm(bm_b, size=(wall_t, 3.25, 3.65), loc=(-hw + 0.28, -3.22, 1.825))
+    add_box_bm(bm_b, size=(wall_t, 3.25, 3.65), loc=(-hw + 0.28, 3.22, 1.825))
+    add_box_bm(bm_b, size=(wall_t, 2.9, 0.62), loc=(-hw + 0.28, 0.0, 3.38))
+    # Right ground wall (+X = +7.0) solid
+    add_box_bm(bm_b, size=(wall_t, D - 0.9, 3.65), loc=(hw - 0.28, 0.0, 1.825))
+
+    # Upper 2 stories masonry piers between recessed windows (front/rear + sides)
+    for fz in (4.10, 8.45):
+        fh = 4.05
+        # Spandrel bands below/above windows
+        add_box_bm(bm_b, size=(W - 0.7, wall_t, 0.85), loc=(0, -hd + 0.28, fz + 0.42))
+        add_box_bm(bm_b, size=(W - 0.7, wall_t, 0.85), loc=(0, -hd + 0.28, fz + 3.62))
+        add_box_bm(bm_b, size=(W - 0.7, wall_t, 0.85), loc=(0, hd - 0.28, fz + 0.42))
+        add_box_bm(bm_b, size=(W - 0.7, wall_t, 0.85), loc=(0, hd - 0.28, fz + 3.62))
+        # Vertical piers front & rear (leaving 2.4m wide window bays at X = -4.4, 0, +4.4)
+        for px in (-6.15, -2.2, 2.2, 6.15):
+            pw = 1.15 if abs(px) > 5 else 2.0
+            add_box_bm(bm_b, size=(pw, wall_t, fh), loc=(px, -hd + 0.28, fz + fh * 0.5))
+            add_box_bm(bm_b, size=(pw, wall_t, fh), loc=(px, hd - 0.28, fz + fh * 0.5))
+        # Side upper walls with 2 window bays at Y = -2.2, +2.2
+        for sx in (-hw + 0.28, hw - 0.28):
+            add_box_bm(bm_b, size=(wall_t, D - 0.7, 0.85), loc=(sx, 0, fz + 0.42))
+            add_box_bm(bm_b, size=(wall_t, D - 0.7, 0.85), loc=(sx, 0, fz + 3.62))
+            for py, pd in ((-4.15, 1.3), (0.0, 2.0), (4.15, 1.3)):
+                add_box_bm(bm_b, size=(wall_t, pd, fh), loc=(sx, py, fz + fh * 0.5))
+    new_mesh_obj("Storefront_Brick", bm_b, "pbr_brick_ruin", smooth=False, recess_zones=recess)
+
+    # --- Recessed Upper Story Window Facade (solid opaque dark interior shell recessed 0.4m) ---
+    bm_w = bmesh.new()
+    add_box_bm(bm_w, size=(W - 1.15, D - 1.15, 8.2), loc=(0, 0, 8.3))
+    new_mesh_obj("Storefront_Windows", bm_w, "pbr_window_facade", smooth=False, ground_ao=False, tint=(0.85, 0.88, 0.92))
+
+    # --- Rusted Metal: Awning, Fire Escape (+X), Rooftop HVAC, Breach Rebar, Broken Shop Mullions ---
     bm_m = bmesh.new()
-    add_cylinder_bm(bm_m, 2.5, 2.2, 2.0, segs=18, loc=(0, 0, -0.9))
-    for i in range(3):
-        ang = math.radians(i * 120 + 90)
-        hx = math.cos(ang) * 3.1
-        hy = math.sin(ang) * 3.1
-        add_sphere_bm(bm_m, radius=1.05, scale=(1, 1, 0.9), loc=(hx, hy, -1.1), segs=14, rings=10)
-        add_cylinder_bm(bm_m, 0.72, 0.72, 1.4, segs=12, loc=(hx * 0.75, hy * 0.75, -0.7), rot=(math.pi / 2, 0, ang + math.pi / 2))
-    # Eye bezel housing
-    add_cylinder_bm(bm_m, 1.55, 1.35, 1.3, segs=24, loc=(0, -4.6, 0.35), rot=(math.pi / 2, 0, 0))
-    # Twin side optics bezels
-    add_cylinder_bm(bm_m, 0.62, 0.5, 0.9, segs=16, loc=(-2.05, -4.1, 0.8), rot=(math.pi / 2, 0, 0.22))
-    add_cylinder_bm(bm_m, 0.62, 0.5, 0.9, segs=16, loc=(2.05, -4.1, 0.8), rot=(math.pi / 2, 0, -0.22))
-    new_mesh_obj("Harvester_Frame", bm_m, m_dark_alloy)
-
-    # Central glowing Eye_Core (targetable critical weak point!)
-    bm_e = bmesh.new()
-    add_sphere_bm(bm_e, radius=1.12, scale=(1.0, 0.55, 1.0), loc=(0, -5.05, 0.35), segs=22, rings=14)
-    add_sphere_bm(bm_e, radius=0.4, scale=(1.0, 0.6, 1.0), loc=(-2.12, -4.45, 0.8), segs=14, rings=10)
-    add_sphere_bm(bm_e, radius=0.4, scale=(1.0, 0.6, 1.0), loc=(2.12, -4.45, 0.8), segs=14, rings=10)
-    new_mesh_obj("Eye_Core", bm_e, m_eye)
-
-    # Underside Heat-Ray Emitter barrel
-    bm_h = bmesh.new()
-    add_cylinder_bm(bm_h, 0.55, 0.34, 2.2, segs=16, loc=(0, -3.2, -1.65), rot=(math.radians(72), 0, 0))
-    add_sphere_bm(bm_h, radius=0.42, loc=(0, -4.25, -1.98), segs=14, rings=10)
-    new_mesh_obj("HeatRay_Emitter", bm_h, m_dark_alloy)
-
-    # Dorsal & Rear Exposed Cooling Vents (3x critical weak point!)
-    bm_v = bmesh.new()
-    add_box_bm(bm_v, size=(1.5, 1.8, 0.7), loc=(-1.3, 3.2, 1.9), rot=(-0.3, 0, 0), bevel=0.06)
-    add_box_bm(bm_v, size=(1.5, 1.8, 0.7), loc=(1.3, 3.2, 1.9), rot=(-0.3, 0, 0), bevel=0.06)
-    new_mesh_obj("Vent_Core", bm_v, m_vent)
-
-    export_glb("tripod_harvester_body.glb")
-
-
-# ==============================================================================
-# 2. TRIPOD LEG SEGMENT (unit length 0 -> -1 along glTF Y == Blender Z)
-# ==============================================================================
-def build_tripod_leg_segment():
-    clear_scene()
-    m_carapace = make_pbr_mat(
-        "mat_carapace", (0.22, 0.23, 0.26, 1), metallic=0.82, roughness=0.35, tex_prefix="carapace", uv_scale=2.0
+    # Front steel storefront awning overhang (Z=3.55m, extends 1.15m forward)
+    add_box_bm(bm_m, size=(12.6, 1.25, 0.14), loc=(0, -hd - 0.55, 3.50), rot=(0.14, 0, 0), bevel=0.02)
+    for ax in (-5.8, -2.5, 2.5, 5.8):
+        add_cylinder_bm(bm_m, 0.03, 0.03, 1.4, segs=6, loc=(ax, -hd - 0.52, 4.02), rot=(0.95, 0, 0))
+    # Shattered ground display window steel mullions
+    for sx in (-5.4, -3.9, 3.9, 5.4):
+        add_box_bm(bm_m, size=(0.07, 0.09, 2.15), loc=(sx, -hd + 0.34, 2.0))
+    # Exterior zig-zag fire escape on +X wall (starts at Z=4.0m, above head height!)
+    for fz in (4.15, 8.35):
+        add_box_bm(bm_m, size=(1.05, 4.2, 0.08), loc=(hw + 0.52, 0.0, fz))
+        # Guardrails
+        add_box_bm(bm_m, size=(0.05, 4.2, 0.05), loc=(hw + 1.02, 0.0, fz + 0.95))
+        for ry in (-2.0, -0.65, 0.65, 2.0):
+            add_box_bm(bm_m, size=(0.05, 0.05, 0.98), loc=(hw + 1.02, ry, fz + 0.48))
+        for by in (-1.9, 1.9):
+            add_box_bm(bm_m, size=(1.05, 0.06, 0.06), loc=(hw + 0.52, by, fz + 0.95))
+    # Diagonal fire escape stair stringer between Z=4.15 and Z=8.35
+    add_box_bm(bm_m, size=(0.65, 4.8, 0.12), loc=(hw + 0.52, 0.0, 6.25), rot=(0.92, 0, 0))
+    # Drop ladder hanging down to Z=2.7m
+    for ly in (-1.75, -1.35):
+        add_cylinder_bm(bm_m, 0.025, 0.025, 2.2, segs=6, loc=(hw + 0.95, ly, 3.8))
+    # Rooftop HVAC machinery & exhaust ducts
+    add_box_bm(bm_m, size=(2.6, 1.9, 1.35), loc=(-2.2, 1.2, 13.55), bevel=0.05)
+    add_box_bm(bm_m, size=(1.5, 1.4, 1.05), loc=(2.4, -1.0, 13.40), bevel=0.04)
+    add_cylinder_bm(bm_m, 0.35, 0.35, 1.2, segs=10, loc=(-2.2, 1.2, 14.35))
+    add_box_bm(bm_m, size=(3.8, 0.42, 0.38), loc=(0.1, 1.2, 13.25))
+    # Breach rebar spikes on -X wall opening
+    _add_rebar_cluster(
+        bm_m,
+        [(-hw + 0.25, -1.45, 0.9), (-hw + 0.25, -1.45, 2.1), (-hw + 0.25, 1.45, 1.3), (-hw + 0.25, 1.45, 2.4)],
+        Vector((0.0, 1.0, -0.15)),
+        length=0.65,
+        seed=11,
     )
-    m_hydraulic = make_pbr_mat("mat_hydraulic", (0.45, 0.47, 0.5, 1), metallic=0.95, roughness=0.22)
+    new_mesh_obj("Storefront_Metal", bm_m, "pbr_rusted_metal", smooth=False, uv_scale=0.5)
 
-    bm = bmesh.new()
-    # Main tapered biomechanical strut from z=0 to z=-1
-    add_cylinder_bm(bm, 0.08, 0.14, 1.0, segs=12, loc=(0, 0, -0.5))
-    # Armored outer rib shield
-    add_box_bm(bm, size=(0.24, 0.18, 0.72), loc=(0, -0.06, -0.48), bevel=0.03)
-    # Knee/ankle collar cuffs
-    add_sphere_bm(bm, radius=0.16, scale=(1, 1, 0.8), loc=(0, 0, -0.04), segs=12, rings=8)
-    add_sphere_bm(bm, radius=0.12, scale=(1, 1, 0.8), loc=(0, 0, -0.96), segs=12, rings=8)
-    new_mesh_obj("Leg_Armor", bm, m_carapace)
-
-    bm_h = bmesh.new()
-    # Dual shiny hydraulic piston rods running alongside strut
-    add_cylinder_bm(bm_h, 0.032, 0.032, 0.88, segs=10, loc=(-0.09, 0.09, -0.5))
-    add_cylinder_bm(bm_h, 0.032, 0.032, 0.88, segs=10, loc=(0.09, 0.09, -0.5))
-    new_mesh_obj("Leg_Pistons", bm_h, m_hydraulic)
-
-    export_glb("tripod_leg_segment.glb")
+    export_glb("building_storefront_enterable.glb")
 
 
-# ==============================================================================
-# 3. TRIPOD STALKER-PROBE BODY (Agile 7m recon hunter chassis)
-# ==============================================================================
-def build_tripod_stalker_body():
-    clear_scene()
-    m_carapace = make_pbr_mat(
-        "mat_carapace", (0.2, 0.22, 0.24, 1), metallic=0.84, roughness=0.32, tex_prefix="carapace", uv_scale=2.2
-    )
-    m_dark = make_pbr_mat("mat_dark", (0.06, 0.07, 0.08, 1), metallic=0.9, roughness=0.38)
-    m_eye = make_pbr_mat(
-        "mat_stalker_eye",
-        (1.0, 0.18, 0.08, 1),
-        metallic=0.1,
-        roughness=0.12,
-        emission=(1.0, 0.14, 0.05, 1),
-        emission_strength=7.0,
-    )
-    m_core = make_pbr_mat(
-        "mat_stalker_core",
-        (1.0, 0.55, 0.1, 1),
-        metallic=0.2,
-        roughness=0.2,
-        emission=(1.0, 0.5, 0.08, 1),
-        emission_strength=4.5,
-    )
-
-    bm = bmesh.new()
-    # Sleek angular predator carapace
-    add_sphere_bm(bm, radius=1.25, scale=(1.05, 1.55, 0.58), loc=(0, 0.1, 0.2))
-    add_box_bm(bm, size=(2.2, 1.6, 0.42), loc=(0, -0.35, 0.55), rot=(0.25, 0, 0), bevel=0.08)
-    # Forward mandible prongs
-    add_box_bm(bm, size=(0.35, 1.4, 0.45), loc=(-0.7, -1.35, -0.1), rot=(-0.2, 0, -0.15), bevel=0.05)
-    add_box_bm(bm, size=(0.35, 1.4, 0.45), loc=(0.7, -1.35, -0.1), rot=(-0.2, 0, 0.15), bevel=0.05)
-    # Twin radio/sensor antennae sweeping back
-    add_cylinder_bm(bm, 0.06, 0.015, 2.1, segs=8, loc=(-0.45, 1.55, 1.1), rot=(-0.72, 0, 0.12))
-    add_cylinder_bm(bm, 0.06, 0.015, 2.1, segs=8, loc=(0.45, 1.55, 1.1), rot=(-0.72, 0, -0.12))
-    new_mesh_obj("Stalker_Carapace", bm, m_carapace)
-
-    bm_d = bmesh.new()
-    add_cylinder_bm(bm_d, 0.72, 0.55, 0.75, segs=12, loc=(0, 0, -0.35))
-    add_cylinder_bm(bm_d, 0.48, 0.44, 0.55, segs=16, loc=(0, -1.45, 0.08), rot=(math.pi / 2, 0, 0))
-    new_mesh_obj("Stalker_Frame", bm_d, m_dark)
-
-    bm_e = bmesh.new()
-    add_sphere_bm(bm_e, radius=0.38, scale=(1.0, 0.6, 1.0), loc=(0, -1.68, 0.08), segs=16, rings=10)
-    new_mesh_obj("Eye_Core", bm_e, m_eye)
+# ------------------------------------------------------------------------------
+# 2. BUILDING APARTMENT SHELL (14 x 12 x 22m)
+#    Covered front ground arcade, recessed balconies, blasted upper corner w/ rebar
+# ------------------------------------------------------------------------------
+def build_building_apartment_shell():
+    clear_scene(arch=True)
+    W, D = 14.0, 12.0
+    hw, hd = W * 0.5, D * 0.5
 
     bm_c = bmesh.new()
-    add_cylinder_bm(bm_c, 0.34, 0.34, 0.9, segs=12, loc=(0, 1.55, 0.2), rot=(0, math.pi / 2, 0))
-    new_mesh_obj("WeakPoint_Core", bm_c, m_core)
+    # Covered ground arcade columns along front (-Y = -5.55)
+    for cx in (-6.4, -2.15, 2.15, 6.4):
+        add_box_bm(bm_c, size=(0.95, 0.95, 4.3), loc=(cx, -hd + 0.52, 2.15), bevel=0.05)
+    # Recessed ground arcade floor & back lobby wall plinth
+    add_box_bm(bm_c, size=(W, D, 0.14), loc=(0, 0, 0.07))
+    add_box_bm(bm_c, size=(W - 0.6, 8.8, 4.2), loc=(0, 1.4, 2.1))
 
-    export_glb("tripod_stalker_body.glb")
+    # Floor slabs at Z = 4.2, 7.7, 11.2, 14.7, 18.2 (top 2 cut short at blasted +X/-Y corner!)
+    for idx, fz in enumerate((4.2, 7.7, 11.2, 14.7, 18.2)):
+        if idx < 3:
+            add_box_bm(bm_c, size=(W + 0.3, D + 0.3, 0.45), loc=(0, 0, fz), bevel=0.04)
+        else:
+            # Blasted upper-right corner (+X, -Y) torn off!
+            add_box_bm(bm_c, size=(9.2, D + 0.2, 0.45), loc=(-2.5, 0, fz), bevel=0.04)
+            add_box_bm(bm_c, size=(5.2, 6.8, 0.45), loc=(4.5, 2.6, fz), bevel=0.04)
+            # Hanging tilted broken concrete slab chunk at blast edge
+            add_box_bm(bm_c, size=(2.6, 2.2, 0.35), loc=(3.2, -1.6, fz - 0.55), rot=(0.35, 0.42, -0.2), bevel=0.04)
 
+    # Vertical concrete frame pilasters
+    for px in (-6.55, -2.15, 2.15, 6.55):
+        h_front = 14.5 if px > 4.0 else 19.6
+        add_box_bm(bm_c, size=(0.82, 0.82, h_front), loc=(px, -hd + 0.42, h_front * 0.5), bevel=0.04)
+        add_box_bm(bm_c, size=(0.82, 0.82, 19.6), loc=(px, hd - 0.42, 9.8), bevel=0.04)
+    for py in (-2.0, 2.0):
+        add_box_bm(bm_c, size=(0.82, 0.82, 19.6), loc=(-hw + 0.42, py, 9.8), bevel=0.04)
+        h_r = 15.2 if py < 0 else 19.6
+        add_box_bm(bm_c, size=(0.82, 0.82, h_r), loc=(hw - 0.42, py, h_r * 0.5), bevel=0.04)
 
-# ==============================================================================
-# 4. SURVIVOR CHARACTER (~1.8m, articulated origins at shoulder/hip/neck)
-# ==============================================================================
-def build_survivor_character():
-    clear_scene()
-    m_coat = make_pbr_mat("mat_survivor_coat", (0.16, 0.18, 0.15, 1), metallic=0.05, roughness=0.88)
-    m_gear = make_pbr_mat("mat_survivor_gear", (0.1, 0.11, 0.11, 1), metallic=0.35, roughness=0.68)
-    m_visor = make_pbr_mat(
-        "mat_survivor_visor",
-        (0.12, 0.18, 0.22, 1),
-        metallic=0.9,
-        roughness=0.12,
-        emission=(0.25, 0.65, 0.78, 1),
-        emission_strength=1.2,
+    # Recessed/cantilevered apartment balconies on front & left facade
+    for fz in (7.7, 11.2, 14.7):
+        add_box_bm(bm_c, size=(3.9, 1.35, 0.22), loc=(-4.35, -hd - 0.52, fz), bevel=0.03)
+        add_box_bm(bm_c, size=(3.9, 1.35, 0.22), loc=(0.0, -hd - 0.52, fz), bevel=0.03)
+        if fz < 14.0:
+            add_box_bm(bm_c, size=(3.9, 1.35, 0.22), loc=(4.35, -hd - 0.52, fz), bevel=0.03)
+        add_box_bm(bm_c, size=(1.2, 3.6, 0.22), loc=(-hw - 0.48, 0.0, fz), bevel=0.03)
+
+    # Rooftop shattered parapet + elevator shaft bulkhead reaching Z=22.0m
+    add_box_bm(bm_c, size=(4.4, 4.2, 3.6), loc=(-2.2, 2.2, 20.1), bevel=0.05)
+    add_box_bm(bm_c, size=(8.6, 0.45, 1.2), loc=(-2.7, -hd + 0.25, 19.0), bevel=0.04)
+    add_box_bm(bm_c, size=(13.6, 0.45, 1.3), loc=(0.0, hd - 0.25, 19.05), bevel=0.04)
+    add_box_bm(bm_c, size=(0.45, 11.5, 1.1), loc=(-hw + 0.25, 0.0, 18.95), bevel=0.04)
+    new_mesh_obj("Apt_Concrete", bm_c, "pbr_concrete", smooth=False, recess_zones=[(-6.2, 6.2, -5.6, -2.9, 0.0, 4.2, 0.65)])
+
+    # Brick infill panels between concrete slabs
+    bm_b = bmesh.new()
+    for fz in (4.4, 7.9, 11.4, 14.9):
+        # Back & left walls intact
+        add_box_bm(bm_b, size=(W - 1.2, 0.45, 1.05), loc=(0, hd - 0.25, fz + 0.52))
+        add_box_bm(bm_b, size=(0.45, D - 1.2, 1.05), loc=(-hw + 0.25, 0, fz + 0.52))
+        if fz < 14.0:
+            add_box_bm(bm_b, size=(W - 1.2, 0.45, 1.05), loc=(0, -hd + 0.25, fz + 0.52))
+            add_box_bm(bm_b, size=(0.45, D - 1.2, 1.05), loc=(hw - 0.25, 0, fz + 0.52))
+        else:
+            add_box_bm(bm_b, size=(8.6, 0.45, 1.05), loc=(-2.5, -hd + 0.25, fz + 0.52))
+            add_box_bm(bm_b, size=(0.45, 6.4, 1.05), loc=(hw - 0.25, 2.5, fz + 0.52))
+    new_mesh_obj("Apt_Brick", bm_b, "pbr_brick_ruin", smooth=False)
+
+    # Recessed dark window core (cut away at blasted corner!)
+    bm_w = bmesh.new()
+    add_box_bm(bm_w, size=(W - 1.35, D - 1.35, 9.6), loc=(0, 0, 9.0))
+    add_box_bm(bm_w, size=(8.4, D - 1.35, 4.6), loc=(-2.2, 0, 16.0))
+    add_box_bm(bm_w, size=(4.4, 5.8, 4.6), loc=(4.2, 2.4, 16.0))
+    new_mesh_obj("Apt_Windows", bm_w, "pbr_window_facade", smooth=False, ground_ao=False, tint=(0.82, 0.86, 0.90))
+
+    # Rusted metal balcony railings & bristling rebar at blasted upper corner
+    bm_m = bmesh.new()
+    for fz in (7.7, 11.2, 14.7):
+        bx_list = (-4.35, 0.0, 4.35) if fz < 14.0 else (-4.35, 0.0)
+        for bx in bx_list:
+            add_box_bm(bm_m, size=(3.8, 0.06, 0.06), loc=(bx, -hd - 1.15, fz + 1.0))
+            add_box_bm(bm_m, size=(3.8, 0.05, 0.05), loc=(bx, -hd - 1.15, fz + 0.52))
+            for rx in (-1.85, -0.6, 0.6, 1.85):
+                add_box_bm(bm_m, size=(0.05, 0.05, 1.0), loc=(bx + rx, -hd - 1.15, fz + 0.52))
+    _add_rebar_cluster(
+        bm_m,
+        [(2.0, -3.5, 14.7), (2.0, -2.2, 14.7), (3.4, -0.8, 14.7), (5.0, -0.8, 14.7),
+         (2.0, -4.0, 18.2), (2.0, -2.0, 18.2), (4.2, -0.8, 18.2), (6.0, -0.8, 18.2)],
+        Vector((0.7, -0.7, -0.25)),
+        length=1.45,
+        seed=22,
     )
+    # Rooftop water tower / radio aerial mast
+    add_cylinder_bm(bm_m, 0.05, 0.02, 2.8, segs=6, loc=(-1.2, 2.6, 23.0))
+    new_mesh_obj("Apt_Metal", bm_m, "pbr_rusted_metal", smooth=False, uv_scale=0.5)
 
-    # Torso (origin at pelvis/center z=1.05)
-    bm_t = bmesh.new()
-    add_box_bm(bm_t, size=(0.46, 0.28, 0.62), loc=(0, 0, 0.18), bevel=0.06)
-    # Coat skirt flair
-    add_cylinder_bm(bm_t, 0.28, 0.22, 0.36, segs=12, loc=(0, 0, -0.18))
-    # Chest rig pouches
-    add_box_bm(bm_t, size=(0.38, 0.08, 0.22), loc=(0, -0.16, 0.14), bevel=0.02)
-    new_mesh_obj("Torso", bm_t, m_coat, location=(0, 0, 1.05))
-
-    # Head + Hood + Respirator Visor (origin at neck z=1.48)
-    bm_h = bmesh.new()
-    add_sphere_bm(bm_h, radius=0.145, scale=(0.95, 1.1, 1.05), loc=(0, 0.02, 0.12), segs=16, rings=10)
-    add_box_bm(bm_h, size=(0.18, 0.12, 0.09), loc=(0, -0.11, 0.13), bevel=0.02)
-    new_mesh_obj("Head", bm_h, m_gear, location=(0, 0, 1.48))
-
-    bm_v = bmesh.new()
-    add_box_bm(bm_v, size=(0.15, 0.04, 0.065), loc=(0, -0.16, 0.15), bevel=0.01)
-    new_mesh_obj("Visor", bm_v, m_visor, location=(0, 0, 1.48))
-
-    # Backpack + Radio Antenna (origin at upper back)
-    bm_bp = bmesh.new()
-    add_box_bm(bm_bp, size=(0.34, 0.2, 0.44), loc=(0, 0.22, 0.15), bevel=0.04)
-    add_cylinder_bm(bm_bp, 0.012, 0.005, 0.42, segs=6, loc=(0.13, 0.25, 0.48))
-    new_mesh_obj("Backpack", bm_bp, m_gear, location=(0, 0, 1.08))
-
-    # Left & Right Arms (origin at shoulder z=1.35)
-    for side, sx in (("L", -0.3), ("R", 0.3)):
-        bm_a = bmesh.new()
-        add_cylinder_bm(bm_a, 0.072, 0.055, 0.56, segs=10, loc=(0, 0, -0.26))
-        add_sphere_bm(bm_a, radius=0.08, loc=(0, 0, -0.02), segs=10, rings=6)
-        new_mesh_obj(f"Arm_{side}", bm_a, m_coat, location=(sx, 0, 1.35))
-
-    # Left & Right Legs (origin at hip z=0.84)
-    for side, sx in (("L", -0.12), ("R", 0.12)):
-        bm_l = bmesh.new()
-        add_cylinder_bm(bm_l, 0.09, 0.068, 0.72, segs=10, loc=(0, 0, -0.38))
-        # Tactical boot
-        add_box_bm(bm_l, size=(0.11, 0.24, 0.12), loc=(0, -0.04, -0.78), bevel=0.02)
-        new_mesh_obj(f"Leg_{side}", bm_l, m_gear, location=(sx, 0, 0.84))
-
-    export_glb("survivor_character.glb")
+    export_glb("building_apartment_shell.glb")
 
 
-# ==============================================================================
-# 5. WEAPON CARBINE (~0.85m, barrel pointing toward -Y -> glTF +Z)
-# ==============================================================================
-def build_weapon_carbine():
-    clear_scene()
-    m_gun = make_pbr_mat("mat_gun_steel", (0.14, 0.15, 0.16, 1), metallic=0.88, roughness=0.32)
-    m_poly = make_pbr_mat("mat_gun_poly", (0.07, 0.07, 0.08, 1), metallic=0.15, roughness=0.72)
-    m_optic = make_pbr_mat("mat_gun_optic", (0.9, 0.25, 0.1, 1), emission=(1, 0.25, 0.1, 1), emission_strength=3.0)
+# ------------------------------------------------------------------------------
+# 3. BUILDING WAREHOUSE ENTERABLE (20 x 14 x 9m)
+#    Opposite 5m open roll-up bays (-Y/+Y), side door (-X), pitched corrugated roof
+#    with blown skylight trusses + interior steel I-beam portal frames
+# ------------------------------------------------------------------------------
+def build_building_warehouse_enterable():
+    clear_scene(arch=True)
+    W, D = 20.0, 14.0
+    hw, hd = W * 0.5, D * 0.5
+    eave_z, ridge_z = 6.0, 9.0
+
+    # --- Concrete foundation, lower 2.1m dado walls, loading dock bumper & cover blocks ---
+    bm_c = bmesh.new()
+    # Floor slab
+    add_box_bm(bm_c, size=(W - 0.1, D - 0.1, 0.10), loc=(0, 0, 0.05))
+    # Front (-Y = -7) & Rear (+Y = +7) dado walls leaving 5.0m open bays X in [-2.5, +2.5]
+    for sy in (-hd + 0.25, hd - 0.25):
+        add_box_bm(bm_c, size=(7.4, 0.5, 2.15), loc=(-6.25, sy, 1.075), bevel=0.03)
+        add_box_bm(bm_c, size=(7.4, 0.5, 2.15), loc=(6.25, sy, 1.075), bevel=0.03)
+    # West (-X = -10) dado wall leaving 2.6m side door Y in [-1.3, +1.3]
+    add_box_bm(bm_c, size=(0.5, 5.65, 2.15), loc=(-hw + 0.25, -4.15, 1.075), bevel=0.03)
+    add_box_bm(bm_c, size=(0.5, 5.65, 2.15), loc=(-hw + 0.25, 4.15, 1.075), bevel=0.03)
+    # East (+X = +10) solid dado wall
+    add_box_bm(bm_c, size=(0.5, D - 0.2, 2.15), loc=(hw - 0.25, 0.0, 1.075), bevel=0.03)
+    # Exterior concrete loading-dock steps/curb at West door & interior concrete pallet cover
+    add_box_bm(bm_c, size=(1.1, 3.4, 0.22), loc=(-hw - 0.55, 0.0, 0.11), bevel=0.03)
+    add_box_bm(bm_c, size=(2.6, 1.3, 1.15), loc=(6.4, 3.2, 0.58), bevel=0.04)
+    add_box_bm(bm_c, size=(1.6, 2.2, 1.15), loc=(-6.6, -2.8, 0.58), bevel=0.04)
+    recess = [(-9.5, 9.5, -6.5, 6.5, 0.0, 6.0, 0.78)]
+    new_mesh_obj("Warehouse_Concrete", bm_c, "pbr_concrete", smooth=False, recess_zones=recess)
+
+    # --- Corrugated Steel Upper Walls, Half-Open Roll-up Shutters & Pitched Roof Panels ---
+    bm_cor = bmesh.new()
+    # Front & Rear upper corrugated walls + half-jammed shutters over 5m bays (Z = 4.4..6.0m)
+    for sy in (-hd + 0.18, hd - 0.18):
+        add_box_bm(bm_cor, size=(7.45, 0.22, 3.9), loc=(-6.25, sy, 4.08))
+        add_box_bm(bm_cor, size=(7.45, 0.22, 3.9), loc=(6.25, sy, 4.08))
+        add_box_bm(bm_cor, size=(5.2, 0.26, 1.65), loc=(0.0, sy, 5.20))
+    # West & East upper corrugated walls + triangular gable peaks!
+    add_box_bm(bm_cor, size=(0.22, 5.65, 3.9), loc=(-hw + 0.18, -4.15, 4.08))
+    add_box_bm(bm_cor, size=(0.22, 5.65, 3.9), loc=(-hw + 0.18, 4.15, 4.08))
+    add_box_bm(bm_cor, size=(0.22, 2.75, 3.15), loc=(-hw + 0.18, 0.0, 4.45))
+    add_box_bm(bm_cor, size=(0.22, D - 0.1, 3.9), loc=(hw - 0.18, 0.0, 4.08))
+    # Gable triangles on West & East ends (profile in (Y, Z), extruded along X)
+    gable_prof = [(-hd, eave_z), (hd, eave_z), (0.0, ridge_z)]
+    add_prism_bm(bm_cor, gable_prof, 0.24, axis="X", loc=(-hw + 0.18, 0.0, 0.0))
+    add_prism_bm(bm_cor, gable_prof, 0.24, axis="X", loc=(hw - 0.18, 0.0, 0.0))
+
+    # Pitched Corrugated Roof slopes (with 2 blown-out skylight holes in center bays!)
+    slope_len = math.hypot(hd + 0.45, ridge_z - eave_z)
+    slope_ang = math.atan2(ridge_z - eave_z, hd)
+    for side in (-1.0, 1.0):
+        # Left & right intact roof bays (X in [-10.3, -2.8] and [+2.8, +10.3])
+        for rx, rw in ((-6.6, 7.6), (6.6, 7.6)):
+            add_box_bm(
+                bm_cor,
+                size=(rw, slope_len, 0.16),
+                loc=(rx, side * (hd * 0.5 + 0.1), (eave_z + ridge_z) * 0.5),
+                rot=(-side * slope_ang, 0, 0),
+            )
+        # Center bay partial roof (lower half intact, upper skylight blown open for storm shafts!)
+        add_box_bm(
+            bm_cor,
+            size=(5.8, slope_len * 0.52, 0.16),
+            loc=(0.0, side * (hd * 0.72), eave_z + (ridge_z - eave_z) * 0.26),
+            rot=(-side * slope_ang, 0, 0),
+        )
+    # West side-door rain canopy
+    add_box_bm(bm_cor, size=(1.35, 3.2, 0.12), loc=(-hw - 0.65, 0.0, 3.15), rot=(0, 0.18, 0))
+    new_mesh_obj("Warehouse_Corrugated", bm_cor, "pbr_corrugated", smooth=False, recess_zones=recess)
+
+    # --- Steel I-Beam Portal Frames, Roof Trusses, Skylight Purlins & Roll-up Hoods ---
+    bm_st = bmesh.new()
+    for bx in (-9.6, -4.8, 0.0, 4.8, 9.6):
+        # Side steel I-beam columns
+        for sy in (-hd + 0.42, hd - 0.42):
+            add_box_bm(bm_st, size=(0.34, 0.40, eave_z), loc=(bx, sy, eave_z * 0.5))
+        # Pitched rafters & horizontal tie-truss chord
+        add_box_bm(bm_st, size=(0.24, D - 0.6, 0.28), loc=(bx, 0.0, eave_z + 0.05))
+        for side in (-1.0, 1.0):
+            add_box_bm(
+                bm_st,
+                size=(0.24, slope_len - 0.4, 0.30),
+                loc=(bx, side * hd * 0.5, (eave_z + ridge_z) * 0.5 - 0.1),
+                rot=(-side * slope_ang, 0, 0),
+            )
+            # Truss web struts
+            add_box_bm(bm_st, size=(0.14, 0.14, 1.6), loc=(bx, side * 3.1, eave_z + 0.85))
+        add_box_bm(bm_st, size=(0.18, 0.18, ridge_z - eave_z - 0.2), loc=(bx, 0.0, (eave_z + ridge_z) * 0.5))
+    # Longitudinal ridge beam & skylight purlins
+    add_box_bm(bm_st, size=(W + 0.2, 0.30, 0.32), loc=(0.0, 0.0, ridge_z - 0.15))
+    for side in (-1.0, 1.0):
+        for frac in (0.35, 0.70):
+            py = side * hd * frac
+            pz = ridge_z - (ridge_z - eave_z) * frac - 0.1
+            add_box_bm(bm_st, size=(W, 0.16, 0.18), loc=(0.0, py, pz))
+    # Roll-up shutter steel drum housings & jamb guards
+    for sy in (-hd - 0.15, hd + 0.15):
+        add_cylinder_bm(bm_st, 0.28, 0.28, 5.4, segs=10, loc=(0.0, sy, 4.65), rot=(0, math.pi / 2, 0))
+        for sx in (-2.55, 2.55):
+            add_box_bm(bm_st, size=(0.22, 0.36, 4.5), loc=(sx, sy * 0.96, 2.25))
+    new_mesh_obj("Warehouse_Steel", bm_st, "pbr_rusted_metal", smooth=False, uv_scale=0.4)
+
+    export_glb("building_warehouse_enterable.glb")
+
+
+# ------------------------------------------------------------------------------
+# 4. OVERPASS DECK SEGMENT (18m L along X x 14m W along Y, 2.2m deck + 6.5m piers)
+#    Usable flat as walkable shelter viaduct OR pitched 14-20 deg as collapsed ramp!
+# ------------------------------------------------------------------------------
+def build_overpass_deck_segment():
+    clear_scene(arch=True)
+    L, W = 18.0, 14.0
+    pier_h = 6.5
+    deck_t = 2.2
+    deck_top = pier_h + deck_t  # 8.7m
+
+    # --- Concrete Box-Girder Deck, Flared Twin Piers, Cap Girder, Jersey Side Walls ---
+    bm_c = bmesh.new()
+    # Twin flared bridge piers at X = +4.6, Y = +/- 3.65 (leaves huge walkable shelter underneath!)
+    pier_x = 4.6
+    for py in (-3.65, 3.65):
+        # Flared footing plinth
+        add_box_bm(bm_c, size=(2.6, 2.6, 0.85), loc=(pier_x, py, 0.425), bevel=0.08)
+        # Tapered octagonal highway pier shaft (Z = 0.8 -> 5.5)
+        add_cylinder_bm(bm_c, 1.05, 0.88, 4.8, segs=8, loc=(pier_x, py, 3.15))
+        # Flared column capital
+        add_cylinder_bm(bm_c, 0.88, 1.38, 0.95, segs=8, loc=(pier_x, py, 5.45))
+    # Massive hammerhead cross-cap girder bridging both piers (Z = 5.5..6.5)
+    cap_prof = [(-6.2, 6.5), (6.2, 6.5), (5.3, 5.45), (-5.3, 5.45)]
+    add_prism_bm(bm_c, cap_prof, 2.2, axis="X", loc=(pier_x, 0.0, 0.0))
+
+    # Box-girder deck cross-section (profile in (Y, Z), extruded along X = 18m)
+    # Sloped outer wings + deep central twin box-girder spine
+    deck_prof = [
+        (-7.0, 8.64),
+        (-7.0, 7.95),
+        (-5.2, 7.40),
+        (-4.5, 6.50),
+        (4.5, 6.50),
+        (5.2, 7.40),
+        (7.0, 7.95),
+        (7.0, 8.64),
+    ]
+    add_prism_bm(bm_c, deck_prof, L, axis="X", loc=(0.0, 0.0, 0.0))
+
+    # Tapered Jersey side barriers along Y = +/- 6.62 (Z = 8.64..9.78)
+    jersey_l = [(-7.0, 8.64), (-6.30, 8.64), (-6.38, 8.98), (-6.54, 9.78), (-6.92, 9.78), (-7.0, 9.0)]
+    jersey_r = [(7.0, 8.64), (7.0, 9.0), (6.92, 9.78), (6.54, 9.78), (6.38, 8.98), (6.30, 8.64)]
+    add_prism_bm(bm_c, jersey_l, L - 0.15, axis="X", loc=(0.0, 0.0, 0.0))
+    add_prism_bm(bm_c, jersey_r, L - 0.15, axis="X", loc=(0.0, 0.0, 0.0))
+
+    # Fractured jagged concrete chunks protruding at both broken deck ends (X = +/- 9.0)
+    rng = random.Random(47)
+    for end_s in (-1.0, 1.0):
+        for py in (-5.2, -2.6, 0.2, 2.8, 5.1):
+            add_box_bm(
+                bm_c,
+                size=(rng.uniform(0.6, 1.3), rng.uniform(1.4, 2.5), rng.uniform(0.7, 1.5)),
+                loc=(end_s * (L * 0.5 + 0.15), py, rng.uniform(7.2, 8.0)),
+                rot=(rng.uniform(-0.1, 0.1), rng.uniform(-0.2, 0.2), rng.uniform(-0.15, 0.15)),
+                bevel=0.05,
+            )
+    new_mesh_obj("Overpass_Concrete", bm_c, "pbr_concrete", smooth=False, uv_scale=0.25)
+
+    # --- Planar Asphalt Roadway Surface on Top (clean walkable surface at Z = 8.70m!) ---
+    bm_a = bmesh.new()
+    add_box_bm(bm_a, size=(L + 0.02, 12.6, 0.12), loc=(0.0, 0.0, deck_top - 0.06))
+    new_mesh_obj("Overpass_Asphalt", bm_a, "pbr_asphalt", smooth=False, ground_ao=False, uv_scale=0.25)
+
+    # --- Protruding Bent Fractured Rebar Rods + Steel Expansion Joints ---
+    bm_r = bmesh.new()
+    for end_s in (-1.0, 1.0):
+        pts = [(end_s * (L * 0.5), py, pz) for py in (-5.8, -4.1, -2.3, -0.4, 1.5, 3.4, 5.2) for pz in (7.4, 8.2)]
+        _add_rebar_cluster(bm_r, pts, Vector((end_s, 0.0, -0.22)), length=1.65, seed=int(50 + end_s * 7))
+    # Drainage grates / expansion plates
+    for ex in (-8.7, 8.7):
+        add_box_bm(bm_r, size=(0.35, 12.5, 0.04), loc=(ex, 0.0, deck_top + 0.01))
+    new_mesh_obj("Overpass_Rebar", bm_r, "pbr_rusted_metal", smooth=False, ground_ao=False, uv_scale=0.5)
+
+    export_glb("overpass_deck_segment.glb")
+
+
+# ------------------------------------------------------------------------------
+# 5. CATHEDRAL ARCH BAY (12m W across nave X, 8m bay length Y, 18m H)
+#    Pointed Gothic ribbed arches, clustered stone nave columns, flying buttresses
+# ------------------------------------------------------------------------------
+def build_cathedral_arch_bay():
+    clear_scene(arch=True)
+    nav_half = 5.4
+    bay_half = 3.7
 
     bm = bmesh.new()
-    # Receiver + handguard + barrel
-    add_box_bm(bm, size=(0.055, 0.34, 0.1), loc=(0, 0.0, 0.02), bevel=0.008)
-    add_box_bm(bm, size=(0.048, 0.28, 0.07), loc=(0, -0.3, 0.03), bevel=0.006)
-    add_cylinder_bm(bm, 0.016, 0.014, 0.34, segs=10, loc=(0, -0.52, 0.035), rot=(math.pi / 2, 0, 0))
-    # Holo sight housing
-    add_box_bm(bm, size=(0.045, 0.08, 0.055), loc=(0, -0.02, 0.095), bevel=0.005)
-    new_mesh_obj("Carbine_Metal", bm, m_gun)
+    # 4 Clustered Gothic Stone Nave Columns at (+/-5.4, +/-3.7), Z = 0..11.2m
+    for sx in (-nav_half, nav_half):
+        for sy in (-bay_half, bay_half):
+            # Stepped octagonal stone plinth
+            add_cylinder_bm(bm, 1.25, 1.15, 0.65, segs=8, loc=(sx, sy, 0.325))
+            add_cylinder_bm(bm, 1.05, 0.95, 0.70, segs=8, loc=(sx, sy, 1.0))
+            # Central core pier + 4 engaged Gothic colonnette shafts
+            add_cylinder_bm(bm, 0.72, 0.68, 10.2, segs=10, loc=(sx, sy, 6.2))
+            for ang in (0, math.pi * 0.5, math.pi, math.pi * 1.5):
+                add_cylinder_bm(
+                    bm, 0.24, 0.22, 10.0, segs=8,
+                    loc=(sx + math.cos(ang) * 0.64, sy + math.sin(ang) * 0.64, 6.2)
+                )
+            # Carved flared capital band at Z = 11.2m
+            add_cylinder_bm(bm, 0.85, 1.18, 0.75, segs=8, loc=(sx, sy, 11.25))
+            # Upper clerestory pilaster above capital
+            add_box_bm(bm, size=(1.1, 1.1, 6.2), loc=(sx, sy, 14.5), bevel=0.05)
 
-    bm_p = bmesh.new()
-    # Stock, grip, magazine
-    add_box_bm(bm_p, size=(0.046, 0.24, 0.11), loc=(0, 0.27, 0.0), bevel=0.008)
-    add_box_bm(bm_p, size=(0.04, 0.055, 0.13), loc=(0, 0.1, -0.09), rot=(0.28, 0, 0), bevel=0.006)
-    add_box_bm(bm_p, size=(0.035, 0.075, 0.21), loc=(0, -0.09, -0.12), rot=(-0.2, 0, 0), bevel=0.005)
-    new_mesh_obj("Carbine_Polymer", bm_p, m_poly)
+    # Transverse Pointed Gothic Vault Arches across nave at Y = -3.7 and +3.7
+    for sy in (-bay_half, bay_half):
+        add_gothic_arch_bm(bm, span=nav_half * 2.0, rise=6.4, rib_w=0.72, rib_d=0.82, loc=(0, sy, 11.4), segs_half=7)
+    # Longitudinal side aisle pointed arches along X = +/-5.4 (walkable side openings!)
+    for sx in (-nav_half, nav_half):
+        add_gothic_arch_bm(
+            bm, span=bay_half * 2.0, rise=3.6, rib_w=0.62, rib_d=0.75,
+            loc=(sx, 0, 7.6), rot=(0, 0, math.pi * 0.5), segs_half=6
+        )
+        # Upper clerestory spandrel parapet wall (partially ruined along top)
+        add_box_bm(bm, size=(0.72, bay_half * 2.0, 2.8), loc=(sx, 0, 12.6), bevel=0.04)
+        add_box_bm(bm, size=(0.68, 2.6, 2.4), loc=(sx, -2.2, 15.2), bevel=0.04)
+        add_box_bm(bm, size=(0.68, 2.2, 1.8), loc=(sx, 2.4, 14.9), bevel=0.04)
 
-    bm_o = bmesh.new()
-    add_box_bm(bm_o, size=(0.015, 0.01, 0.015), loc=(0, -0.02, 0.095))
-    new_mesh_obj("Carbine_Optic", bm_o, m_optic)
+    # Diagonal Gothic Ribbed Cross-Vaults spanning the 12x8m bay (meeting at apex Z=17.5m)
+    diag_span = math.hypot(nav_half * 2.0, bay_half * 2.0)
+    diag_ang = math.atan2(bay_half, nav_half)
+    add_gothic_arch_bm(bm, span=diag_span, rise=6.2, rib_w=0.45, rib_d=0.45, loc=(0, 0, 11.4), rot=(0, 0, diag_ang), segs_half=7)
+    add_gothic_arch_bm(bm, span=diag_span, rise=6.2, rib_w=0.45, rib_d=0.45, loc=(0, 0, 11.4), rot=(0, 0, -diag_ang), segs_half=7)
+    # Central carved vault keystone boss
+    add_sphere_bm(bm, radius=0.65, scale=(1.0, 1.0, 0.7), loc=(0, 0, 17.5), segs=10, rings=6)
+
+    # Partially shattered masonry vault web over flanks (provides TriPod roof shelter w/ dramatic open sky tear!)
+    for side in (-1.0, 1.0):
+        add_box_bm(bm, size=(3.8, 7.6, 0.42), loc=(side * 3.4, 0.0, 15.6), rot=(0, -side * 0.52, 0), bevel=0.04)
+    # Intact north/south vault webbing strips
+    add_box_bm(bm, size=(5.6, 2.2, 0.38), loc=(0.0, -2.6, 17.1), rot=(0.15, 0, 0), bevel=0.04)
+
+    # Exterior Flying Buttresses (X = +/- 8.6m) + arched flyers + Gothic spire pinnacles
+    for side in (-1.0, 1.0):
+        for sy in (-bay_half, bay_half):
+            bx = side * 8.6
+            # Heavy stepped outer buttress pier
+            add_box_bm(bm, size=(2.0, 1.5, 6.2), loc=(bx, sy, 3.1), bevel=0.06)
+            add_box_bm(bm, size=(1.55, 1.3, 5.4), loc=(bx - side * 0.15, sy, 8.9), bevel=0.05)
+            add_box_bm(bm, size=(1.15, 1.1, 3.2), loc=(bx - side * 0.25, sy, 13.1), bevel=0.04)
+            # Pointed pinnacle finial cap
+            add_cylinder_bm(bm, 0.62, 0.08, 2.8, segs=4, loc=(bx - side * 0.25, sy, 16.0), rot=(0, 0, math.pi * 0.25))
+            # Lower & upper arched stone flying struts bracing nave wall
+            for fz in (9.6, 13.2):
+                add_box_bm(
+                    bm, size=(3.2, 0.58, 0.72),
+                    loc=(side * 7.0, sy, fz),
+                    rot=(0, -side * 0.42, 0),
+                    bevel=0.04,
+                )
+
+    new_mesh_obj("Cathedral_ArchBay", bm, "pbr_gothic_stone", smooth=False, uv_scale=0.25)
+    export_glb("cathedral_arch_bay.glb")
+
+
+# ------------------------------------------------------------------------------
+# 6. CATHEDRAL FACADE WEST (24m W x 6m D x 28m H)
+#    Twin shattered Gothic towers, hollow circular Rose Window tracery,
+#    6m wide enterable central portal arch
+# ------------------------------------------------------------------------------
+def build_cathedral_facade_west():
+    clear_scene(arch=True)
+    bm = bmesh.new()
+
+    # --- Central Portal Bay (X in [-5.4, +5.4], 6.0m wide OPEN portal [-3.0, +3.0], H=6.8m) ---
+    # Deeply stepped Gothic portal jamb piers flanking the 6.0m opening
+    for side in (-1.0, 1.0):
+        add_box_bm(bm, size=(2.4, 5.4, 9.2), loc=(side * 4.2, 0.0, 4.6), bevel=0.06)
+        add_box_bm(bm, size=(1.1, 5.8, 7.6), loc=(side * 3.55, -0.25, 3.8), bevel=0.05)
+    # Recessed stepped pointed archivolts crowning the 6m portal
+    for k, (sp, dp, yo) in enumerate(((6.0, 4.8, 0.0), (6.7, 1.2, -2.5), (7.4, 0.9, -2.9))):
+        add_gothic_arch_bm(bm, span=sp, rise=3.6 + k * 0.25, rib_w=0.68, rib_d=dp, loc=(0, yo, 4.0), segs_half=7)
+    # Steep Gothic gable pediment above central portal
+    gable = [(-4.2, 7.8), (4.2, 7.8), (0.0, 10.6)]
+    add_prism_bm(bm, gable, 1.1, axis="Y", loc=(0.0, -2.4, 0.0))
+
+    # --- Hollow Circular Rose Window Wall (Z = 10.2..18.2m, center (0, 0, 14.0), R = 3.1m) ---
+    rose_z = 14.0
+    rose_r = 3.15
+    # Side spandrel walls framing the circular rose window (leaving hollow center open!)
+    for side in (-1.0, 1.0):
+        add_box_bm(bm, size=(2.15, 3.6, 8.2), loc=(side * 4.35, 0.2, 14.1), bevel=0.05)
+    # Upper gable & shattered cornice above Rose Window
+    add_box_bm(bm, size=(10.6, 3.6, 1.6), loc=(0.0, 0.2, 18.2), bevel=0.05)
+    add_prism_bm(bm, [(-4.8, 19.0), (4.8, 19.0), (-0.8, 22.8), (2.2, 20.6)], 1.6, axis="Y", loc=(0.0, -0.4, 0.0))
+
+    # Hollow Rose Window Outer Stone Ring (16 stone segments around radius 3.15m)
+    n_seg = 16
+    for i in range(n_seg):
+        a0 = (i / n_seg) * math.tau
+        a1 = ((i + 1) / n_seg) * math.tau
+        am = 0.5 * (a0 + a1)
+        seg_l = 2.0 * rose_r * math.sin(math.pi / n_seg) + 0.14
+        add_box_bm(
+            bm,
+            size=(0.68, 1.9, seg_l),
+            loc=(math.cos(am) * rose_r, -0.5, rose_z + math.sin(am) * rose_r),
+            rot=(0.0, -am, 0.0),
+            bevel=0.04,
+        )
+    # Inner Tracery Ring (radius 1.75m, gap blown out at upper-right i in (2,3))
+    for i in range(12):
+        if i in (2, 3):
+            continue
+        am = ((i + 0.5) / 12.0) * math.tau
+        add_box_bm(
+            bm,
+            size=(0.30, 0.85, 0.96),
+            loc=(math.cos(am) * 1.75, -0.5, rose_z + math.sin(am) * 1.75),
+            rot=(0.0, -am, 0.0),
+            bevel=0.02,
+        )
+    # Central Stone Oculus Hub & 10 Radiating Tracery Spokes (2 blasted out!)
+    add_cylinder_bm(bm, 0.58, 0.58, 1.0, segs=12, loc=(0, -0.5, rose_z), rot=(math.pi * 0.5, 0, 0))
+    for i in range(12):
+        if i in (2, 3):
+            continue
+        ang = (i / 12.0) * math.tau
+        add_box_bm(
+            bm,
+            size=(rose_r - 0.55, 0.42, 0.20),
+            loc=(math.cos(ang) * (rose_r * 0.52), -0.5, rose_z + math.sin(ang) * (rose_r * 0.52)),
+            rot=(0.0, -ang, 0.0),
+            bevel=0.02,
+        )
+
+    # --- Twin Shattered Gothic Bell Towers (Left X=-8.6 -> 28m, Right X=+8.6 -> blasted 22.2m) ---
+    for side, tx, th in ((-1.0, -8.6, 26.2), (1.0, 8.6, 21.6)):
+        # Massive tower corner buttress piers (leaving hollow tall lancet belfry openings!)
+        for cx in (-2.6, 2.6):
+            for cy in (-2.4, 2.4):
+                # Jagged top height variation on shattered right tower
+                ch = th + (1.6 if (side < 0 and cx < 0) else (-1.8 if (side > 0 and cx > 0) else 0.0))
+                add_box_bm(bm, size=(1.65, 1.55, ch), loc=(tx + cx, cy, ch * 0.5), bevel=0.06)
+        # Solid lower tower base up to Z=11.0m with recessed blind Gothic niche
+        add_box_bm(bm, size=(6.4, 5.4, 11.0), loc=(tx, 0.0, 5.5), bevel=0.06)
+        # Mid gallery string courses
+        for sz in (6.5, 11.2, 16.5):
+            add_box_bm(bm, size=(7.1, 6.2, 0.55), loc=(tx, 0.0, sz), bevel=0.05)
+        # Upper tower belfry walls with hollow pointed lancet windows
+        if side < 0:
+            # Tall left tower up to 28m with corner spire pinnacles
+            add_box_bm(bm, size=(5.6, 0.9, 2.6), loc=(tx, -2.3, 24.4), bevel=0.05)
+            add_box_bm(bm, size=(5.6, 0.9, 2.6), loc=(tx, 2.3, 24.4), bevel=0.05)
+            add_box_bm(bm, size=(0.9, 5.2, 2.6), loc=(tx - 2.6, 0.0, 24.4), bevel=0.05)
+            add_box_bm(bm, size=(0.9, 5.2, 2.6), loc=(tx + 2.6, 0.0, 24.4), bevel=0.05)
+            # Pointed belfry arches
+            add_gothic_arch_bm(bm, span=3.4, rise=2.6, rib_w=0.55, rib_d=0.95, loc=(tx, -2.3, 20.5), segs_half=5)
+            # Corner spire pinnacles topping 28.0m
+            for cx, cy, ph in ((-2.6, -2.4, 3.2), (-2.6, 2.4, 2.9), (2.6, -2.4, 2.6), (2.6, 2.4, 2.2)):
+                add_cylinder_bm(bm, 0.72, 0.09, ph, segs=4, loc=(tx + cx, cy, 25.4 + ph * 0.5), rot=(0, 0, math.pi * 0.25))
+        else:
+            # Right tower blasted diagonally at ~20-22.5m!
+            add_box_bm(bm, size=(3.8, 1.1, 3.4), loc=(tx - 1.2, -2.2, 18.8), rot=(0, 0.14, 0), bevel=0.05)
+            add_box_bm(bm, size=(4.6, 1.1, 4.2), loc=(tx - 0.6, 2.2, 19.2), rot=(0, 0.10, 0), bevel=0.05)
+            add_box_bm(bm, size=(1.1, 4.8, 4.0), loc=(tx - 2.6, 0.0, 19.6), bevel=0.05)
+            add_cylinder_bm(bm, 0.68, 0.12, 2.4, segs=4, loc=(tx - 2.6, 2.4, 22.0), rot=(0, 0, math.pi * 0.25))
+
+    new_mesh_obj("Cathedral_Facade_Stone", bm, "pbr_gothic_stone", smooth=False, uv_scale=0.25)
+
+    # Exposed rusted bell beam & iron tie rods in shattered right belfry
+    bm_m = bmesh.new()
+    add_box_bm(bm_m, size=(4.2, 0.32, 0.36), loc=(8.2, 0.0, 18.6), rot=(0.08, -0.22, 0.1))
+    add_cylinder_bm(bm_m, 0.75, 0.35, 1.15, segs=10, loc=(7.6, -0.2, 17.5), rot=(0.2, 0.3, 0))
+    new_mesh_obj("Cathedral_Facade_Iron", bm_m, "pbr_rusted_metal", smooth=False, ground_ao=False)
+
+    export_glb("cathedral_facade_west.glb")
+
+
+# ------------------------------------------------------------------------------
+# 7. SUBWAY ENTRANCE (6m W x 9m D x 3.8m H)
+#    Cast-iron metro stair canopy, concrete stairwell parapet walls, hazard rails
+# ------------------------------------------------------------------------------
+def build_subway_entrance():
+    clear_scene(arch=True)
+    W, D = 6.0, 9.0
+    hw, hd = W * 0.5, D * 0.5
+
+    # --- Concrete Stairwell Parapet Walls + Descending Steps ---
+    bm_c = bmesh.new()
+    # Left, Right & Rear parapet walls (Z = 0..1.18m) with beveled stone coping
+    add_box_bm(bm_c, size=(0.45, D, 1.12), loc=(-hw + 0.225, 0.0, 0.56), bevel=0.03)
+    add_box_bm(bm_c, size=(0.45, D, 1.12), loc=(hw - 0.225, 0.0, 0.56), bevel=0.03)
+    add_box_bm(bm_c, size=(W, 0.48, 1.18), loc=(0.0, hd - 0.24, 0.59), bevel=0.03)
+    # Wide coping cap ledges
+    add_box_bm(bm_c, size=(0.56, D + 0.1, 0.14), loc=(-hw + 0.225, 0.0, 1.18), bevel=0.02)
+    add_box_bm(bm_c, size=(0.56, D + 0.1, 0.14), loc=(hw - 0.225, 0.0, 1.18), bevel=0.02)
+    add_box_bm(bm_c, size=(W + 0.1, 0.58, 0.14), loc=(0.0, hd - 0.24, 1.24), bevel=0.02)
+    # Entry sidewalk threshold apron & descending interior concrete stairs
+    add_box_bm(bm_c, size=(W + 0.6, 1.1, 0.12), loc=(0.0, -hd - 0.35, 0.06), bevel=0.02)
+    for i in range(7):
+        sz = -0.18 * i
+        sy = -hd + 1.1 + i * 0.85
+        add_box_bm(bm_c, size=(W - 0.9, 0.90, 0.24), loc=(0.0, sy, sz - 0.08))
+    new_mesh_obj("Subway_Concrete", bm_c, "pbr_concrete", smooth=False, uv_scale=0.30)
+
+    # --- Cast-Iron Canopy Posts, Trusses, Sign Header & Dark Descending Tunnel Backing ---
+    bm_i = bmesh.new()
+    # 6 slender fluted cast-iron columns rising from parapet walls
+    for sx in (-hw + 0.25, hw - 0.25):
+        for sy in (-hd + 0.45, 0.0, hd - 0.45):
+            add_cylinder_bm(bm_i, 0.12, 0.09, 2.05, segs=8, loc=(sx, sy, 2.2))
+            add_box_bm(bm_i, size=(0.24, 0.24, 0.14), loc=(sx, sy, 1.28), bevel=0.02)
+            # Decorative diagonal iron gusset brackets
+            add_box_bm(bm_i, size=(0.55, 0.08, 0.08), loc=(sx - math.copysign(0.28, sx), sy, 2.95), rot=(0, math.copysign(0.65, sx), 0))
+    # Longitudinal eave beams & arched canopy ribs
+    for sx in (-hw + 0.25, hw - 0.25):
+        add_box_bm(bm_i, size=(0.16, D + 0.3, 0.22), loc=(sx, 0.0, 3.18), bevel=0.02)
+    for sy in (-hd + 0.45, -1.5, 1.5, hd - 0.45):
+        add_gothic_arch_bm(bm_i, span=W - 0.4, rise=0.68, rib_w=0.14, rib_d=0.14, loc=(0, sy, 3.15), segs_half=4)
+    # Front "METRO" header fascia sign plate
+    add_box_bm(bm_i, size=(W - 0.2, 0.18, 0.56), loc=(0.0, -hd + 0.15, 3.22), bevel=0.02)
+    # Dark interior stairwell portal backdrop at rear
+    add_box_bm(bm_i, size=(W - 0.95, 0.35, 2.6), loc=(0.0, hd - 0.65, 0.1))
+    # Center stainless handrail down stairs
+    add_box_bm(bm_i, size=(0.08, 5.6, 0.08), loc=(0.0, -0.6, 0.65), rot=(-0.21, 0, 0))
+    for py, pz in ((-3.2, 0.55), (-0.8, 0.15), (1.6, -0.30)):
+        add_cylinder_bm(bm_i, 0.035, 0.035, 1.0, segs=6, loc=(0.0, py, pz))
+    new_mesh_obj("Subway_Ironwork", bm_i, "pbr_dark_alloy", smooth=False, uv_scale=0.5)
+
+    # --- Corrugated Arched Canopy Roof & Hazard Entry Guardrails ---
+    bm_r = bmesh.new()
+    for side in (-1.0, 1.0):
+        add_box_bm(bm_r, size=(3.15, D + 0.5, 0.10), loc=(side * 1.48, 0.0, 3.55), rot=(0, side * 0.22, 0))
+    new_mesh_obj("Subway_Canopy", bm_r, "pbr_corrugated", smooth=False, ground_ao=False, uv_scale=0.35)
+
+    bm_hz = bmesh.new()
+    # Tubular hazard rails along front corners
+    for sx in (-hw + 0.25, hw - 0.25):
+        add_cylinder_bm(bm_hz, 0.055, 0.055, 1.05, segs=8, loc=(sx, -hd - 0.45, 0.525))
+    add_box_bm(bm_hz, size=(0.95, 0.09, 0.16), loc=(-hw + 0.65, -hd - 0.45, 0.88), bevel=0.02)
+    add_box_bm(bm_hz, size=(0.95, 0.09, 0.16), loc=(hw - 0.65, -hd - 0.45, 0.88), bevel=0.02)
+    new_mesh_obj("Subway_Hazard", bm_hz, "pbr_rusted_metal", smooth=False, tint=(0.95, 0.72, 0.22))
+
+    # Glowing Metro emerald sign tube
+    bm_e = bmesh.new()
+    add_box_bm(bm_e, size=(3.8, 0.08, 0.14), loc=(0.0, -hd + 0.04, 3.22))
+    new_mesh_obj("Subway_SignGlow", bm_e, "pbr_emissive_emerald", smooth=False, ground_ao=False)
+
+    export_glb("subway_entrance.glb")
+
+
+# ------------------------------------------------------------------------------
+# 8 (Compat Alias). RUINED BUILDING (12 x 10 x 18m lean zero-texture upgrade)
+# ------------------------------------------------------------------------------
+def build_ruined_building():
+    clear_scene(arch=True)
+    bm_c = bmesh.new()
+    for sx in (-5.5, -1.9, 1.9, 5.5):
+        for sy in (-4.5, 4.5):
+            add_box_bm(bm_c, size=(0.9, 0.9, 17.5), loc=(sx, sy, 8.75), bevel=0.04)
+    for sy in (-4.5, 0.0, 4.5):
+        for sx in (-5.5, 5.5):
+            add_box_bm(bm_c, size=(0.9, 0.9, 17.5), loc=(sx, sy, 8.75), bevel=0.04)
+    for fz in (3.8, 7.6, 11.4, 15.2, 17.2):
+        add_box_bm(bm_c, size=(12.0, 10.0, 0.68), loc=(0, 0, fz), bevel=0.04)
+    add_box_bm(bm_c, size=(4.5, 0.9, 1.6), loc=(-3.1, -4.4, 18.0), rot=(0, 0.05, 0), bevel=0.04)
+    add_box_bm(bm_c, size=(3.6, 0.9, 1.1), loc=(3.5, 4.4, 17.7), rot=(0, -0.07, 0), bevel=0.04)
+    add_box_bm(bm_c, size=(2.6, 2.0, 1.4), loc=(1.8, -0.8, 18.0), bevel=0.05)
+    add_box_bm(bm_c, size=(12.4, 10.4, 0.85), loc=(0, 0, 0.425), bevel=0.06)
+    new_mesh_obj("Building_Facade", bm_c, "pbr_concrete", smooth=False, uv_scale=0.28)
+
+    bm_w = bmesh.new()
+    add_box_bm(bm_w, size=(11.1, 9.1, 16.6), loc=(0, 0, 8.3))
+    new_mesh_obj("Building_InteriorCore", bm_w, "pbr_window_facade", smooth=False, ground_ao=False)
+    export_glb("ruined_building.glb")
+
+
+# ==============================================================================
+# PART 3: VEHICLES, COVER, INDUSTRIAL PROPS, CLUTTER, LANDMARKS & INTERACTIVES
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 9. RUINED CAR (4.5m L along Y x 1.92m W along X x 1.45m H)
+#    Sculpted sedan w/ sunken wheel arches, popped skewed hood exposing engine,
+#    sloped A/B/C pillars, crumpled roof, 5-spoke wheel rims
+# ------------------------------------------------------------------------------
+def build_ruined_car():
+    clear_scene()
+    # --- Sculpted Painted Chassis Body (pbr_painted_chassis — supports setColorAt!) ---
+    bm_b = bmesh.new()
+    # Side-silhouette profile with genuine sunken circular wheel-arch cutouts!
+    # Profile in (Y, Z), front is -Y (-2.22), rear is +Y (+2.22)
+    car_side_prof = [
+        (-2.18, 0.36), (-2.22, 0.62), (-2.08, 0.84), (-1.70, 0.90),  # front nose & fender top
+        (-0.82, 0.96), (0.92, 0.98), (1.88, 0.96), (2.18, 0.88),     # beltline & rear trunk deck
+        (2.22, 0.56), (2.15, 0.34),                                   # rear bumper tail
+        # Rear wheel arch cutout around Y = +1.36
+        (1.76, 0.34), (1.72, 0.58), (1.56, 0.74), (1.36, 0.78), (1.16, 0.74), (1.00, 0.58), (0.96, 0.34),
+        # Lower rocker sill between wheels
+        (-0.96, 0.34),
+        # Front wheel arch cutout around Y = -1.36
+        (-1.00, 0.58), (-1.16, 0.74), (-1.36, 0.78), (-1.56, 0.74), (-1.72, 0.58), (-1.76, 0.34),
+    ]
+    # Extrude main outer left/right body fenders & cabin lower tub (leaving open engine bay & wheel wells!)
+    for side in (-1.0, 1.0):
+        add_prism_bm(bm_b, car_side_prof, 0.34, axis="X", loc=(side * 0.76, 0.0, 0.0))
+    # Central lower cabin floor & rear trunk deck (leaving front engine bay Y in [-2.0, -0.88] open!)
+    add_box_bm(bm_b, size=(1.32, 2.85, 0.56), loc=(0.0, 0.65, 0.64), bevel=0.04)
+    # Front upper radiator support crossmember & rear trunk lip
+    add_box_bm(bm_b, size=(1.76, 0.20, 0.24), loc=(0.0, -2.08, 0.74), bevel=0.03)
+    add_box_bm(bm_b, size=(1.68, 0.92, 0.14), loc=(0.0, 1.66, 0.95), rot=(-0.05, 0, 0), bevel=0.03)
+
+    # Popped, skewed & slightly crumpled hood hinged near windshield exposing engine!
+    add_box_bm(bm_b, size=(1.54, 1.24, 0.07), loc=(0.04, -1.42, 1.12), rot=(-0.31, 0.07, -0.05), bevel=0.025)
+
+    # Crumpled roof panel (slightly buckled/depressed on passenger side)
+    add_box_bm(bm_b, size=(1.42, 1.72, 0.09), loc=(-0.02, 0.26, 1.41), rot=(0.03, -0.04, 0.0), bevel=0.03)
+
+    # Sloped hollow A-pillars, vertical B-pillars, sloped C-pillars + roof rails
+    for side in (-1.0, 1.0):
+        # Sloped A-pillar (front windshield frame)
+        add_box_bm(bm_b, size=(0.09, 0.11, 0.68), loc=(side * 0.70, -0.68, 1.19), rot=(-0.56, side * 0.16, 0.0), bevel=0.015)
+        # B-pillar (mid door post)
+        add_box_bm(bm_b, size=(0.09, 0.13, 0.52), loc=(side * 0.72, 0.22, 1.19), rot=(0.0, side * 0.14, 0.0), bevel=0.015)
+        # Sloped C-pillar (rear window frame)
+        add_box_bm(bm_b, size=(0.10, 0.18, 0.66), loc=(side * 0.70, 1.12, 1.19), rot=(0.54, side * 0.16, 0.0), bevel=0.015)
+        # Side mirrors
+        add_box_bm(bm_b, size=(0.18, 0.10, 0.09), loc=(side * 0.96, -0.68, 1.02), bevel=0.02)
+        # Sculpted wheel-arch eyebrow fender flares
+        for wy in (-1.36, 1.36):
+            add_box_bm(bm_b, size=(0.12, 0.72, 0.10), loc=(side * 0.92, wy, 0.78), bevel=0.02)
+
+    new_mesh_obj("Car_Body", bm_b, "pbr_painted_chassis", smooth=True, uv_scale=0.5)
+
+    # --- Dark Alloy Underbody, Exposed Engine Block, Grille, Skewed Bumpers, Seats & 4 Wheels w/ Rims ---
+    bm_d = bmesh.new()
+    # Underbody floor pan & sunken wheel-well housings
+    add_box_bm(bm_d, size=(1.55, 3.8, 0.16), loc=(0.0, 0.0, 0.34))
+    # Front radiator grille recess & crooked hanging front bumper + rear bumper
+    add_box_bm(bm_d, size=(1.50, 0.16, 0.28), loc=(0.0, -2.16, 0.54), bevel=0.02)
+    add_box_bm(bm_d, size=(1.94, 0.24, 0.22), loc=(-0.04, -2.20, 0.34), rot=(0.04, 0.07, 0.04), bevel=0.03)
+    add_box_bm(bm_d, size=(1.92, 0.22, 0.22), loc=(0.0, 2.20, 0.34), bevel=0.03)
+    # Detailed Exposed Engine Block, Valve Cover, Intake & Radiator under popped hood!
+    add_box_bm(bm_d, size=(0.72, 0.78, 0.42), loc=(0.0, -1.44, 0.62), bevel=0.03)
+    add_box_bm(bm_d, size=(0.56, 0.54, 0.16), loc=(0.0, -1.40, 0.86), bevel=0.02)
+    add_box_bm(bm_d, size=(0.98, 0.12, 0.40), loc=(0.0, -1.95, 0.58), bevel=0.02)
+    add_cylinder_bm(bm_d, 0.14, 0.14, 0.26, segs=8, loc=(0.45, -1.25, 0.76))
+    # Interior dashboard + 2 front bucket seats + steering wheel visible through hollow windows
+    add_box_bm(bm_d, size=(1.36, 0.35, 0.24), loc=(0.0, -0.62, 0.94), bevel=0.03)
+    for sx in (-0.36, 0.36):
+        add_box_bm(bm_d, size=(0.44, 0.18, 0.54), loc=(sx, 0.18, 1.02), rot=(0.18, 0, 0), bevel=0.04)
+    # 4 Wheels (tires + recessed metallic hubcaps/rims; front-left slightly turned!)
+    for ix, wx in enumerate((-0.82, 0.82)):
+        for iy, wy in enumerate((-1.36, 1.36)):
+            steer = 0.22 if (iy == 0) else 0.0
+            # Outer tire cylinder
+            add_cylinder_bm(bm_d, 0.34, 0.34, 0.24, segs=16, loc=(wx, wy, 0.34), rot=(0, math.pi * 0.5, steer))
+            # Recessed metallic wheel rim hub & spokes
+            rim_x = wx + math.copysign(0.11, wx)
+            add_cylinder_bm(bm_d, 0.20, 0.20, 0.05, segs=12, loc=(rim_x, wy, 0.34), rot=(0, math.pi * 0.5, steer), mat_idx=1)
+            add_cylinder_bm(bm_d, 0.06, 0.06, 0.08, segs=8, loc=(rim_x + math.copysign(0.01, wx), wy, 0.34), rot=(0, math.pi * 0.5, steer), mat_idx=1)
+
+    new_mesh_obj("Car_Details", bm_d, ["pbr_dark_alloy", "pbr_gunmetal"], smooth=True, uv_scale=0.6)
+    export_glb("ruined_car.glb")
+
+
+# ------------------------------------------------------------------------------
+# 10. ABANDONED BUS (11.5m L along Y x 2.6m W along X x 3.1m H)
+#     Wrecked city transit bus w/ 7 hollow window bays, roof AC pods, seats
+# ------------------------------------------------------------------------------
+def build_abandoned_bus():
+    clear_scene(arch=True)
+    L, W = 11.5, 2.6
+    hl, hw = L * 0.5, W * 0.5
+
+    # --- Painted Transit Bus Shell (with genuinely HOLLOW side & front window bays!) ---
+    bm_b = bmesh.new()
+    # Lower side body panels (Z = 0.42..1.45) with wheel well gaps
+    for side in (-1.0, 1.0):
+        # Front, mid, rear lower body skirt sections around wheel arches at Y = -3.4 and +3.0
+        add_box_bm(bm_b, size=(0.16, 1.75, 1.02), loc=(side * (hw - 0.08), -4.85, 0.93), bevel=0.03)
+        add_box_bm(bm_b, size=(0.16, 5.15, 1.02), loc=(side * (hw - 0.08), -0.20, 0.93), bevel=0.03)
+        add_box_bm(bm_b, size=(0.16, 2.10, 1.02), loc=(side * (hw - 0.08), 4.65, 0.93), bevel=0.03)
+        # Fender arches over wheel wells
+        for wy in (-3.4, 3.0):
+            add_box_bm(bm_b, size=(0.18, 1.35, 0.32), loc=(side * (hw - 0.08), wy, 1.28), bevel=0.03)
+        # Upper roof fascia beam above hollow windows (Z = 2.48..2.92)
+        add_box_bm(bm_b, size=(0.18, L - 0.1, 0.44), loc=(side * (hw - 0.09), 0.0, 2.70), bevel=0.04)
+        # 8 thin vertical window mullions framing 7 HOLLOW window bays along each side!
+        for k in range(8):
+            py = -5.45 + k * 1.54
+            add_box_bm(bm_b, size=(0.14, 0.14, 1.08), loc=(side * (hw - 0.08), py, 1.96), bevel=0.015)
+
+    # Front nose cowl below panoramic windshield + destination header box
+    add_box_bm(bm_b, size=(W - 0.06, 0.32, 1.04), loc=(0.0, -hl + 0.16, 0.94), bevel=0.05)
+    add_box_bm(bm_b, size=(W - 0.08, 0.36, 0.44), loc=(0.0, -hl + 0.18, 2.70), bevel=0.05)
+    # Front center windshield mullion & rear solid engine bulkhead
+    add_box_bm(bm_b, size=(0.12, 0.12, 1.08), loc=(0.0, -hl + 0.14, 1.96), rot=(-0.10, 0, 0))
+    add_box_bm(bm_b, size=(W - 0.06, 0.34, 2.48), loc=(0.0, hl - 0.17, 1.66), bevel=0.05)
+    # Bus roof slab (Z = 2.84..2.98)
+    add_box_bm(bm_b, size=(W - 0.04, L - 0.10, 0.16), loc=(0.0, 0.0, 2.90), bevel=0.04)
+
+    new_mesh_obj("Bus_Body", bm_b, "pbr_painted_chassis", smooth=False, uv_scale=0.35)
+
+    # --- Dark Alloy Underframe, Floor Deck, Interior Seats, Bumpers, 4 Heavy Tires & Rooftop AC Pods ---
+    bm_d = bmesh.new()
+    # Floor deck & chassis frame
+    add_box_bm(bm_d, size=(W - 0.25, L - 0.3, 0.24), loc=(0.0, 0.0, 0.44))
+    # Front & Rear heavy rubber/steel bumpers
+    add_box_bm(bm_d, size=(W + 0.06, 0.26, 0.28), loc=(0.0, -hl - 0.06, 0.44), bevel=0.04)
+    add_box_bm(bm_d, size=(W + 0.06, 0.26, 0.28), loc=(0.0, hl + 0.06, 0.44), bevel=0.04)
+    # Interior transit seat rows visible through hollow windows!
+    for sy in (-3.8, -2.4, -1.0, 0.4, 1.8, 3.2, 4.4):
+        for sx in (-0.82, 0.82):
+            add_box_bm(bm_d, size=(0.68, 0.46, 0.50), loc=(sx, sy, 0.80), bevel=0.03)
+            add_box_bm(bm_d, size=(0.68, 0.12, 0.62), loc=(sx, sy + 0.20, 1.24), bevel=0.02)
+    # Driver console & wheel
+    add_box_bm(bm_d, size=(0.85, 0.55, 0.65), loc=(-0.72, -4.95, 0.90), bevel=0.03)
+    # Rooftop Twin AC Pods & Escape Hatch (reaching Z=3.18m, mat_idx=1 rusted metal)
+    add_box_bm(bm_d, size=(1.68, 2.35, 0.32), loc=(0.0, -1.4, 3.08), bevel=0.05, mat_idx=1)
+    add_box_bm(bm_d, size=(1.68, 2.15, 0.30), loc=(0.0, 2.2, 3.07), bevel=0.05, mat_idx=1)
+    # Rear engine exhaust louvers
+    for lz in (0.75, 1.05, 1.35):
+        add_box_bm(bm_d, size=(1.85, 0.08, 0.10), loc=(0.0, hl + 0.02, lz), mat_idx=1)
+    # 4 Heavy Bus Wheels (r=0.52m, dual-width rear)
+    for sx in (-1.12, 1.12):
+        for wy, ww in ((-3.4, 0.34), (3.0, 0.44)):
+            add_cylinder_bm(bm_d, 0.52, 0.52, ww, segs=16, loc=(sx, wy, 0.52), rot=(0, math.pi * 0.5, 0))
+            add_cylinder_bm(bm_d, 0.28, 0.28, 0.06, segs=10, loc=(sx + math.copysign(ww * 0.5, sx), wy, 0.52), rot=(0, math.pi * 0.5, 0), mat_idx=1)
+
+    new_mesh_obj("Bus_Details", bm_d, ["pbr_dark_alloy", "pbr_rusted_metal"], smooth=False, uv_scale=0.45)
+    export_glb("abandoned_bus.glb")
+
+
+# ------------------------------------------------------------------------------
+# 11. SHIPPING CONTAINER (Closed, 2.45m W along X x 6.1m L along Y x 2.6m H)
+#     Corrugated steel ribs, ISO corner castings, double locking rear cargo doors
+# ------------------------------------------------------------------------------
+def _build_container_common(open_doors: bool):
+    clear_scene(arch=True)
+    W, L, H = 2.45, 6.10, 2.60
+    hw, hl = W * 0.5, L * 0.5
+    t = 0.12
+
+    # --- Corrugated Steel Shell (pbr_corrugated — neutral albedo for instanceColor tinting!) ---
+    bm_c = bmesh.new()
+    if not open_doors:
+        # Closed container: solid main hull + 16 corrugated vertical ribs per side + roof ribs
+        add_box_bm(bm_c, size=(W - 0.08, L - 0.08, H - 0.08), loc=(0.0, 0.0, H * 0.5))
+    else:
+        # Hollow walkable interior! Floor, roof, 2 side walls, back end wall (+Y); open at -Y!
+        add_box_bm(bm_c, size=(W - 0.06, L - 0.06, 0.12), loc=(0.0, 0.0, 0.06))
+        add_box_bm(bm_c, size=(W - 0.06, L - 0.06, 0.14), loc=(0.0, 0.0, H - 0.07))
+        for side in (-1.0, 1.0):
+            add_box_bm(bm_c, size=(t, L - 0.06, H - 0.14), loc=(side * (hw - t * 0.5), 0.0, H * 0.5))
+        # Closed rear wall (+Y)
+        add_box_bm(bm_c, size=(W - 0.06, t, H - 0.14), loc=(0.0, hl - t * 0.5, H * 0.5))
+        # Swung-open Double Cargo Doors at front (-Y = -3.05)!
+        door_w = (W - 0.22) * 0.5
+        # Left door (+X) swung open 135 deg outward
+        ang_l = math.radians(-135.0)
+        hl_piv = Vector((hw - 0.10, -hl + 0.05, H * 0.5))
+        dl_c = hl_piv + Vector((-math.cos(ang_l) * door_w * 0.5, -math.sin(ang_l) * door_w * 0.5, 0.0))
+        add_box_bm(bm_c, size=(door_w, 0.09, H - 0.28), loc=dl_c, rot=(0, 0, ang_l), bevel=0.015)
+        # Right door (-X) swung open 120 deg outward
+        ang_r = math.radians(122.0)
+        hr_piv = Vector((-hw + 0.10, -hl + 0.05, H * 0.5))
+        dr_c = hr_piv + Vector((math.cos(ang_r) * door_w * 0.5, math.sin(ang_r) * door_w * 0.5, 0.0))
+        add_box_bm(bm_c, size=(door_w, 0.09, H - 0.28), loc=dr_c, rot=(0, 0, ang_r), bevel=0.015)
+
+    # Vertical external corrugated steel ribs on both sides + roof ribs
+    for k in range(15):
+        ry = -2.65 + k * 0.378
+        for side in (-1.0, 1.0):
+            add_box_bm(bm_c, size=(0.06, 0.14, H - 0.28), loc=(side * (hw - 0.01), ry, H * 0.5))
+        add_box_bm(bm_c, size=(W - 0.28, 0.14, 0.05), loc=(0.0, ry, H - 0.01))
+    # Rear end vertical ribs
+    for rx in (-0.75, -0.25, 0.25, 0.75):
+        add_box_bm(bm_c, size=(0.14, 0.06, H - 0.28), loc=(rx, hl - 0.01, H * 0.5))
+
+    recess = [(-1.05, 1.05, -2.9, 2.9, 0.1, 2.45, 0.65)] if open_doors else None
+    new_mesh_obj("Container_Shell", bm_c, "pbr_corrugated", smooth=False, uv_scale=0.35, recess_zones=recess)
+
+    # --- Structural Frame Rails, ISO Corner Castings & Locking Bars (pbr_dark_alloy) ---
+    bm_f = bmesh.new()
+    # 4 corner posts + 8 heavy ISO corner casting blocks
+    for sx in (-hw + 0.07, hw - 0.07):
+        for sy in (-hl + 0.07, hl - 0.07):
+            add_box_bm(bm_f, size=(0.16, 0.16, H), loc=(sx, sy, H * 0.5), bevel=0.015)
+            for sz in (0.10, H - 0.10):
+                add_box_bm(bm_f, size=(0.20, 0.20, 0.20), loc=(sx, sy, sz), bevel=0.015)
+    # Top & bottom perimeter header beams
+    for sx in (-hw + 0.07, hw - 0.07):
+        for sz in (0.08, H - 0.08):
+            add_box_bm(bm_f, size=(0.16, L, 0.16), loc=(sx, 0.0, sz))
+    for sy in (-hl + 0.07, hl - 0.07):
+        for sz in (0.08, H - 0.08):
+            add_box_bm(bm_f, size=(W, 0.16, 0.16), loc=(0.0, sy, sz))
+    # Vertical door locking cam bars (on front doors if closed)
+    if not open_doors:
+        for lx in (-0.78, -0.26, 0.26, 0.78):
+            add_cylinder_bm(bm_f, 0.022, 0.022, H - 0.32, segs=6, loc=(lx, -hl - 0.02, H * 0.5))
+    new_mesh_obj("Container_Frame", bm_f, "pbr_dark_alloy", smooth=False, uv_scale=0.5)
+
+
+def build_shipping_container():
+    _build_container_common(open_doors=False)
+    export_glb("shipping_container.glb")
+
+
+def build_shipping_container_open():
+    _build_container_common(open_doors=True)
+    export_glb("shipping_container_open.glb")
+
+
+# ------------------------------------------------------------------------------
+# 12. SANDBAG BUNKER (4.5m W x 2.4m D x 1.35m parapet / 2.3m canopy)
+#     Curved burlap sandbag wall, Czech hedgehog anti-tank cross, corrugated roof frame
+# ------------------------------------------------------------------------------
+def build_sandbag_bunker():
+    clear_scene(arch=True)
+    # --- Curved Stacked Burlap Sandbag Parapet (pbr_sandbag) ---
+    bm_sb = bmesh.new()
+    # 5 staggered courses curving across front & flanking wings (firing embrasure dipped at center top!)
+    for row in range(5):
+        z = 0.12 + row * 0.23
+        n_bags = 9 if row % 2 == 0 else 8
+        for i in range(n_bags):
+            u = (i / max(1, n_bags - 1)) * 2.0 - 1.0  # -1..+1
+            # Low central firing slit on top row
+            if row == 4 and abs(u) < 0.34:
+                continue
+            ang = u * 1.18  # gentle C-curve wrapping 4.4m wide x 1.8m deep
+            bx = math.sin(ang) * 2.15
+            by = -math.cos(ang) * 1.15 + 0.55
+            # Sculpted pillowy sandbag via squashed sphere/beveled box
+            add_sphere_bm(
+                bm_sb,
+                radius=0.22,
+                scale=(1.42, 0.88, 0.58),
+                loc=(bx, by, z),
+                rot=(0.0, 0.0, -ang),
+                segs=7,
+                rings=4,
+            )
+    new_mesh_obj("Bunker_Sandbags", bm_sb, "pbr_sandbag", smooth=True, uv_scale=1.1)
+
+    # --- Czech Hedgehog Anti-Tank Obstacle + Corrugated Roof Frame Posts ---
+    bm_m = bmesh.new()
+    # Czech hedgehog on front-right flank (+1.95, -0.85)
+    hx, hy, hz = 1.95, -0.85, 0.56
+    for rot_h in ((0.78, 0.62, 0.0), (-0.78, 0.62, 0.2), (0.15, -0.85, 0.72)):
+        add_box_bm(bm_m, size=(0.13, 0.13, 1.55), loc=(hx, hy, hz), rot=rot_h, bevel=0.015)
+    # 4 corner steel pipe posts supporting corrugated firing canopy (clear height 2.15m!)
+    for px, py, ph in ((-1.85, -0.25, 2.25), (1.85, -0.25, 2.25), (-1.75, 1.15, 2.02), (1.75, 1.15, 2.02)):
+        add_cylinder_bm(bm_m, 0.045, 0.045, ph, segs=8, loc=(px, py, ph * 0.5))
+    # Cross roof purlins
+    add_box_bm(bm_m, size=(3.9, 0.08, 0.08), loc=(0.0, -0.25, 2.22))
+    add_box_bm(bm_m, size=(3.7, 0.08, 0.08), loc=(0.0, 1.15, 2.00))
+    # Interior steel ammo crate footrest
+    add_box_bm(bm_m, size=(0.72, 0.42, 0.36), loc=(-0.6, 0.25, 0.18), rot=(0, 0, 0.18), bevel=0.02)
+    new_mesh_obj("Bunker_Hardware", bm_m, "pbr_rusted_metal", smooth=False, uv_scale=0.6)
+
+    # --- Slanted Corrugated Firing Canopy Roof ---
+    bm_r = bmesh.new()
+    add_box_bm(bm_r, size=(4.2, 1.85, 0.07), loc=(0.0, 0.42, 2.16), rot=(-0.15, 0.0, 0.0))
+    new_mesh_obj("Bunker_Canopy", bm_r, "pbr_corrugated", smooth=False, ground_ao=False, uv_scale=0.45)
+
+    export_glb("sandbag_bunker.glb")
+
+
+# ------------------------------------------------------------------------------
+# 13. CONCRETE BARRICADE (Upgraded 3.2m x 0.8m x 1.18m Tapered Jersey Profile)
+# ------------------------------------------------------------------------------
+def build_concrete_barricade():
+    clear_scene()
+    bm_c = bmesh.new()
+    # Authentic highway Jersey barrier 2D cross-section in (Y, Z), extruded along X = 3.2m
+    jersey_prof = [
+        (-0.40, 0.00), (0.40, 0.00),
+        (0.40, 0.14), (0.24, 0.34),
+        (0.14, 1.16), (-0.14, 1.16),
+        (-0.24, 0.34), (-0.40, 0.14),
+    ]
+    # Split into 2 slightly chipped halves with a battle-scarred spalled concrete block beside it
+    add_prism_bm(bm_c, jersey_prof, 2.35, axis="X", loc=(-0.42, 0.0, 0.0))
+    jersey_chipped = [
+        (-0.40, 0.00), (0.40, 0.00),
+        (0.40, 0.14), (0.24, 0.34),
+        (0.16, 0.96), (-0.15, 1.08),
+        (-0.24, 0.34), (-0.40, 0.14),
+    ]
+    add_prism_bm(bm_c, jersey_chipped, 0.84, axis="X", loc=(1.17, 0.0, 0.0))
+    # Fallen battle-chipped concrete chunk at base
+    add_box_bm(bm_c, size=(0.68, 0.44, 0.32), loc=(1.12, 0.42, 0.16), rot=(0.08, -0.1, 0.32), bevel=0.04)
+
+    # Bake subtle faded amber hazard band into upper-left corner via per-vertex tint
+    bm_c.verts.ensure_lookup_table()
+    vtints = {}
+    for i, v in enumerate(bm_c.verts):
+        if v.co.z > 0.78 and (-1.45 < v.co.x < -0.55):
+            vtints[i] = (1.0, 0.86, 0.56)
+    new_mesh_obj("Barricade_Concrete", bm_c, "pbr_concrete", smooth=False, uv_scale=0.35, per_vert_tints=vtints)
+
+    # Exposed protruding rusted rebar spikes
+    bm_r = bmesh.new()
+    _add_rebar_cluster(
+        bm_r,
+        [(0.82, 0.02, 1.02), (1.05, -0.04, 0.98), (1.32, 0.04, 0.94), (-0.95, 0.0, 1.14)],
+        Vector((0.25, 0.1, 1.0)),
+        length=0.42,
+        seed=13,
+    )
+    new_mesh_obj("Barricade_Rebar", bm_r, "pbr_rusted_metal", smooth=False, ground_ao=False)
+
+    export_glb("concrete_barricade.glb")
+
+
+# ------------------------------------------------------------------------------
+# 14. GANTRY CRANE FRAME (18m span along X x 8m D along Y x 14m H)
+#     Industrial A-frame steel truss legs, overhead box girder, hoist trolley
+# ------------------------------------------------------------------------------
+def build_gantry_crane_frame():
+    clear_scene(arch=True)
+    span_x = 8.4  # legs at +/- 8.4m -> 15m clear container drive span!
+    top_z = 12.6
+
+    bm_m = bmesh.new()
+    # Twin A-frame lattice steel truss legs + rail bogie wheel trucks at X = +/- 8.4m
+    for side in (-1.0, 1.0):
+        lx = side * span_x
+        # Rail bogie wheel beam (along Y = -3.8..+3.8)
+        add_box_bm(bm_m, size=(0.95, 7.6, 0.82), loc=(lx, 0.0, 0.45), bevel=0.04)
+        for wy in (-3.2, -1.8, 1.8, 3.2):
+            add_cylinder_bm(bm_m, 0.34, 0.34, 0.55, segs=10, loc=(lx, wy, 0.34), rot=(0, math.pi * 0.5, 0))
+        # Inclined A-frame steel legs converging from Y = +/- 3.3m at base to Y = +/- 0.85m at Z = 12.2m
+        for sy in (-1.0, 1.0):
+            p0 = Vector((lx, sy * 3.25, 0.82))
+            p1 = Vector((lx, sy * 0.85, top_z - 0.3))
+            mid = (p0 + p1) * 0.5
+            vec = p1 - p0
+            pitch = math.atan2(vec.y, vec.z)
+            add_box_bm(bm_m, size=(0.56, 0.56, vec.length), loc=mid, rot=(-pitch, 0, 0), bevel=0.03)
+        # Horizontal & diagonal A-frame cross bracing
+        for frac in (0.30, 0.58, 0.82):
+            bz = 0.82 + frac * (top_z - 1.1)
+            bw = 6.5 * (1.0 - frac * 0.72)
+            add_box_bm(bm_m, size=(0.34, bw, 0.32), loc=(lx, 0.0, bz))
+        add_box_bm(bm_m, size=(0.22, 4.6, 0.22), loc=(lx, 0.0, 5.2), rot=(0.68, 0, 0))
+        add_box_bm(bm_m, size=(0.22, 4.6, 0.22), loc=(lx, 0.0, 5.2), rot=(-0.68, 0, 0))
+
+    # Massive Overhead Twin Box-Truss Bridge Girders (X = -10.8..+10.8, Z = 12.2..14.0m)
+    for gy in (-0.95, 0.95):
+        add_box_bm(bm_m, size=(21.6, 0.52, 1.55), loc=(0.0, gy, 13.05), bevel=0.04)
+    # Cross tie beams & catwalk deck
+    for gx in (-10.2, -6.8, -3.4, 0.0, 3.4, 6.8, 10.2):
+        add_box_bm(bm_m, size=(0.32, 2.35, 0.32), loc=(gx, 0.0, 13.75))
+    add_box_bm(bm_m, size=(20.6, 0.72, 0.08), loc=(0.0, -1.52, 12.40))
+    add_box_bm(bm_m, size=(20.6, 0.06, 0.06), loc=(0.0, -1.86, 13.40))
+
+    # Overhead Hoist Trolley + Suspended Container Spreader Frame hanging at Z = 8.8m!
+    tx = -1.6
+    add_box_bm(bm_m, size=(2.6, 2.2, 0.85), loc=(tx, 0.0, 12.15), bevel=0.04, mat_idx=1)
+    # 4 steel hoist cables down to spreader
+    for cx in (-0.9, 0.9):
+        for cy in (-0.7, 0.7):
+            add_cylinder_bm(bm_m, 0.032, 0.032, 3.2, segs=6, loc=(tx + cx, cy, 10.4), mat_idx=1)
+    # Suspended ISO container spreader frame (angled slightly as if abandoned mid-lift!)
+    add_box_bm(bm_m, size=(2.6, 5.2, 0.42), loc=(tx, 0.0, 8.75), rot=(0.06, 0.04, 0.08), bevel=0.04, mat_idx=1)
+    # Operator cab hung beneath right leg girder
+    add_box_bm(bm_m, size=(1.9, 1.7, 2.1), loc=(6.3, -1.25, 11.2), bevel=0.04, mat_idx=1)
+
+    new_mesh_obj("Gantry_Structure", bm_m, ["pbr_rusted_metal", "pbr_dark_alloy"], smooth=False, uv_scale=0.30)
+
+    # Operator cab dark window glass + top amber aviation warning beacons
+    bm_w = bmesh.new()
+    add_box_bm(bm_w, size=(1.96, 1.76, 1.15), loc=(6.3, -1.25, 11.35))
+    new_mesh_obj("Gantry_CabGlass", bm_w, "pbr_window_facade", smooth=False, ground_ao=False)
+
+    bm_e = bmesh.new()
+    for bx in (-10.4, 10.4):
+        add_sphere_bm(bm_e, radius=0.16, loc=(bx, 0.0, 14.08), segs=8, rings=6)
+    new_mesh_obj("Gantry_Beacons", bm_e, "pbr_emissive_amber", smooth=True, ground_ao=False)
+
+    export_glb("gantry_crane_frame.glb")
+
+
+# ------------------------------------------------------------------------------
+# 15. QUARANTINE WALL SEGMENT (12m W along X x 2.2m D x 5.2m H)
+#     Angled brutalist QZ blast buttresses + barbed-wire cantilever
+# ------------------------------------------------------------------------------
+def build_quarantine_wall_segment():
+    clear_scene(arch=True)
+    W = 12.0
+    bm_c = bmesh.new()
+    # Thick angled concrete blast wall (profile in (Y, Z), extruded along X = 12m)
+    wall_prof = [
+        (-0.85, 0.0), (0.85, 0.0),
+        (0.75, 0.65), (0.45, 4.45),
+        (-0.45, 4.45), (-0.75, 0.65),
+    ]
+    add_prism_bm(bm_c, wall_prof, W, axis="X", loc=(0.0, 0.0, 0.0))
+    # 4 heavy angled QZ concrete blast buttresses spaced across the 12m segment
+    but_prof = [
+        (-1.25, 0.0), (1.25, 0.0),
+        (1.05, 1.2), (0.62, 4.50),
+        (-0.62, 4.50), (-1.05, 1.2),
+    ]
+    for bx in (-4.5, -1.5, 1.5, 4.5):
+        add_prism_bm(bm_c, but_prof, 0.72, axis="X", loc=(bx, 0.0, 0.0))
+    # Top coping cap beam
+    add_box_bm(bm_c, size=(W + 0.05, 1.05, 0.24), loc=(0.0, 0.0, 4.52), bevel=0.03)
+    new_mesh_obj("QZ_Wall_Concrete", bm_c, "pbr_concrete", smooth=False, uv_scale=0.25)
+
+    # Top inward-angled steel barbed-wire cantilevers + concertina wire strands + floodlight mast
+    bm_m = bmesh.new()
+    for bx in (-5.4, -2.7, 0.0, 2.7, 5.4):
+        add_box_bm(bm_m, size=(0.09, 0.10, 1.05), loc=(bx, -0.35, 4.95), rot=(0.55, 0, 0))
+        add_box_bm(bm_m, size=(0.09, 0.10, 0.85), loc=(bx, 0.30, 4.88), rot=(-0.48, 0, 0))
+    # 4 jagged barbed-wire strands spanning full 12m
+    for wy, wz in ((-0.62, 5.32), (-0.42, 5.08), (-0.18, 4.86), (0.48, 5.18)):
+        add_cylinder_bm(bm_m, 0.022, 0.022, W, segs=6, loc=(0.0, wy, wz), rot=(0, math.pi * 0.5, 0))
+    # QZ steel perimeter floodlight bracket at center
+    add_cylinder_bm(bm_m, 0.05, 0.04, 1.25, segs=6, loc=(0.0, 0.0, 5.0))
+    add_box_bm(bm_m, size=(0.55, 0.26, 0.24), loc=(0.0, -0.22, 5.55), rot=(0.45, 0, 0), bevel=0.02)
+    new_mesh_obj("QZ_Wall_Steel", bm_m, "pbr_rusted_metal", smooth=False, ground_ao=False, uv_scale=0.5)
+
+    export_glb("quarantine_wall_segment.glb")
+
+
+# ------------------------------------------------------------------------------
+# 16. STREETLIGHT POLE (8.5m tall curved gooseneck arm + cobra luminaire)
+# ------------------------------------------------------------------------------
+def build_streetlight_pole():
+    clear_scene(arch=True)
+    bm = bmesh.new()
+    # Concrete/cast pedestal base
+    add_cylinder_bm(bm, 0.26, 0.20, 0.72, segs=8, loc=(0, 0, 0.36))
+    # Tapered steel pole curving smoothly forward (-Y) into cobra gooseneck arm!
+    pts = [
+        Vector((0.0, 0.0, 0.65)),
+        Vector((0.0, 0.0, 4.20)),
+        Vector((0.0, 0.0, 6.80)),
+        Vector((0.0, -0.22, 7.65)),
+        Vector((0.0, -0.82, 8.22)),
+        Vector((0.0, -1.62, 8.46)),
+        Vector((0.0, -2.28, 8.42)),
+    ]
+    rads = [0.13, 0.105, 0.085, 0.075, 0.065, 0.056, 0.048]
+    add_tube_path_bm(bm, pts, rads, segs=8)
+    # Sculpted cobra luminaire hood
+    add_box_bm(bm, size=(0.34, 0.76, 0.16), loc=(0.0, -2.55, 8.38), rot=(0.08, 0, 0), bevel=0.04)
+    new_mesh_obj("Streetlight_Pole", bm, "pbr_dark_alloy", smooth=True, uv_scale=0.6)
+
+    # Dim sodium-amber cobra lens underside
+    bm_e = bmesh.new()
+    add_box_bm(bm_e, size=(0.24, 0.46, 0.04), loc=(0.0, -2.58, 8.29), rot=(0.08, 0, 0))
+    new_mesh_obj("Streetlight_Lens", bm_e, "pbr_emissive_amber", smooth=False, ground_ao=False)
+
+    export_glb("streetlight_pole.glb")
+
+
+# ------------------------------------------------------------------------------
+# 17. TRAFFIC POLE (6.4m mast + 4.2m horizontal signal crossbar + signal boxes)
+# ------------------------------------------------------------------------------
+def build_traffic_pole():
+    clear_scene(arch=True)
+    bm = bmesh.new()
+    add_cylinder_bm(bm, 0.28, 0.22, 0.65, segs=8, loc=(0, 0, 0.325))
+    add_cylinder_bm(bm, 0.15, 0.10, 6.1, segs=10, loc=(0, 0, 3.65))
+    # Horizontal cantilevered signal arm along +X (4.3m)
+    add_cylinder_bm(bm, 0.095, 0.06, 4.35, segs=8, loc=(2.18, 0.0, 5.55), rot=(0, math.pi * 0.5, 0))
+    # Diagonal strut gusset
+    add_cylinder_bm(bm, 0.045, 0.045, 1.5, segs=6, loc=(0.65, 0.0, 6.02), rot=(0, -0.95, 0))
+
+    # Twin 3-lens hanging traffic signal boxes (outer box slightly battered/dangling!)
+    for sx, tilt_x, tilt_z in ((1.85, 0.0, 0.0), (3.65, 0.12, -0.22)):
+        add_box_bm(bm, size=(0.34, 0.28, 0.94), loc=(sx, -0.05, 5.02), rot=(tilt_x, tilt_z, 0.0), bevel=0.025, mat_idx=1)
+        # 3 visor hoods per box facing -Y
+        for dz in (-0.28, 0.0, 0.28):
+            add_cylinder_bm(
+                bm, 0.10, 0.09, 0.16, segs=8,
+                loc=(sx, -0.22, 5.02 + dz), rot=(math.pi * 0.5 + tilt_x, 0, 0), cap=False, mat_idx=1
+            )
+    new_mesh_obj("Traffic_Pole", bm, ["pbr_dark_alloy", "pbr_rusted_metal"], smooth=True, uv_scale=0.6)
+
+    # Glowing amber middle signal lenses (flickered/bloomed for atmosphere!)
+    bm_e = bmesh.new()
+    add_sphere_bm(bm_e, radius=0.085, scale=(1.0, 0.45, 1.0), loc=(1.85, -0.19, 5.02), segs=10, rings=6)
+    add_sphere_bm(bm_e, radius=0.085, scale=(1.0, 0.45, 1.0), loc=(3.65, -0.19, 5.02), segs=10, rings=6)
+    new_mesh_obj("Traffic_AmberLED", bm_e, "pbr_emissive_amber", smooth=True, ground_ao=False)
+
+    export_glb("traffic_pole.glb")
+
+
+# ------------------------------------------------------------------------------
+# 18. BURN BARREL (0.65m dia x 0.95m H dented 55-gal drum + glowing coal bed)
+# ------------------------------------------------------------------------------
+def build_burn_barrel():
+    clear_scene(arch=True)
+    bm = bmesh.new()
+    # Sculpted 7-ring dented steel drum (hollow top rim!)
+    specs = [
+        (0.0, 0.0, 0.00, 0.31, 0.31),
+        (0.0, 0.0, 0.06, 0.32, 0.32),
+        (0.01, -0.01, 0.31, 0.335, 0.325),   # lower chime rib
+        (-0.02, 0.015, 0.48, 0.305, 0.32),   # battered dent!
+        (0.0, 0.0, 0.64, 0.335, 0.33),       # upper chime rib
+        (0.01, 0.0, 0.93, 0.315, 0.325),     # battered top lip
+        (0.0, 0.0, 0.94, 0.285, 0.285),      # inner rim fold
+        (0.0, 0.0, 0.70, 0.28, 0.28),        # recessed interior wall down to coal bed
+    ]
+    add_elliptical_loft_bm(bm, specs, segs=14, cap_start=True, cap_end=True)
+    new_mesh_obj("BurnBarrel_Drum", bm, "pbr_rusted_metal", smooth=True, uv_scale=1.0)
+
+    # Lumpy glowing hot coal / charred timber ember bed recessed at Z = 0.72..0.88m
+    bm_e = bmesh.new()
+    add_sphere_bm(bm_e, radius=0.25, scale=(1.0, 1.0, 0.42), loc=(0.0, 0.0, 0.76), segs=10, rings=6)
+    rng = random.Random(18)
+    for _ in range(5):
+        add_box_bm(
+            bm_e,
+            size=(0.12, 0.36, 0.09),
+            loc=(rng.uniform(-0.1, 0.1), rng.uniform(-0.1, 0.1), rng.uniform(0.76, 0.85)),
+            rot=(rng.uniform(-0.5, 0.5), rng.uniform(-0.5, 0.5), rng.uniform(0, 3.14)),
+            bevel=0.02,
+        )
+    new_mesh_obj("BurnBarrel_Coals", bm_e, "pbr_emissive_amber", smooth=True, ground_ao=False)
+
+    export_glb("burn_barrel.glb")
+
+
+# ------------------------------------------------------------------------------
+# 19. RUBBLE PILE (3.8m W x 3.2m D x 1.1m H fractured concrete/brick/rebar mound)
+# ------------------------------------------------------------------------------
+def build_rubble_pile():
+    clear_scene(arch=True)
+    rng = random.Random(91)
+
+    bm = bmesh.new()
+    # Feathered ash-earth base mound (mat_idx = 0: pbr_ash_earth)
+    base_specs = [
+        (0.0, 0.0, 0.00, 1.92, 1.62),
+        (0.05, -0.05, 0.24, 1.52, 1.28),
+        (-0.08, 0.06, 0.55, 1.05, 0.88),
+        (-0.12, 0.04, 0.82, 0.48, 0.42),
+    ]
+    verts_m = add_elliptical_loft_bm(bm, base_specs, segs=12, cap_start=True, cap_end=True, mat_idx=0)
+    for v in verts_m:
+        if v.co.z > 0.04:
+            v.co.x += rng.uniform(-0.16, 0.16)
+            v.co.y += rng.uniform(-0.14, 0.14)
+            v.co.z += rng.uniform(-0.06, 0.08)
+
+    # Tumbled jagged fractured concrete slabs (mat_idx = 1: pbr_concrete)
+    slabs = [
+        ((1.35, 0.95, 0.24), (-0.42, -0.25, 0.62), (0.38, -0.28, 0.45)),
+        ((1.15, 0.82, 0.22), (0.55, 0.22, 0.48), (-0.32, 0.42, -0.60)),
+        ((0.92, 0.68, 0.28), (0.08, -0.68, 0.34), (0.45, 0.15, 0.22)),
+        ((0.78, 0.58, 0.24), (-0.95, 0.45, 0.24), (-0.25, -0.35, 0.90)),
+        ((0.66, 0.52, 0.26), (0.98, -0.42, 0.22), (0.20, 0.32, -0.45)),
+        ((0.84, 0.62, 0.20), (-0.05, 0.58, 0.56), (-0.40, -0.18, 0.15)),
+    ]
+    for sz, lc, rt in slabs:
+        add_box_bm(bm, size=sz, loc=lc, rot=rt, bevel=0.04, mat_idx=1)
+
+    # Scattered brick masonry chunks (mat_idx = 2: pbr_brick_ruin)
+    for _ in range(7):
+        add_box_bm(
+            bm,
+            size=(rng.uniform(0.28, 0.52), rng.uniform(0.22, 0.42), rng.uniform(0.18, 0.32)),
+            loc=(rng.uniform(-1.35, 1.35), rng.uniform(-1.1, 1.1), rng.uniform(0.12, 0.52)),
+            rot=(rng.uniform(-0.6, 0.6), rng.uniform(-0.6, 0.6), rng.uniform(0, 3.14)),
+            bevel=0.03,
+            mat_idx=2,
+        )
+
+    # Protruding bent rusted steel rebar & pipe fragments (mat_idx = 3: pbr_rusted_metal)
+    for ox, oy, oz, dx, dy, dz in (
+        (-0.35, -0.15, 0.65, -0.4, -0.3, 0.85),
+        (-0.10, -0.25, 0.72, 0.2, -0.5, 0.75),
+        (0.45, 0.18, 0.52, 0.6, 0.25, 0.65),
+        (0.18, 0.42, 0.58, -0.2, 0.55, 0.70),
+    ):
+        p0 = Vector((ox, oy, oz))
+        p1 = p0 + Vector((dx, dy, dz)) * 0.48
+        p2 = p1 + Vector((dx * 0.55, dy * 0.55, dz * 0.20))
+        add_tube_path_bm(bm, [p0, p1, p2], [0.022, 0.020, 0.018], segs=5, mat_idx=3)
+
+    new_mesh_obj(
+        "Rubble_Pile",
+        bm,
+        ["pbr_ash_earth", "pbr_concrete", "pbr_brick_ruin", "pbr_rusted_metal"],
+        smooth=False,
+        uv_scale=0.45,
+    )
+    export_glb("rubble_pile.glb")
+
+
+# ------------------------------------------------------------------------------
+# 20. DEAD TREE (7.5m gnarled scorched leafless urban street tree)
+# ------------------------------------------------------------------------------
+def build_dead_tree():
+    clear_scene(arch=True)
+    bm = bmesh.new()
+
+    # Main gnarled trunk twisting organically up to Z = 5.4m
+    trunk_pts = [
+        Vector((0.0, 0.0, -0.08)),
+        Vector((0.04, -0.02, 0.85)),
+        Vector((-0.12, 0.08, 2.05)),
+        Vector((0.06, -0.06, 3.35)),
+        Vector((0.18, 0.10, 4.55)),
+        Vector((0.08, 0.16, 5.55)),
+    ]
+    trunk_r = [0.36, 0.26, 0.22, 0.18, 0.13, 0.08]
+    add_tube_path_bm(bm, trunk_pts, trunk_r, segs=7)
+
+    # 4 flaring surface root buttresses grounding the tree cleanly
+    for i in range(4):
+        ang = i * (math.tau / 4.0) + 0.35
+        r_pts = [
+            Vector((math.cos(ang) * 0.14, math.sin(ang) * 0.14, 0.65)),
+            Vector((math.cos(ang) * 0.42, math.sin(ang) * 0.42, 0.16)),
+            Vector((math.cos(ang) * 0.82, math.sin(ang) * 0.82, -0.05)),
+        ]
+        add_tube_path_bm(bm, r_pts, [0.14, 0.09, 0.035], segs=5)
+
+    # 5 primary jagged dead limbs & 10 snapped crooked secondary twigs reaching Z=7.5m
+    limbs = [
+        ([Vector((-0.06, 0.04, 2.55)), Vector((-0.85, -0.52, 3.45)), Vector((-1.65, -0.88, 4.35)), Vector((-2.15, -0.75, 5.10))], [0.14, 0.10, 0.06, 0.025]),
+        ([Vector((0.04, -0.04, 3.15)), Vector((0.95, -0.45, 4.10)), Vector((1.72, -0.92, 5.05)), Vector((2.28, -0.62, 5.85))], [0.13, 0.09, 0.055, 0.022]),
+        ([Vector((0.14, 0.06, 3.85)), Vector((-0.55, 0.92, 4.95)), Vector((-1.25, 1.55, 6.05)), Vector((-1.55, 1.92, 6.75))], [0.12, 0.085, 0.05, 0.02]),
+        ([Vector((0.16, 0.12, 4.45)), Vector((0.82, 0.78, 5.65)), Vector((1.38, 1.15, 6.70)), Vector((1.65, 1.38, 7.45))], [0.11, 0.075, 0.045, 0.018]),
+        ([Vector((0.08, 0.16, 5.45)), Vector((-0.25, -0.35, 6.35)), Vector((-0.52, -0.58, 7.25)), Vector((-0.42, -0.45, 7.55))], [0.08, 0.055, 0.032, 0.015]),
+    ]
+    for pts, rads in limbs:
+        add_tube_path_bm(bm, pts, rads, segs=6)
+        # Fork 2 jagged snapped sub-twigs off each primary limb
+        mid = pts[1]
+        tw1 = [mid, mid + Vector((0.45, 0.55, 0.72)), mid + Vector((0.65, 0.85, 1.25))]
+        add_tube_path_bm(bm, tw1, [rads[1] * 0.65, rads[1] * 0.4, 0.014], segs=5)
+        mid2 = pts[2]
+        tw2 = [mid2, mid2 + Vector((-0.38, 0.25, 0.65)), mid2 + Vector((-0.55, 0.48, 1.05))]
+        add_tube_path_bm(bm, tw2, [rads[2] * 0.75, rads[2] * 0.45, 0.012], segs=5)
+
+    new_mesh_obj("Dead_Tree", bm, "pbr_ash_earth", smooth=True, uv_scale=0.6, tint=(0.68, 0.66, 0.64))
+    export_glb("dead_tree.glb")
+
+
+# ------------------------------------------------------------------------------
+# 21. ALIEN SPIRE (22m twisted obsidian monolith + 4.5m upturned blast-crater collar
+#     + pulsing crimson fissures + floating obsidian rock shards)
+# ------------------------------------------------------------------------------
+def build_alien_spire():
+    clear_scene(arch=True)
+    # --- Upturned Blast-Crater Collar (4.5m radius jagged erupted concrete & ash earth!) ---
+    bm_cr = bmesh.new()
+    for i in range(10):
+        ang = (i / 10.0) * math.tau
+        r = 3.85 + (i % 2) * 0.45
+        sx = math.cos(ang) * r
+        sy = math.sin(ang) * r
+        # Upturned fractured slab tilted outward away from monolith eruption!
+        add_box_bm(
+            bm_cr,
+            size=(2.1, 1.85, 0.62),
+            loc=(sx, sy, 0.82 + (i % 3) * 0.22),
+            rot=(0.48 * math.sin(ang), -0.48 * math.cos(ang), ang),
+            bevel=0.06,
+            mat_idx=1 if i % 2 == 0 else 0,
+        )
+    new_mesh_obj("Spire_CraterCollar", bm_cr, ["pbr_ash_earth", "pbr_concrete"], smooth=False, uv_scale=0.30)
+
+    # --- Twisted Faceted Obsidian Monolith + Burst Shards + Floating Rock Shards ---
+    bm_s = bmesh.new()
+    # Helically twisted 7-sided faceted monolith loft from Z=0 to Z=22.0m
+    n_sides = 7
+    rings = []
+    for k in range(11):
+        t = k / 10.0
+        z = t * 22.0
+        rad = (1.0 - t) ** 0.78 * 2.85 + 0.16
+        twist = t * 1.45
+        ring = []
+        for s in range(n_sides):
+            a = (s / n_sides) * math.tau + twist
+            # Alternating fluted obsidian ridge depth
+            flute = 1.14 if (s % 2 == 0) else 0.82
+            ring.append(Vector((math.cos(a) * rad * flute, math.sin(a) * rad * flute, z)))
+        rings.append(ring)
+    add_loft_rings_bm(bm_s, rings, cap_start=True, cap_end=True)
+
+    # 6 angled base obsidian buttress shards erupting around monolith
+    for i in range(6):
+        ang = i * (math.tau / 6.0) + 0.25
+        sx = math.cos(ang) * 2.55
+        sy = math.sin(ang) * 2.55
+        h = 6.8 + (i % 3) * 2.4
+        add_cylinder_bm(
+            bm_s, 0.95, 0.10, h, segs=5,
+            loc=(sx, sy, h * 0.42),
+            rot=(0.24 * math.sin(ang), -0.24 * math.cos(ang), ang),
+        )
+    # 5 levitating floating obsidian rock shards orbiting mid-spire (Z = 8..16m)!
+    for i in range(5):
+        ang = i * (math.tau / 5.0) + 0.5
+        r = 3.2 + (i % 2) * 0.9
+        fz = 8.2 + i * 1.9
+        add_cylinder_bm(
+            bm_s, 0.42, 0.08, 1.85 + (i % 2) * 0.6, segs=5,
+            loc=(math.cos(ang) * r, math.sin(ang) * r, fz),
+            rot=(0.18, -0.14, ang),
+        )
+    new_mesh_obj("Spire_Shell", bm_s, "pbr_carapace", smooth=False, uv_scale=0.35)
+
+    # --- Pulsing Crimson Energy Fissures & Helical Resonance Rings (Spire_Core) ---
+    bm_v = bmesh.new()
+    # 3 helical crimson glowing energy veins slicing along the monolith faces
+    for v_idx in range(3):
+        base_a = v_idx * (math.tau / 3.0) + 0.45
+        pts = []
+        rads = []
+        for k in range(10):
+            t = k / 9.0
+            z = 1.2 + t * 18.8
+            r = ((1.0 - t) ** 0.78 * 2.75 + 0.16) * 0.94
+            a = base_a + t * 1.45
+            pts.append(Vector((math.cos(a) * r, math.sin(a) * r, z)))
+            rads.append(0.24 * (1.0 - 0.55 * t))
+        add_tube_path_bm(bm_v, pts, rads, segs=5)
+    # Glowing resonance collar rings
+    for hz in (3.2, 7.0, 11.2, 15.2):
+        rr = max(0.55, 2.35 - hz * 0.10)
+        add_cylinder_bm(bm_v, rr, rr * 0.92, 0.28, segs=7, loc=(0, 0, hz), rot=(0.14, -0.10, hz * 0.2))
+    new_mesh_obj("Spire_Core", bm_v, "pbr_emissive_crimson", smooth=False, ground_ao=False)
+
+    export_glb("alien_spire.glb")
+
+
+# ------------------------------------------------------------------------------
+# 22. EXTRACTION HATCH (Octagonal industrial metro blast hatch w/ Valve_Wheel & Beacon_Light)
+# ------------------------------------------------------------------------------
+def build_extraction_hatch():
+    clear_scene(arch=True)
+    bm = bmesh.new()
+    # Heavy octagonal concrete/steel blast collar & recessed bolted hatch plate
+    add_cylinder_bm(bm, 2.20, 1.98, 0.34, segs=8, loc=(0, 0, 0.17), mat_idx=0)
+    add_cylinder_bm(bm, 1.52, 1.48, 0.18, segs=8, loc=(0, 0, 0.39), mat_idx=1)
+    # 8 perimeter lockdown bolt dogs around the blast lid
+    for i in range(8):
+        a = i * (math.tau / 8.0) + math.pi / 8.0
+        add_box_bm(bm, size=(0.24, 0.16, 0.16), loc=(math.cos(a) * 1.55, math.sin(a) * 1.55, 0.44), rot=(0, 0, a), bevel=0.02, mat_idx=1)
+    # Steel beacon mast + caged luminaire bracket at (1.55, -1.1) -> glTF (1.55, y, +1.1)
+    add_cylinder_bm(bm, 0.085, 0.06, 2.42, segs=8, loc=(1.55, -1.1, 1.22), mat_idx=1)
+    add_box_bm(bm, size=(0.36, 0.36, 0.12), loc=(1.55, -1.1, 2.32), bevel=0.02, mat_idx=1)
+    new_mesh_obj("Hatch_Base", bm, ["pbr_rusted_metal", "pbr_dark_alloy"], smooth=False, uv_scale=0.5)
+
+    # 4 Hazard bumper plates (warm ochre baked into COLOR_0!)
+    bm_hz = bmesh.new()
+    for ang in (0.0, math.pi * 0.5, math.pi, math.pi * 1.5):
+        add_box_bm(
+            bm_hz, size=(1.55, 0.28, 0.07),
+            loc=(math.cos(ang) * 1.78, math.sin(ang) * 1.78, 0.36),
+            rot=(0, 0, ang + math.pi * 0.5), bevel=0.015,
+        )
+    new_mesh_obj("Hatch_Hazard", bm_hz, "pbr_rusted_metal", smooth=False, tint=(0.98, 0.72, 0.20))
+
+    # Rotating Valve_Wheel (pivot cleanly centered at (0, 0, 0.58) Blender -> (0, 0.58, 0) glTF!)
+    bm_v = bmesh.new()
+    # Central valve hub + 6 spokes + octagonal rim ring
+    add_cylinder_bm(bm_v, 0.11, 0.11, 0.18, segs=10, loc=(0, 0, -0.05))
+    for i in range(6):
+        a = i * (math.tau / 6.0)
+        add_cylinder_bm(bm_v, 0.028, 0.028, 0.44, segs=6, loc=(math.cos(a) * 0.22, math.sin(a) * 0.22, 0.0), rot=(0, math.pi * 0.5, a))
+    n_rim = 12
+    for i in range(n_rim):
+        a = (i / n_rim) * math.tau
+        add_box_bm(bm_v, size=(0.065, 0.25, 0.065), loc=(math.cos(a) * 0.44, math.sin(a) * 0.44, 0.0), rot=(0, 0, a), bevel=0.01)
+    new_mesh_obj("Valve_Wheel", bm_v, "pbr_rusted_metal", location=(0.0, 0.0, 0.58), smooth=True, ground_ao=False, tint=(0.98, 0.70, 0.20))
+
+    # Beacon_Light (glowing emerald globe)
+    bm_b = bmesh.new()
+    add_sphere_bm(bm_b, radius=0.18, loc=(0.0, 0.0, 0.0), segs=12, rings=8)
+    new_mesh_obj("Beacon_Light", bm_b, "pbr_emissive_emerald", location=(1.55, -1.1, 2.48), smooth=True, ground_ao=False)
+
+    export_glb("extraction_hatch.glb")
+
+
+# ------------------------------------------------------------------------------
+# 23. LOOT CRATE (1.12 x 0.66 x 0.52m tactical Pelican case w/ Crate_Lid pivot & Crate_LED)
+# ------------------------------------------------------------------------------
+def build_loot_crate():
+    clear_scene(arch=True)
+    # --- Lower Case Body (recessed dark interior cavity!) ---
+    bm_b = bmesh.new()
+    # Outer walls forming recessed interior basin (Z = 0..0.38m)
+    add_box_bm(bm_b, size=(1.10, 0.64, 0.08), loc=(0, 0, 0.04), bevel=0.02)
+    add_box_bm(bm_b, size=(1.10, 0.08, 0.34), loc=(0, -0.28, 0.21), bevel=0.015)
+    add_box_bm(bm_b, size=(1.10, 0.08, 0.34), loc=(0, 0.28, 0.21), bevel=0.015)
+    add_box_bm(bm_b, size=(0.08, 0.56, 0.34), loc=(-0.51, 0, 0.21), bevel=0.015)
+    add_box_bm(bm_b, size=(0.08, 0.56, 0.34), loc=(0.51, 0, 0.21), bevel=0.015)
+    # Protective vertical bumper ribs + front stainless latches & side carry handles (mat_idx=1)
+    for rx in (-0.38, 0.0, 0.38):
+        add_box_bm(bm_b, size=(0.08, 0.68, 0.36), loc=(rx, 0, 0.20), bevel=0.015)
+    for lx in (-0.32, 0.32):
+        add_box_bm(bm_b, size=(0.09, 0.05, 0.14), loc=(lx, -0.34, 0.34), bevel=0.01, mat_idx=1)
+    for sx in (-0.58, 0.58):
+        add_box_bm(bm_b, size=(0.05, 0.26, 0.05), loc=(sx, 0, 0.24), bevel=0.01, mat_idx=1)
+    new_mesh_obj("Crate_Body", bm_b, ["pbr_polymer", "pbr_dark_alloy"], smooth=False, uv_scale=1.2)
+
+    # --- Hinged Crate_Lid (pivot at rear hinge edge (0, +0.32, 0.38) Blender -> (0, 0.38, -0.32) glTF!) ---
+    # Rotating Crate_Lid.rotation.x < 0 in Three.js swings lid UP & BACKWARD cleanly!
+    bm_lid = bmesh.new()
+    add_box_bm(bm_lid, size=(1.14, 0.68, 0.13), loc=(0.0, -0.32, 0.065), bevel=0.025)
+    for rx in (-0.38, 0.0, 0.38):
+        add_box_bm(bm_lid, size=(0.09, 0.70, 0.15), loc=(rx, -0.32, 0.075), bevel=0.015, mat_idx=1)
+    new_mesh_obj("Crate_Lid", bm_lid, ["pbr_polymer", "pbr_dark_alloy"], location=(0.0, 0.32, 0.38), smooth=False, ground_ao=False, uv_scale=1.2)
+
+    # --- Crate_LED (glowing status bar on front) ---
+    bm_l = bmesh.new()
+    add_box_bm(bm_l, size=(0.18, 0.04, 0.045), loc=(0.0, -0.35, 0.34))
+    new_mesh_obj("Crate_LED", bm_l, "pbr_emissive_amber", smooth=False, ground_ao=False)
+
+    export_glb("loot_crate.glb")
+
+
+# ------------------------------------------------------------------------------
+# 24. SUPPLY POD (2.2m x 2.2m x 2.8m dropped orbital Vanguard salvage pod)
+# ------------------------------------------------------------------------------
+def build_supply_pod():
+    clear_scene()
+    # --- Main Heat-Shielded Drop Pod Chassis (Pod_Body) ---
+    bm = bmesh.new()
+    # Impact scorched base heat-shield cone
+    add_cylinder_bm(bm, 0.92, 1.05, 0.42, segs=6, loc=(0, 0, 0.46), mat_idx=1)
+    # Main hexagonal armored salvage body
+    add_cylinder_bm(bm, 0.98, 0.80, 1.65, segs=6, loc=(0, 0, 1.48), mat_idx=0)
+    # Top aerodynamic parachute recovery shroud & retro-thruster pods
+    add_cylinder_bm(bm, 0.78, 0.44, 0.46, segs=6, loc=(0, 0, 2.50), mat_idx=2)
+    # 3 Splayed Hydraulic Impact Landing Legs (at 60, 180, 300 deg so front -Y bay stays clear!)
+    for i in range(3):
+        ang = math.radians(30.0 + i * 120.0)
+        p0 = Vector((math.cos(ang) * 0.85, math.sin(ang) * 0.85, 0.92))
+        p1 = Vector((math.cos(ang) * 1.38, math.sin(ang) * 1.38, 0.08))
+        add_tube_path_bm(bm, [p0, p1], [0.10, 0.075], segs=6, mat_idx=1)
+        # Foot shock pad
+        add_cylinder_bm(bm, 0.24, 0.18, 0.12, segs=6, loc=(p1.x, p1.y, 0.06), mat_idx=1)
+    # Top beacon antenna mast
+    add_cylinder_bm(bm, 0.045, 0.025, 0.85, segs=6, loc=(0.0, 0.0, 3.05), mat_idx=1)
+    new_mesh_obj("Pod_Body", bm, ["pbr_painted_chassis", "pbr_dark_alloy", "pbr_rusted_metal"], smooth=False, uv_scale=0.6, tint=(0.82, 0.86, 0.88))
+
+    # --- Hinged Front Cargo Bay Ramp Door (Pod_Door, pivot at bottom front (0, -0.88, 0.62)) ---
+    bm_d = bmesh.new()
+    add_box_bm(bm_d, size=(0.82, 0.12, 1.15), loc=(0.0, 0.0, 0.58), rot=(-0.09, 0, 0), bevel=0.03)
+    new_mesh_obj("Pod_Door", bm_d, "pbr_dark_alloy", location=(0.0, -0.88, 0.62), smooth=False, ground_ao=False)
+
+    # --- Glowing Amber Drop Beacon (Pod_Beacon) ---
+    bm_b = bmesh.new()
+    add_sphere_bm(bm_b, radius=0.16, loc=(0.0, 0.0, 0.0), segs=12, rings=8)
+    new_mesh_obj("Pod_Beacon", bm_b, "pbr_emissive_amber", location=(0.0, 0.0, 3.52), smooth=True, ground_ao=False)
+
+    export_glb("supply_pod.glb")
+
+
+# ------------------------------------------------------------------------------
+# 25. FIELD TERMINAL (1.0m x 0.7m x 1.55m rugged military radio/power hack terminal)
+# ------------------------------------------------------------------------------
+def build_field_terminal():
+    clear_scene()
+    bm = bmesh.new()
+    # Bolted steel floor flange & rugged pedestal housing
+    add_box_bm(bm, size=(0.88, 0.64, 0.12), loc=(0, 0, 0.06), bevel=0.02, mat_idx=0)
+    add_box_bm(bm, size=(0.72, 0.48, 0.88), loc=(0, 0.04, 0.52), bevel=0.03, mat_idx=0)
+    # Angled tactical keypad deck shelf protruding toward -Y
+    add_box_bm(bm, size=(0.78, 0.44, 0.12), loc=(0, -0.14, 0.96), rot=(0.24, 0, 0), bevel=0.02, mat_idx=1)
+    # Tactile keypad clusters
+    add_box_bm(bm, size=(0.46, 0.22, 0.04), loc=(-0.08, -0.18, 1.03), rot=(0.24, 0, 0), bevel=0.01, mat_idx=2)
+    # Hooded weatherproof monitor enclosure cowl (Z = 1.0..1.58m)
+    add_box_bm(bm, size=(0.76, 0.42, 0.56), loc=(0, 0.08, 1.28), bevel=0.03, mat_idx=0)
+    # Side & top sun/rain visor hood extending forward over screen
+    add_box_bm(bm, size=(0.78, 0.28, 0.06), loc=(0, -0.16, 1.55), rot=(0.12, 0, 0), bevel=0.015, mat_idx=1)
+    for sx in (-0.36, 0.36):
+        add_box_bm(bm, size=(0.05, 0.24, 0.50), loc=(sx, -0.14, 1.30), bevel=0.01, mat_idx=1)
+    # Side radio handset & tall whip comm antenna
+    add_box_bm(bm, size=(0.10, 0.16, 0.28), loc=(0.42, -0.02, 1.18), bevel=0.02, mat_idx=2)
+    add_cylinder_bm(bm, 0.035, 0.012, 1.45, segs=6, loc=(-0.32, 0.22, 2.22), mat_idx=0)
+    new_mesh_obj("Terminal_Body", bm, ["pbr_dark_alloy", "pbr_rusted_metal", "pbr_polymer"], smooth=False, uv_scale=0.9)
+
+    # Glowing Cyan Hackable Monitor Screen (Terminal_Screen)
+    bm_s = bmesh.new()
+    add_box_bm(bm_s, size=(0.60, 0.04, 0.38), loc=(0.0, -0.13, 1.29), rot=(-0.10, 0, 0))
+    new_mesh_obj("Terminal_Screen", bm_s, "pbr_emissive_cyan", smooth=False, ground_ao=False)
+
+    # Secondary amber power status LED
+    bm_a = bmesh.new()
+    add_box_bm(bm_a, size=(0.08, 0.03, 0.04), loc=(0.24, -0.16, 1.03), rot=(0.24, 0, 0))
+    new_mesh_obj("Terminal_LED", bm_a, "pbr_emissive_amber", smooth=False, ground_ao=False)
+
+    export_glb("field_terminal.glb")
+
+
+# ==============================================================================
+# PART 4: 3 SKINNED HUMANOIDS, 5 SOCKETED WEAPONS & 6+1 TRIPOD KITS
+# ==============================================================================
+
+def _add_humanoid_base_anatomy(
+    sb: SkinnedMeshBuilder,
+    torso_scale_x: float = 1.0,
+    torso_scale_y: float = 1.0,
+    limb_scale: float = 1.0,
+    fabric_tint=(0.78, 0.84, 0.76),
+    trouser_tint=(0.56, 0.58, 0.54),
+    gear_tint=(0.88, 0.90, 0.92),
+    coat_style: str = "vanguard",
+):
+    """
+    Build seamless sculpted anatomical torso, arms, hands, legs, combat boots, and
+    3-panel split coat tail (CoatTail_B/L/R) weighted smoothly across the 24-bone rig.
+    Material slot indices expected:
+      0 = pbr_tactical_fabric
+      1 = pbr_dark_alloy
+      2 = primary emissive (visor/amber/crimson)
+      3 = optional secondary emissive (emerald LED)
+    """
+    bm = sb.bm
+    sx = torso_scale_x
+    sy = torso_scale_y
+    ls = limb_scale
+
+    # --- 1. Sculpted 10-Ring Anatomical Torso (Pelvis -> Waist -> Chest -> Broad Shoulder Yoke -> Collar) ---
+    torso_specs = [
+        (0.0, 0.00, 0.86, 0.165 * sx, 0.115 * sy),  # pelvic base
+        (0.0, 0.00, 0.94, 0.175 * sx, 0.125 * sy),  # hip belt line
+        (0.0, 0.00, 1.03, 0.162 * sx, 0.118 * sy),  # tapered waist
+        (0.0, -0.01, 1.13, 0.180 * sx, 0.130 * sy), # lower ribcage
+        (0.0, -0.015, 1.24, 0.208 * sx, 0.145 * sy),# mid chest
+        (0.0, -0.01, 1.34, 0.232 * sx, 0.142 * sy), # upper chest / lats
+        (0.0, 0.00, 1.41, 0.242 * sx, 0.126 * sy),  # shoulder yoke (overlaps UpperArm at +/-0.21!)
+        (0.0, 0.00, 1.46, 0.155 * sx, 0.105 * sy),  # trapezius / parka cowl base
+        (0.0, -0.01, 1.50, 0.095, 0.092),           # neck collar
+    ]
+    v_torso = add_elliptical_loft_bm(bm, torso_specs, segs=14, cap_start=True, cap_end=True, mat_idx=0, squircle=0.45)
+
+    def torso_weight_fn(co: Vector):
+        z = co.z
+        # Outer shoulder yoke corners smoothly pull toward Shoulder_L / Shoulder_R
+        if z > 1.33 and abs(co.x) > 0.15:
+            sh = "Shoulder_L" if co.x > 0 else "Shoulder_R"
+            f = smoothstep(0.15, 0.23, abs(co.x)) * smoothstep(1.33, 1.41, z)
+            return {"Chest": 1.0 - f * 0.65, sh: f * 0.65}
+        if z >= 1.44:
+            t = cosine_blend(z, 1.43, 1.50)
+            return {"Chest": 1.0 - t, "Neck": t}
+        if z >= 1.15:
+            t = cosine_blend(z, 1.15, 1.28)
+            return {"Spine": 1.0 - t, "Chest": t}
+        if z >= 0.99:
+            t = cosine_blend(z, 0.99, 1.11)
+            return {"Pelvis": 1.0 - t, "Spine": t}
+        return {"Pelvis": 1.0}
+
+    sb.assign_custom(v_torso, torso_weight_fn, tint=fabric_tint)
+
+    # Heavy tactical utility belt + buckle (rigid Pelvis)
+    v_belt = add_elliptical_loft_bm(
+        bm,
+        [(0.0, 0.0, 0.91, 0.184 * sx, 0.132 * sy), (0.0, 0.0, 0.98, 0.184 * sx, 0.132 * sy)],
+        segs=14, cap_start=True, cap_end=True, mat_idx=1, squircle=0.5,
+    )
+    sb.assign_rigid(v_belt, "Pelvis", tint=gear_tint)
+    v_bkl = add_box_bm(bm, size=(0.085, 0.04, 0.065), loc=(0.0, -0.135 * sy, 0.945), bevel=0.008, mat_idx=1)
+    sb.assign_rigid(v_bkl, "Pelvis", tint=(0.95, 0.95, 0.95))
+
+    # --- 2. Sculpted Sleeves, Elbows & Gloved Hands (UpperArm -> Forearm -> Hand) ---
+    # Exact IK joint Z: Shoulder(1.41), UpperArm(1.40), Forearm/Elbow(1.12), Hand(0.86)
+    for side, sign_x in (("R", -1.0), ("L", 1.0)):
+        ax = sign_x * 0.21
+        arm_specs = [
+            (ax, 0.0, 0.85, 0.042 * ls, 0.040 * ls),   # wrist cuff
+            (ax, 0.0, 0.92, 0.048 * ls, 0.046 * ls),   # lower forearm
+            (ax, 0.0, 1.04, 0.056 * ls, 0.054 * ls),   # upper forearm
+            (ax, 0.0, 1.09, 0.058 * ls, 0.056 * ls),   # elbow lower loop
+            (ax, 0.0, 1.12, 0.060 * ls, 0.058 * ls),   # elbow center hinge
+            (ax, 0.0, 1.15, 0.059 * ls, 0.058 * ls),   # elbow upper loop
+            (ax, 0.0, 1.26, 0.066 * ls, 0.064 * ls),   # bicep fullness
+            (ax - sign_x * 0.01, 0.0, 1.37, 0.075 * ls, 0.072 * ls),  # deltoid shoulder cap
+            (ax - sign_x * 0.04, 0.0, 1.44, 0.062 * ls, 0.060 * ls),  # upper shoulder tuck into torso
+        ]
+        v_arm = add_elliptical_loft_bm(bm, arm_specs, segs=10, cap_start=True, cap_end=True, mat_idx=0)
+        sb.assign_vertical_chain(
+            v_arm,
+            [
+                (0.86, f"Hand_{side}"),
+                (0.95, f"Forearm_{side}"),
+                (1.12, f"UpperArm_{side}"),  # Wait: midpoint between Forearm & UpperArm MUST be at 1.12!
+            ],
+            blend_half=0.045,
+            tint=fabric_tint,
+        )
+        # Re-assign exact hinge-centered smooth weights for crisp elbow & shoulder bending!
+        def make_arm_w(s):
+            def _fn(co: Vector):
+                z = co.z
+                if z >= 1.38:
+                    t = cosine_blend(z, 1.37, 1.45)
+                    return {f"UpperArm_{s}": 1.0 - t * 0.7, f"Shoulder_{s}": t * 0.7}
+                if z >= 1.07:
+                    t = cosine_blend(z, 1.07, 1.17)
+                    return {f"Forearm_{s}": 1.0 - t, f"UpperArm_{s}": t}
+                if z >= 0.84:
+                    t = cosine_blend(z, 0.84, 0.90)
+                    return {f"Hand_{s}": 1.0 - t, f"Forearm_{s}": t}
+                return {f"Hand_{s}": 1.0}
+            return _fn
+        sb.assign_custom(v_arm, make_arm_w(side), tint=fabric_tint)
+
+        # Sculpted Tactical Gloved Hand (rigid Hand_L / Hand_R)
+        v_hand = add_box_bm(bm, size=(0.052 * ls, 0.088 * ls, 0.095 * ls), loc=(ax, -0.01, 0.805), bevel=0.014, mat_idx=1)
+        sb.assign_rigid(v_hand, f"Hand_{side}", tint=gear_tint)
+        # Thumb knuckle silhouette
+        v_th = add_box_bm(bm, size=(0.032, 0.045, 0.042), loc=(ax - sign_x * 0.022, -0.048, 0.815), rot=(0.2, 0, 0), bevel=0.008, mat_idx=1)
+        sb.assign_rigid(v_th, f"Hand_{side}", tint=gear_tint)
+        # Sculpted elbow guard pad (rigid Forearm)
+        v_ep = add_sphere_bm(bm, radius=0.056 * ls, scale=(0.85, 0.72, 1.05), loc=(ax, 0.046 * ls, 1.11), segs=8, rings=6, mat_idx=1)
+        sb.assign_rigid(v_ep, f"Forearm_{side}", tint=gear_tint)
+
+    # --- 3. Sculpted Trousers, Knees, Knee Pads & Lug-Sole Combat Boots ---
+    # Exact IK joint Z: Thigh(0.91), Shin/Knee(0.48), Foot(0.08), Boot sole(0.00)
+    for side, sign_x in (("R", -1.0), ("L", 1.0)):
+        lx = sign_x * 0.105
+        leg_specs = [
+            (lx, 0.0, 0.11, 0.058 * ls, 0.062 * ls),   # bloused cuff above boot
+            (lx, 0.005, 0.24, 0.064 * ls, 0.068 * ls), # lower shin
+            (lx, 0.01, 0.36, 0.072 * ls, 0.076 * ls),  # calf fullness
+            (lx, 0.0, 0.45, 0.068 * ls, 0.072 * ls),   # knee lower loop
+            (lx, -0.005, 0.48, 0.070 * ls, 0.074 * ls),# knee hinge center
+            (lx, 0.0, 0.51, 0.072 * ls, 0.076 * ls),   # knee upper loop
+            (lx, 0.0, 0.68, 0.084 * ls, 0.088 * ls),   # mid thigh
+            (lx, 0.0, 0.84, 0.094 * ls, 0.096 * ls),   # upper thigh
+            (lx * 0.85, 0.0, 0.94, 0.092 * ls, 0.095 * ls), # hip socket overlap
+        ]
+        v_leg = add_elliptical_loft_bm(bm, leg_specs, segs=10, cap_start=True, cap_end=True, mat_idx=0)
+
+        def make_leg_w(s):
+            def _fn(co: Vector):
+                z = co.z
+                if z >= 0.86:
+                    t = cosine_blend(z, 0.86, 0.94)
+                    return {f"Thigh_{s}": 1.0 - t * 0.6, "Pelvis": t * 0.6}
+                if z >= 0.43:
+                    t = cosine_blend(z, 0.43, 0.53)
+                    return {f"Shin_{s}": 1.0 - t, f"Thigh_{s}": t}
+                if z >= 0.10:
+                    t = cosine_blend(z, 0.10, 0.16)
+                    return {f"Foot_{s}": 1.0 - t, f"Shin_{s}": t}
+                return {f"Foot_{s}": 1.0}
+            return _fn
+        sb.assign_custom(v_leg, make_leg_w(side), tint=trouser_tint)
+
+        # Sculpted Tactical Knee Pad (rigid Shin)
+        v_kp = add_sphere_bm(bm, radius=0.066 * ls, scale=(0.95, 0.65, 1.12), loc=(lx, -0.068 * ls, 0.48), segs=8, rings=6, mat_idx=1)
+        sb.assign_rigid(v_kp, f"Shin_{side}", tint=gear_tint)
+
+        # Lug-Sole Combat Boot (exact sole at Z=0.00, toe pointing forward along -Y!)
+        v_boot_shaft = add_cylinder_bm(bm, 0.062 * ls, 0.066 * ls, 0.14, segs=10, loc=(lx, 0.0, 0.12), mat_idx=1)
+        v_boot_foot = add_box_bm(bm, size=(0.105 * ls, 0.245, 0.088), loc=(lx, -0.048, 0.044), bevel=0.022, mat_idx=1)
+        v_boot_toe = add_sphere_bm(bm, radius=0.052 * ls, scale=(0.95, 1.25, 0.72), loc=(lx, -0.145, 0.038), segs=8, rings=6, mat_idx=1)
+        sb.assign_rigid(v_boot_shaft + v_boot_foot + v_boot_toe, f"Foot_{side}", tint=gear_tint)
+
+    # --- 4. 3-Panel Split Waterproof Coat Tail / Poncho / Armored Tabard (CoatTail_B / L / R) ---
+    # Each panel smoothly bridges waist (Pelvis) to flowing lower hem (CoatTail_*)!
+    if coat_style == "vanguard":
+        tail_tint = fabric_tint
+        # Rear split trench flap (CoatTail_B)
+        b_rings = [
+            [Vector((-0.14, 0.115, 0.92)), Vector((0.0, 0.135, 0.92)), Vector((0.14, 0.115, 0.92)),
+             Vector((0.14, 0.095, 0.92)), Vector((0.0, 0.115, 0.92)), Vector((-0.14, 0.095, 0.92))],
+            [Vector((-0.18, 0.155, 0.72)), Vector((0.0, 0.175, 0.72)), Vector((0.18, 0.155, 0.72)),
+             Vector((0.18, 0.135, 0.72)), Vector((0.0, 0.155, 0.72)), Vector((-0.18, 0.135, 0.72))],
+            [Vector((-0.22, 0.195, 0.45)), Vector((0.0, 0.215, 0.43)), Vector((0.22, 0.195, 0.45)),
+             Vector((0.22, 0.175, 0.45)), Vector((0.0, 0.195, 0.43)), Vector((-0.22, 0.175, 0.45))],
+        ]
+        vb = add_loft_rings_bm(bm, b_rings, cap_start=True, cap_end=True, mat_idx=0)
+        sb.assign_custom(vb, lambda co: {"CoatTail_B": cosine_blend(0.92 - co.z, 0.0, 0.15), "Pelvis": 1.0 - cosine_blend(0.92 - co.z, 0.0, 0.15)}, tint=tail_tint)
+        # Left & Right side coat panels (CoatTail_L / CoatTail_R)
+        for side, sgn in (("R", -1.0), ("L", 1.0)):
+            s_rings = [
+                [Vector((sgn * 0.155, -0.075, 0.92)), Vector((sgn * 0.172, 0.02, 0.92)), Vector((sgn * 0.145, 0.11, 0.92)),
+                 Vector((sgn * 0.125, 0.11, 0.92)), Vector((sgn * 0.152, 0.02, 0.92)), Vector((sgn * 0.135, -0.075, 0.92))],
+                [Vector((sgn * 0.195, -0.07, 0.72)), Vector((sgn * 0.215, 0.03, 0.72)), Vector((sgn * 0.185, 0.14, 0.72)),
+                 Vector((sgn * 0.165, 0.14, 0.72)), Vector((sgn * 0.195, 0.03, 0.72)), Vector((sgn * 0.175, -0.07, 0.72))],
+                [Vector((sgn * 0.235, -0.055, 0.49)), Vector((sgn * 0.255, 0.04, 0.47)), Vector((sgn * 0.225, 0.17, 0.46)),
+                 Vector((sgn * 0.205, 0.17, 0.46)), Vector((sgn * 0.235, 0.04, 0.47)), Vector((sgn * 0.215, -0.055, 0.49))],
+            ]
+            vs = add_loft_rings_bm(bm, s_rings, cap_start=True, cap_end=True, mat_idx=0)
+            sb.assign_custom(
+                vs,
+                lambda co, bn=f"CoatTail_{side}": {bn: cosine_blend(0.92 - co.z, 0.0, 0.15), "Pelvis": 1.0 - cosine_blend(0.92 - co.z, 0.0, 0.15)},
+                tint=tail_tint,
+            )
+
+    elif coat_style == "ash_runner":
+        # Tattered asymmetrical ragged poncho tails! Longer jagged left/rear hem, shredded right flap
+        b_rings = [
+            [Vector((-0.14, 0.11, 0.93)), Vector((0.0, 0.13, 0.93)), Vector((0.15, 0.11, 0.93)),
+             Vector((0.15, 0.09, 0.93)), Vector((0.0, 0.11, 0.93)), Vector((-0.14, 0.09, 0.93))],
+            [Vector((-0.18, 0.15, 0.70)), Vector((0.02, 0.18, 0.68)), Vector((0.20, 0.15, 0.72)),
+             Vector((0.20, 0.13, 0.72)), Vector((0.02, 0.16, 0.68)), Vector((-0.18, 0.13, 0.70))],
+            [Vector((-0.20, 0.18, 0.52)), Vector((0.04, 0.22, 0.36)), Vector((0.24, 0.20, 0.46)),
+             Vector((0.24, 0.18, 0.46)), Vector((0.04, 0.20, 0.36)), Vector((-0.20, 0.16, 0.52))],
+        ]
+        vb = add_loft_rings_bm(bm, b_rings, cap_start=True, cap_end=True, mat_idx=0)
+        sb.assign_custom(vb, lambda co: {"CoatTail_B": cosine_blend(0.93 - co.z, 0.0, 0.16), "Pelvis": 1.0 - cosine_blend(0.93 - co.z, 0.0, 0.16)}, tint=fabric_tint)
+        for side, sgn, drop in (("R", -1.0, 0.60), ("L", 1.0, 0.40)):
+            s_rings = [
+                [Vector((sgn * 0.15, -0.08, 0.93)), Vector((sgn * 0.17, 0.02, 0.93)), Vector((sgn * 0.14, 0.11, 0.93)),
+                 Vector((sgn * 0.12, 0.11, 0.93)), Vector((sgn * 0.15, 0.02, 0.93)), Vector((sgn * 0.13, -0.08, 0.93))],
+                [Vector((sgn * 0.21, -0.06, drop + 0.12)), Vector((sgn * 0.24, 0.04, drop)), Vector((sgn * 0.20, 0.15, drop + 0.08)),
+                 Vector((sgn * 0.18, 0.15, drop + 0.08)), Vector((sgn * 0.22, 0.04, drop)), Vector((sgn * 0.19, -0.06, drop + 0.12))],
+            ]
+            vs = add_loft_rings_bm(bm, s_rings, cap_start=True, cap_end=True, mat_idx=0)
+            sb.assign_custom(
+                vs,
+                lambda co, bn=f"CoatTail_{side}": {bn: cosine_blend(0.93 - co.z, 0.0, 0.16), "Pelvis": 1.0 - cosine_blend(0.93 - co.z, 0.0, 0.16)},
+                tint=fabric_tint,
+            )
+
+    elif coat_style == "iron_choir":
+        # Deep crimson armored battle tabard (rear + front-low) & riveted armored thigh tassets!
+        crimson_tabard = (0.86, 0.20, 0.18)
+        b_rings = [
+            [Vector((-0.14, 0.13, 0.92)), Vector((0.0, 0.15, 0.92)), Vector((0.14, 0.13, 0.92)),
+             Vector((0.14, 0.105, 0.92)), Vector((0.0, 0.125, 0.92)), Vector((-0.14, 0.105, 0.92))],
+            [Vector((-0.16, 0.16, 0.66)), Vector((0.0, 0.18, 0.66)), Vector((0.16, 0.16, 0.66)),
+             Vector((0.16, 0.135, 0.66)), Vector((0.0, 0.155, 0.66)), Vector((-0.16, 0.135, 0.66))],
+            [Vector((-0.14, 0.18, 0.38)), Vector((0.0, 0.19, 0.34)), Vector((0.14, 0.18, 0.38)),
+             Vector((0.14, 0.155, 0.38)), Vector((0.0, 0.165, 0.34)), Vector((-0.14, 0.155, 0.38))],
+        ]
+        vb = add_loft_rings_bm(bm, b_rings, cap_start=True, cap_end=True, mat_idx=0)
+        sb.assign_custom(vb, lambda co: {"CoatTail_B": cosine_blend(0.92 - co.z, 0.0, 0.14), "Pelvis": 1.0 - cosine_blend(0.92 - co.z, 0.0, 0.14)}, tint=crimson_tabard)
+        # Side heavy armored hip tasset plates (CoatTail_L / CoatTail_R)
+        for side, sgn in (("R", -1.0), ("L", 1.0)):
+            vt = add_box_bm(bm, size=(0.045, 0.22, 0.34), loc=(sgn * 0.205, 0.01, 0.75), rot=(0, -sgn * 0.16, 0), bevel=0.012, mat_idx=1)
+            sb.assign_custom(
+                vt,
+                lambda co, bn=f"CoatTail_{side}": {bn: cosine_blend(0.92 - co.z, 0.0, 0.12), "Pelvis": 1.0 - cosine_blend(0.92 - co.z, 0.0, 0.12)},
+                tint=gear_tint,
+            )
+
+
+# ------------------------------------------------------------------------------
+# 26. SURVIVOR CHARACTER (Player Metro Vanguard — 24-bone SkinnedMesh + T2/T3 Armor!)
+# ------------------------------------------------------------------------------
+def build_survivor_character():
+    clear_scene()
+    arm = create_humanoid_armature("Survivor_Armature")
+
+    mats = ["pbr_tactical_fabric", "pbr_dark_alloy", "pbr_emissive_visor", "pbr_emissive_emerald"]
+    sb = SkinnedMeshBuilder(mats)
+    bm = sb.bm
+
+    parka_tint = (0.76, 0.84, 0.74)
+    trouser_tint = (0.56, 0.60, 0.56)
+    gear_tint = (0.90, 0.92, 0.94)
+
+    _add_humanoid_base_anatomy(
+        sb, torso_scale_x=1.0, torso_scale_y=1.0, limb_scale=1.0,
+        fabric_tint=parka_tint, trouser_tint=trouser_tint, gear_tint=gear_tint, coat_style="vanguard",
+    )
+
+    # --- Sculpted Hooded Rain-Parka Head + Dual-Filter Respirator + Cyan Panoramic Visor (rigid Head) ---
+    # Deep draped parka hood framing head (crown at Z=1.80m!)
+    hood_specs = [
+        (0.0, 0.01, 1.48, 0.125, 0.130),
+        (0.0, 0.015, 1.56, 0.148, 0.155),
+        (0.0, 0.01, 1.66, 0.154, 0.162),
+        (0.0, 0.015, 1.75, 0.132, 0.144),
+        (0.0, 0.025, 1.81, 0.068, 0.075),
+    ]
+    v_hood = add_elliptical_loft_bm(bm, hood_specs, segs=14, cap_start=True, cap_end=True, mat_idx=0, squircle=0.25)
+    sb.assign_rigid(v_hood, "Head", tint=parka_tint)
+
+    # Forward brow hood peak & draped scarf cowl collar
+    v_peak = add_box_bm(bm, size=(0.24, 0.12, 0.045), loc=(0.0, -0.11, 1.73), rot=(0.22, 0, 0), bevel=0.015, mat_idx=0)
+    sb.assign_rigid(v_peak, "Head", tint=parka_tint)
+
+    # Respirator half-mask + dual angled circular filter canisters (cheek left/right!)
+    v_mask = add_sphere_bm(bm, radius=0.102, scale=(0.95, 1.05, 0.92), loc=(0.0, -0.075, 1.60), segs=12, rings=8, mat_idx=1)
+    v_fl = add_cylinder_bm(bm, 0.036, 0.036, 0.055, segs=10, loc=(0.072, -0.145, 1.565), rot=(1.35, 0, -0.45), mat_idx=1)
+    v_fr = add_cylinder_bm(bm, 0.036, 0.036, 0.055, segs=10, loc=(-0.072, -0.145, 1.565), rot=(1.35, 0, 0.45), mat_idx=1)
+    sb.assign_rigid(v_mask + v_fl + v_fr, "Head", tint=gear_tint)
+
+    # Recessed Panoramic Cyan Visor (pbr_emissive_visor, mat_idx=2)
+    v_vis = add_sphere_bm(bm, radius=0.095, scale=(1.12, 0.62, 0.48), loc=(0.0, -0.128, 1.648), segs=12, rings=6, mat_idx=2)
+    sb.assign_rigid(v_vis, "Head", tint=(1.0, 1.0, 1.0))
+
+    # --- Layered Tactical Chest Rig w/ 3 Mag Pouches & Shoulder Radio Mic (rigid Chest) ---
+    v_rig = add_box_bm(bm, size=(0.35, 0.06, 0.25), loc=(0.0, -0.145, 1.24), bevel=0.018, mat_idx=1)
+    v_pouches = []
+    for px in (-0.11, 0.0, 0.11):
+        v_pouches.extend(add_box_bm(bm, size=(0.082, 0.062, 0.155), loc=(px, -0.185, 1.19), bevel=0.012, mat_idx=1))
+    # Shoulder tactical radio PTT mic on left collarbone (+X)
+    v_mic = add_box_bm(bm, size=(0.048, 0.042, 0.072), loc=(0.125, -0.14, 1.38), bevel=0.008, mat_idx=1)
+    # Shoulder rig straps wrapping over chest
+    for sx in (-0.11, 0.11):
+        v_pouches.extend(add_box_bm(bm, size=(0.055, 0.24, 0.032), loc=(sx, 0.0, 1.435), bevel=0.008, mat_idx=1))
+    sb.assign_rigid(v_rig + v_pouches + v_mic, "Chest", tint=gear_tint)
+
+    # --- Compact Hard-Shell Tactical Backpack + Flexible Whip Antenna + Emerald Status LED (rigid Backpack_Bone) ---
+    v_bp = add_box_bm(bm, size=(0.30, 0.18, 0.40), loc=(0.0, 0.215, 1.26), bevel=0.035, mat_idx=1)
+    v_bp2 = add_box_bm(bm, size=(0.24, 0.09, 0.18), loc=(0.0, 0.305, 1.18), bevel=0.02, mat_idx=0)
+    # Rolled sleeping tarp / bedroll strapped under pack
+    v_roll = add_cylinder_bm(bm, 0.052, 0.052, 0.30, segs=10, loc=(0.0, 0.22, 1.03), rot=(0, math.pi * 0.5, 0), mat_idx=0)
+    # Flexible radio whip antenna curving slightly back
+    v_ant = add_tube_path_bm(
+        bm,
+        [Vector((0.115, 0.23, 1.44)), Vector((0.12, 0.24, 1.68)), Vector((0.13, 0.27, 1.92))],
+        [0.011, 0.007, 0.004],
+        segs=6, mat_idx=1,
+    )
+    sb.assign_rigid(v_bp + v_bp2 + v_roll + v_ant, "Backpack_Bone", tint=gear_tint)
+
+    # Pulsing Emerald Status LED on top-left corner of backpack (mat_idx=3)
+    v_led = add_box_bm(bm, size=(0.042, 0.03, 0.032), loc=(-0.10, 0.31, 1.40), bevel=0.005, mat_idx=3)
+    sb.assign_rigid(v_led, "Backpack_Bone", tint=(1.0, 1.0, 1.0))
+
+    sb.build_object("Survivor_Mesh", arm, uv_scale=0.95)
+
+    # --- Toggleable Skinned Child Mesh: Armor_Plates_T2 (Ballistic Plate Carrier + Bicep Guards) ---
+    sb2 = SkinnedMeshBuilder(["pbr_dark_alloy", "pbr_gunmetal"])
+    v_cf = add_box_bm(sb2.bm, size=(0.33, 0.055, 0.31), loc=(0.0, -0.158, 1.27), bevel=0.018, mat_idx=1)
+    v_cb = add_box_bm(sb2.bm, size=(0.31, 0.045, 0.28), loc=(0.0, 0.145, 1.27), bevel=0.016, mat_idx=1)
+    sb2.assign_rigid(v_cf + v_cb, "Chest", tint=(0.88, 0.90, 0.94))
+    for side, sgn in (("R", -1.0), ("L", 1.0)):
+        vb = add_box_bm(sb2.bm, size=(0.045, 0.13, 0.16), loc=(sgn * 0.275, 0.0, 1.32), rot=(0, -sgn * 0.12, 0), bevel=0.014, mat_idx=0)
+        sb2.assign_rigid(vb, f"UpperArm_{side}", tint=(0.86, 0.88, 0.92))
+    sb2.build_object("Armor_Plates_T2", arm, uv_scale=1.0, ground_ao=False)
+
+    # --- Toggleable Skinned Child Mesh: Armor_Carapace_T3 (Heavy Carapace Pauldrons + Throat Gorget) ---
+    sb3 = SkinnedMeshBuilder(["pbr_carapace", "pbr_emissive_cyan"])
+    # Armored throat gorget collar & sculpted pectoral carapace plate
+    v_gor = add_cylinder_bm(sb3.bm, 0.145, 0.125, 0.085, segs=10, loc=(0.0, -0.02, 1.465), mat_idx=0)
+    v_pec = add_box_bm(sb3.bm, size=(0.38, 0.075, 0.24), loc=(0.0, -0.175, 1.30), rot=(-0.12, 0, 0), bevel=0.025, mat_idx=0)
+    v_strip = add_box_bm(sb3.bm, size=(0.14, 0.02, 0.022), loc=(0.0, -0.215, 1.34), mat_idx=1)
+    sb3.assign_rigid(v_gor + v_pec + v_strip, "Chest", tint=(1.0, 1.0, 1.0))
+    for side, sgn in (("R", -1.0), ("L", 1.0)):
+        vp = add_sphere_bm(sb3.bm, radius=0.135, scale=(0.85, 1.08, 0.85), loc=(sgn * 0.26, 0.0, 1.40), rot=(0, -sgn * 0.28, 0), segs=10, rings=7, mat_idx=0)
+        sb3.assign_rigid(vp, f"UpperArm_{side}", tint=(1.0, 1.0, 1.0))
+    sb3.build_object("Armor_Carapace_T3", arm, uv_scale=1.0, ground_ao=False)
+
+    export_glb("survivor_character.glb", skinned=True)
+
+
+# ------------------------------------------------------------------------------
+# 27. RIVAL ASH-RUNNER (Lean Scavenger — tattered poncho, amber twin-eye mask + hose,
+#     tire-tread left shoulder pad, lopsided rucksack)
+# ------------------------------------------------------------------------------
+def build_rival_ash_runner():
+    clear_scene()
+    arm = create_humanoid_armature("AshRunner_Armature")
+
+    mats = ["pbr_tactical_fabric", "pbr_dark_alloy", "pbr_emissive_amber", "pbr_rusted_metal"]
+    sb = SkinnedMeshBuilder(mats)
+    bm = sb.bm
+
+    poncho_tint = (0.96, 0.76, 0.56)   # dusty ochre/rust-tan scavenger cloth!
+    trouser_tint = (0.52, 0.48, 0.44)
+    gear_tint = (0.84, 0.80, 0.76)
+
+    # Leaner narrower silhouette (0.93x shoulders & limbs)
+    _add_humanoid_base_anatomy(
+        sb, torso_scale_x=0.92, torso_scale_y=0.94, limb_scale=0.93,
+        fabric_tint=poncho_tint, trouser_tint=trouser_tint, gear_tint=gear_tint, coat_style="ash_runner",
+    )
+
+    # --- Asymmetrical Draped Poncho Cape Over Shoulders (Chest) ---
+    p_specs = [
+        (0.02, 0.00, 1.15, 0.24, 0.17),
+        (0.01, 0.00, 1.32, 0.26, 0.16),
+        (0.00, 0.00, 1.45, 0.17, 0.13),
+    ]
+    v_poncho = add_elliptical_loft_bm(bm, p_specs, segs=12, cap_start=False, cap_end=True, mat_idx=0)
+    sb.assign_custom(
+        v_poncho,
+        lambda co: {"Chest": 0.75, "Shoulder_L": 0.25} if co.x > 0.12 else ({"Chest": 0.75, "Shoulder_R": 0.25} if co.x < -0.12 else {"Chest": 1.0}),
+        tint=poncho_tint,
+    )
+
+    # --- Scavenger Hood + Twin-Eye Glowing Amber Gas Mask + Corrugated Hose to Hip Filter ---
+    hood_specs = [
+        (0.0, 0.01, 1.49, 0.115, 0.120),
+        (0.0, 0.015, 1.59, 0.136, 0.144),
+        (0.0, 0.02, 1.71, 0.128, 0.138),
+        (0.0, 0.04, 1.79, 0.065, 0.085),
+    ]
+    v_h = add_elliptical_loft_bm(bm, hood_specs, segs=12, cap_start=True, cap_end=True, mat_idx=0)
+    v_snout = add_cylinder_bm(bm, 0.046, 0.036, 0.11, segs=10, loc=(0.0, -0.125, 1.57), rot=(1.22, 0, 0), mat_idx=1)
+    # Twin circular gas mask goggles (left & right eyes!)
+    v_el = add_cylinder_bm(bm, 0.032, 0.032, 0.03, segs=10, loc=(0.046, -0.128, 1.645), rot=(math.pi * 0.5, 0, -0.22), mat_idx=2)
+    v_er = add_cylinder_bm(bm, 0.032, 0.032, 0.03, segs=10, loc=(-0.046, -0.128, 1.645), rot=(math.pi * 0.5, 0, 0.22), mat_idx=2)
+    sb.assign_rigid(v_h + v_snout + v_el + v_er, "Head", tint=poncho_tint)
+    sb.assign_rigid(v_el + v_er, "Head", tint=(1.0, 1.0, 1.0))
+
+    # Looped corrugated gas-mask breathing hose curving from mask snout down across chest to hip filter canister!
+    hose_pts = [
+        Vector((0.0, -0.155, 1.54)),
+        Vector((-0.07, -0.185, 1.42)),
+        Vector((-0.14, -0.17, 1.24)),
+        Vector((-0.18, -0.11, 1.04)),
+        Vector((-0.19, -0.02, 0.93)),
+    ]
+    v_hose = add_tube_path_bm(bm, hose_pts, [0.021, 0.021, 0.021, 0.021, 0.021], segs=6, mat_idx=1)
+    sb.assign_vertical_chain(v_hose, [(0.95, "Pelvis"), (1.25, "Chest"), (1.55, "Head")], blend_half=0.08, tint=gear_tint)
+    v_can = add_cylinder_bm(bm, 0.055, 0.055, 0.14, segs=10, loc=(-0.20, 0.0, 0.90), mat_idx=3)
+    sb.assign_rigid(v_can, "Pelvis", tint=gear_tint)
+
+    # Scavenged Tire-Tread Shoulder Pad on Left Arm (+X, UpperArm_L)
+    v_tire = add_cylinder_bm(bm, 0.125, 0.115, 0.15, segs=10, loc=(0.245, 0.0, 1.38), rot=(0, 0.45, 0), mat_idx=1)
+    sb.assign_rigid(v_tire, "UpperArm_L", tint=(0.65, 0.65, 0.68))
+
+    # Diagonal scavenged bandolier strap across chest
+    v_band = add_box_bm(bm, size=(0.06, 0.28, 0.44), loc=(0.0, 0.0, 1.24), rot=(0, 0.58, 0), bevel=0.01, mat_idx=3)
+    sb.assign_rigid(v_band, "Chest", tint=gear_tint)
+
+    # Lopsided overstuffed scavenger rucksack + diagonal strapped bedroll (Backpack_Bone)
+    v_pk = add_box_bm(bm, size=(0.30, 0.22, 0.44), loc=(0.03, 0.22, 1.23), rot=(0.05, -0.14, 0.08), bevel=0.05, mat_idx=0)
+    v_bed = add_cylinder_bm(bm, 0.075, 0.075, 0.42, segs=10, loc=(-0.02, 0.24, 1.46), rot=(0.1, 1.32, 0.15), mat_idx=0)
+    v_tin = add_cylinder_bm(bm, 0.048, 0.048, 0.14, segs=8, loc=(0.17, 0.22, 1.12), mat_idx=3)
+    sb.assign_rigid(v_pk + v_bed + v_tin, "Backpack_Bone", tint=(0.78, 0.72, 0.62))
+
+    # Wrapped cloth shin gaiters (Shin_L / Shin_R)
+    for side, sgn in (("R", -1.0), ("L", 1.0)):
+        vg = add_cylinder_bm(bm, 0.072, 0.078, 0.22, segs=10, loc=(sgn * 0.105, 0.0, 0.24), mat_idx=0)
+        sb.assign_rigid(vg, f"Shin_{side}", tint=(0.82, 0.72, 0.58))
+
+    sb.build_object("AshRunner_Mesh", arm, uv_scale=0.95)
+    export_glb("rival_ash_runner.glb", skinned=True)
+
+
+# ------------------------------------------------------------------------------
+# 28. RIVAL IRON CHOIR (Hulking broad-shouldered Zealot — enclosed gothic ballistic helm,
+#     crimson T-slit visor, massive pauldrons, cuirass, crimson tabard, box ammo pack)
+# ------------------------------------------------------------------------------
+def build_rival_iron_choir():
+    clear_scene()
+    arm = create_humanoid_armature("IronChoir_Armature")
+
+    mats = ["pbr_tactical_fabric", "pbr_dark_alloy", "pbr_emissive_crimson", "pbr_rusted_metal"]
+    sb = SkinnedMeshBuilder(mats)
+    bm = sb.bm
+
+    cloth_tint = (0.48, 0.46, 0.48)
+    trouser_tint = (0.44, 0.44, 0.46)
+    armor_tint = (0.86, 0.88, 0.92)
+
+    # Broad hulking zealot base proportions (1.14x shoulders, 1.12x thick limbs!)
+    _add_humanoid_base_anatomy(
+        sb, torso_scale_x=1.14, torso_scale_y=1.12, limb_scale=1.12,
+        fabric_tint=cloth_tint, trouser_tint=trouser_tint, gear_tint=armor_tint, coat_style="iron_choir",
+    )
+
+    # --- Enclosed Angular Gothic Ballistic Helm + Welded Rebar Crown Crest + Crimson T-Slit Visor (Head) ---
+    helm_specs = [
+        (0.0, 0.00, 1.48, 0.125, 0.135),
+        (0.0, -0.01, 1.58, 0.145, 0.158),
+        (0.0, 0.00, 1.70, 0.142, 0.155),
+        (0.0, 0.01, 1.80, 0.110, 0.125),
+        (0.0, 0.015, 1.85, 0.045, 0.055),  # gothic peaked helm apex!
+    ]
+    v_helm = add_elliptical_loft_bm(bm, helm_specs, segs=8, cap_start=True, cap_end=True, mat_idx=1, squircle=0.45)
+    # Angular armored chin/jaw faceplate & gothic median brow ridge
+    v_jaw = add_box_bm(bm, size=(0.20, 0.13, 0.14), loc=(0.0, -0.095, 1.56), bevel=0.02, mat_idx=1)
+    v_crest = add_box_bm(bm, size=(0.036, 0.25, 0.09), loc=(0.0, 0.0, 1.83), bevel=0.008, mat_idx=3)
+    sb.assign_rigid(v_helm + v_jaw + v_crest, "Head", tint=armor_tint)
+
+    # Iconic Glowing Crimson T-Slit Visor (horizontal brow slit + vertical nose slit, mat_idx=2)
+    v_th = add_box_bm(bm, size=(0.175, 0.032, 0.030), loc=(0.0, -0.155, 1.665), bevel=0.004, mat_idx=2)
+    v_tv = add_box_bm(bm, size=(0.028, 0.035, 0.115), loc=(0.0, -0.158, 1.615), bevel=0.004, mat_idx=2)
+    sb.assign_rigid(v_th + v_tv, "Head", tint=(1.0, 1.0, 1.0))
+
+    # --- Thick Bolted Chest Cuirass + Welded Rebar Collar Gorget + Armored Groin Tasset ---
+    v_cuir_f = add_box_bm(bm, size=(0.43, 0.12, 0.36), loc=(0.0, -0.145, 1.27), rot=(-0.10, 0, 0), bevel=0.03, mat_idx=1)
+    v_cuir_b = add_box_bm(bm, size=(0.40, 0.10, 0.36), loc=(0.0, 0.135, 1.28), bevel=0.025, mat_idx=1)
+    # High welded gothic armor collar guard framing helm
+    v_col = add_cylinder_bm(bm, 0.195, 0.175, 0.11, segs=8, loc=(0.0, 0.01, 1.48), mat_idx=3)
+    sb.assign_rigid(v_cuir_f + v_cuir_b + v_col, "Chest", tint=armor_tint)
+
+    v_groin = add_box_bm(bm, size=(0.24, 0.08, 0.24), loc=(0.0, -0.145, 0.84), rot=(0.12, 0, 0), bevel=0.02, mat_idx=1)
+    sb.assign_rigid(v_groin, "Pelvis", tint=armor_tint)
+
+    # --- Massive Overlapping Riveted Shoulder Pauldrons (UpperArm_L/R) & Heavy Forearm Bracers (Forearm_L/R) ---
+    for side, sgn in (("R", -1.0), ("L", 1.0)):
+        # Double-tiered massive hulking pauldrons!
+        vp1 = add_sphere_bm(bm, radius=0.165, scale=(0.95, 1.15, 0.90), loc=(sgn * 0.275, 0.0, 1.41), rot=(0, -sgn * 0.32, 0), segs=10, rings=7, mat_idx=1)
+        vp2 = add_box_bm(bm, size=(0.08, 0.22, 0.18), loc=(sgn * 0.325, 0.0, 1.32), rot=(0, -sgn * 0.18, 0), bevel=0.02, mat_idx=3)
+        sb.assign_rigid(vp1 + vp2, f"UpperArm_{side}", tint=armor_tint)
+        # Heavy forearm vambrace bracers
+        vbr = add_cylinder_bm(bm, 0.068, 0.082, 0.22, segs=8, loc=(sgn * 0.21, 0.0, 0.99), mat_idx=1)
+        sb.assign_rigid(vbr, f"Forearm_{side}", tint=armor_tint)
+
+    # --- Heavy Armored Box Ammo-Feed Pack w/ Twin Exhaust Stacks (Backpack_Bone) ---
+    v_box = add_box_bm(bm, size=(0.36, 0.23, 0.44), loc=(0.0, 0.24, 1.27), bevel=0.03, mat_idx=1)
+    v_exl = add_cylinder_bm(bm, 0.042, 0.036, 0.22, segs=8, loc=(0.12, 0.25, 1.56), mat_idx=3)
+    v_exr = add_cylinder_bm(bm, 0.042, 0.036, 0.22, segs=8, loc=(-0.12, 0.25, 1.56), mat_idx=3)
+    sb.assign_rigid(v_box + v_exl + v_exr, "Backpack_Bone", tint=armor_tint)
+
+    sb.build_object("IronChoir_Mesh", arm, uv_scale=0.95)
+    export_glb("rival_iron_choir.glb", skinned=True)
+
+
+# ==============================================================================
+# 5 DISTINCT SOCKETED WEAPON GLBs (Origin = Grip_R (0,0,0), Barrel = Blender -Y -> glTF +Z)
+# Every weapon exports Empties: Grip_L, Muzzle_Point, Eject_Port, Mag_Pivot
+# Plus animated child meshes: Weapon_Mag (child of Mag_Pivot), Weapon_Bolt,
+# Weapon_Pump (on shotgun, parent of Grip_L!), Rail_Coils (on rail!)
+# ==============================================================================
+
+# 29. WEAPON PISTOL (M9-S Rust Sidearm w/ welded suppressor & blowback slide)
+def build_weapon_pistol():
+    clear_scene()
+    # Frame + grip + welded cylindrical baffle suppressor (origin at Grip_R!)
+    bm = bmesh.new()
+    # Grip centered at origin (0, 0, 0) angled slightly back (+Y)
+    add_box_bm(bm, size=(0.032, 0.052, 0.115), loc=(0.0, 0.012, -0.025), rot=(-0.22, 0, 0), bevel=0.006, mat_idx=1)
+    # Trigger guard
+    add_box_bm(bm, size=(0.020, 0.055, 0.010), loc=(0.0, -0.045, -0.008), mat_idx=1)
+    add_box_bm(bm, size=(0.020, 0.010, 0.045), loc=(0.0, -0.072, 0.015), mat_idx=1)
+    # Lower receiver rail dustcover
+    add_box_bm(bm, size=(0.032, 0.185, 0.034), loc=(0.0, -0.068, 0.040), bevel=0.004, mat_idx=1)
+    # Welded cylindrical baffle suppressor extending forward to -Y = -0.34m!
+    add_cylinder_bm(bm, 0.019, 0.019, 0.175, segs=12, loc=(0.0, -0.252, 0.065), rot=(math.pi * 0.5, 0, 0), mat_idx=0)
+    # Suppressor weld baffle rings
+    for wy in (-0.19, -0.25, -0.31):
+        add_cylinder_bm(bm, 0.021, 0.021, 0.012, segs=12, loc=(0.0, wy, 0.065), rot=(math.pi * 0.5, 0, 0), mat_idx=0)
+    new_mesh_obj("Pistol_Body", bm, ["pbr_gunmetal", "pbr_polymer"], smooth=True, ground_ao=False, uv_scale=2.0)
+
+    # Reciprocating Slide (Weapon_Bolt) + Tritium Green 3-Dot Sights
+    bm_s = bmesh.new()
+    add_box_bm(bm_s, size=(0.034, 0.195, 0.036), loc=(0.0, -0.065, 0.072), bevel=0.005, mat_idx=0)
+    # Tritium rear & front iron sights
+    add_box_bm(bm_s, size=(0.022, 0.010, 0.010), loc=(0.0, 0.022, 0.094), mat_idx=1)
+    add_box_bm(bm_s, size=(0.008, 0.010, 0.012), loc=(0.0, -0.152, 0.094), mat_idx=1)
+    new_mesh_obj("Weapon_Bolt", bm_s, ["pbr_gunmetal", "pbr_emissive_emerald"], smooth=False, ground_ao=False, uv_scale=2.0)
+
+    # Required 4 Empty sockets (Blender (x, -gz, gy) = glTF (gx, gy, gz))
+    add_empty("Grip_L", location=(0.0, -0.04, -0.02))
+    add_empty("Muzzle_Point", location=(0.0, -0.34, 0.065))
+    add_empty("Eject_Port", location=(-0.022, -0.04, 0.072))
+    mag_piv = add_empty("Mag_Pivot", location=(0.0, 0.01, -0.02))
+
+    # Detachable Pistol Magazine (child of Mag_Pivot!)
+    bm_m = bmesh.new()
+    add_box_bm(bm_m, size=(0.024, 0.038, 0.110), loc=(0.0, 0.006, -0.012), rot=(-0.22, 0, 0), bevel=0.003)
+    new_mesh_obj("Weapon_Mag", bm_m, "pbr_gunmetal", parent=mag_piv, smooth=False, ground_ao=False, uv_scale=2.0)
+
+    export_glb("weapon_pistol.glb")
+
+
+# 30. WEAPON CARBINE (K-47 Ash Carbine — railed receiver, folding stock, holo sight, curved mag)
+def build_weapon_carbine():
+    clear_scene()
+    bm = bmesh.new()
+    # Pistol grip at origin (0, 0, 0)
+    add_box_bm(bm, size=(0.034, 0.050, 0.115), loc=(0.0, 0.010, -0.030), rot=(-0.24, 0, 0), bevel=0.006, mat_idx=1)
+    # Railed upper & lower receiver
+    add_box_bm(bm, size=(0.048, 0.29, 0.088), loc=(0.0, -0.095, 0.032), bevel=0.007, mat_idx=0)
+    # Top Picatinny rail
+    add_box_bm(bm, size=(0.026, 0.42, 0.014), loc=(0.0, -0.18, 0.080), mat_idx=0)
+    # Ventilated tactical handguard
+    add_box_bm(bm, size=(0.046, 0.25, 0.064), loc=(0.0, -0.34, 0.032), bevel=0.006, mat_idx=1)
+    # Gas block, barrel & muzzle flash hider reaching -Y = -0.62m
+    add_cylinder_bm(bm, 0.013, 0.012, 0.24, segs=10, loc=(0.0, -0.50, 0.035), rot=(math.pi * 0.5, 0, 0), mat_idx=0)
+    add_cylinder_bm(bm, 0.018, 0.016, 0.055, segs=8, loc=(0.0, -0.60, 0.035), rot=(math.pi * 0.5, 0, 0), mat_idx=0)
+    # Skeletal folding stock extending rearward to +Y = +0.26m
+    add_box_bm(bm, size=(0.032, 0.22, 0.024), loc=(0.0, 0.155, 0.055), bevel=0.004, mat_idx=0)
+    add_box_bm(bm, size=(0.028, 0.22, 0.020), loc=(0.0, 0.155, -0.012), rot=(-0.22, 0, 0), bevel=0.004, mat_idx=0)
+    add_box_bm(bm, size=(0.038, 0.034, 0.118), loc=(0.0, 0.255, 0.012), bevel=0.006, mat_idx=1)
+    # Holo red-dot optic housing + glowing crimson reticle dot
+    add_box_bm(bm, size=(0.042, 0.075, 0.052), loc=(0.0, -0.095, 0.112), bevel=0.005, mat_idx=1)
+    add_box_bm(bm, size=(0.014, 0.010, 0.014), loc=(0.0, -0.095, 0.114), mat_idx=2)
+    new_mesh_obj("Carbine_Body", bm, ["pbr_gunmetal", "pbr_polymer", "pbr_emissive_crimson"], smooth=True, ground_ao=False, uv_scale=1.8)
+
+    # Animated right-side charging handle / bolt carrier (Weapon_Bolt)
+    bm_b = bmesh.new()
+    add_box_bm(bm_b, size=(0.036, 0.045, 0.020), loc=(-0.028, -0.10, 0.048), bevel=0.004)
+    new_mesh_obj("Weapon_Bolt", bm_b, "pbr_gunmetal", smooth=False, ground_ao=False)
+
+    # Required 4 Empty sockets
+    add_empty("Grip_L", location=(0.0, -0.27, -0.02))
+    add_empty("Muzzle_Point", location=(0.0, -0.62, 0.035))
+    add_empty("Eject_Port", location=(-0.032, -0.10, 0.045))
+    mag_piv = add_empty("Mag_Pivot", location=(0.0, -0.16, -0.02))
+
+    # Curved AK-style detachable magazine (child of Mag_Pivot!)
+    bm_m = bmesh.new()
+    add_box_bm(bm_m, size=(0.030, 0.068, 0.12), loc=(0.0, -0.01, -0.045), rot=(0.14, 0, 0), bevel=0.005)
+    add_box_bm(bm_m, size=(0.029, 0.066, 0.11), loc=(0.0, -0.034, -0.145), rot=(0.34, 0, 0), bevel=0.005)
+    new_mesh_obj("Weapon_Mag", bm_m, "pbr_polymer", parent=mag_piv, smooth=False, ground_ao=False, uv_scale=1.8)
 
     export_glb("weapon_carbine.glb")
 
 
-# ==============================================================================
-# 6. WEAPON XR-9 RAIL LANCE (~1.15m)
-# ==============================================================================
+# 31. WEAPON SHOTGUN (Viper-12 Trench — heat shroud, sliding Weapon_Pump w/ Grip_L child!)
+def build_weapon_shotgun():
+    clear_scene()
+    bm = bmesh.new()
+    # Combat pistol grip at origin (0, 0, 0) + chunky shotgun stock
+    add_box_bm(bm, size=(0.038, 0.052, 0.115), loc=(0.0, 0.010, -0.030), rot=(-0.26, 0, 0), bevel=0.006, mat_idx=1)
+    add_box_bm(bm, size=(0.042, 0.25, 0.105), loc=(0.0, 0.165, 0.008), rot=(-0.08, 0, 0), bevel=0.009, mat_idx=1)
+    # Chunky receiver
+    add_box_bm(bm, size=(0.052, 0.26, 0.088), loc=(0.0, -0.10, 0.035), bevel=0.008, mat_idx=0)
+    # Heavy barrel w/ perforated heat shroud + spiked breacher choke reaching -Y = -0.58m!
+    add_cylinder_bm(bm, 0.019, 0.019, 0.38, segs=12, loc=(0.0, -0.39, 0.048), rot=(math.pi * 0.5, 0, 0), mat_idx=0)
+    add_cylinder_bm(bm, 0.024, 0.024, 0.24, segs=10, loc=(0.0, -0.34, 0.052), rot=(math.pi * 0.5, 0, 0), mat_idx=2)
+    # Spiked breacher choke muzzle
+    add_cylinder_bm(bm, 0.024, 0.022, 0.048, segs=8, loc=(0.0, -0.56, 0.048), rot=(math.pi * 0.5, 0, 0), mat_idx=0)
+    # Under-barrel tubular magazine
+    add_cylinder_bm(bm, 0.016, 0.016, 0.34, segs=10, loc=(0.0, -0.38, 0.005), rot=(math.pi * 0.5, 0, 0), mat_idx=0)
+    # Ghost-ring iron sight + glowing amber bead
+    add_cylinder_bm(bm, 0.015, 0.015, 0.016, segs=10, loc=(0.0, -0.04, 0.095), rot=(math.pi * 0.5, 0, 0), cap=False, mat_idx=0)
+    add_sphere_bm(bm, radius=0.007, loc=(0.0, -0.54, 0.075), segs=8, rings=6, mat_idx=3)
+    new_mesh_obj("Shotgun_Body", bm, ["pbr_gunmetal", "pbr_polymer", "pbr_dark_alloy", "pbr_emissive_amber"], smooth=True, ground_ao=False, uv_scale=1.8)
+
+    # Ejection bolt door (Weapon_Bolt)
+    bm_b = bmesh.new()
+    add_box_bm(bm_b, size=(0.012, 0.068, 0.032), loc=(-0.027, -0.12, 0.044), bevel=0.002)
+    new_mesh_obj("Weapon_Bolt", bm_b, "pbr_gunmetal", smooth=False, ground_ao=False)
+
+    # Ribbed Sliding Weapon_Pump at Bl(0, -0.30, -0.005) -> glTF(0, -0.005, +0.30)
+    # WITH Grip_L parented directly to Weapon_Pump so pumping drives Left Arm IK!!
+    bm_p = bmesh.new()
+    add_cylinder_bm(bm_p, 0.029, 0.029, 0.175, segs=10, loc=(0.0, 0.0, 0.0), rot=(math.pi * 0.5, 0, 0))
+    for ry in (-0.06, -0.02, 0.02, 0.06):
+        add_cylinder_bm(bm_p, 0.033, 0.033, 0.014, segs=10, loc=(0.0, ry, 0.0), rot=(math.pi * 0.5, 0, 0))
+    pump_obj = new_mesh_obj("Weapon_Pump", bm_p, "pbr_polymer", location=(0.0, -0.30, -0.005), smooth=True, ground_ao=False, uv_scale=2.0)
+
+    # Grip_L parented to Weapon_Pump!
+    add_empty("Grip_L", location=(0.0, 0.0, -0.02), parent=pump_obj)
+    add_empty("Muzzle_Point", location=(0.0, -0.58, 0.048))
+    add_empty("Eject_Port", location=(-0.030, -0.12, 0.042))
+    mag_piv = add_empty("Mag_Pivot", location=(0.0, -0.14, -0.02))
+
+    # Reload shell cluster (Weapon_Mag child of Mag_Pivot)
+    bm_m = bmesh.new()
+    add_cylinder_bm(bm_m, 0.011, 0.011, 0.062, segs=8, loc=(0.0, 0.0, 0.0), rot=(math.pi * 0.5, 0, 0))
+    new_mesh_obj("Weapon_Mag", bm_m, "pbr_emissive_crimson", parent=mag_piv, smooth=True, ground_ao=False)
+
+    export_glb("weapon_shotgun.glb")
+
+
+# 32. WEAPON DMR (M24 Longline DMR — fluted barrel, muzzle brake, bipod, sniper scope)
+def build_weapon_dmr():
+    clear_scene()
+    bm = bmesh.new()
+    # Ergonomic sniper pistol grip at origin (0, 0, 0) + cheek-riser precision stock
+    add_box_bm(bm, size=(0.036, 0.052, 0.12), loc=(0.0, 0.012, -0.032), rot=(-0.22, 0, 0), bevel=0.006, mat_idx=1)
+    add_box_bm(bm, size=(0.042, 0.28, 0.095), loc=(0.0, 0.175, 0.012), bevel=0.008, mat_idx=1)
+    # Adjustable cheek riser pad
+    add_box_bm(bm, size=(0.046, 0.13, 0.038), loc=(0.0, 0.18, 0.072), bevel=0.007, mat_idx=1)
+    # Long machined receiver + free-float sleek handguard
+    add_box_bm(bm, size=(0.048, 0.30, 0.082), loc=(0.0, -0.10, 0.035), bevel=0.007, mat_idx=0)
+    add_box_bm(bm, size=(0.044, 0.32, 0.056), loc=(0.0, -0.39, 0.038), bevel=0.006, mat_idx=0)
+    # Long precision fluted barrel + dual-baffle ported muzzle brake reaching -Y = -0.82m!
+    add_cylinder_bm(bm, 0.014, 0.012, 0.30, segs=12, loc=(0.0, -0.66, 0.042), rot=(math.pi * 0.5, 0, 0), mat_idx=0)
+    add_box_bm(bm, size=(0.038, 0.068, 0.026), loc=(0.0, -0.80, 0.042), bevel=0.004, mat_idx=0)
+    # Folded twin bipod legs tucked neatly under front handguard
+    for sx in (-0.026, 0.026):
+        add_cylinder_bm(bm, 0.009, 0.008, 0.22, segs=6, loc=(sx, -0.45, -0.005), rot=(math.pi * 0.5, 0, 0), mat_idx=2)
+    # Tall rail-mounted high-power optical sniper scope + glowing amber objective lens glint!
+    for my in (-0.05, -0.17):
+        add_box_bm(bm, size=(0.028, 0.022, 0.048), loc=(0.0, my, 0.095), mat_idx=2)
+    add_cylinder_bm(bm, 0.022, 0.022, 0.24, segs=12, loc=(0.0, -0.11, 0.125), rot=(math.pi * 0.5, 0, 0), mat_idx=2)
+    add_cylinder_bm(bm, 0.024, 0.032, 0.09, segs=12, loc=(0.0, -0.27, 0.125), rot=(math.pi * 0.5, 0, 0), mat_idx=2)
+    add_cylinder_bm(bm, 0.026, 0.026, 0.012, segs=12, loc=(0.0, -0.315, 0.125), rot=(math.pi * 0.5, 0, 0), mat_idx=3)
+    new_mesh_obj("DMR_Body", bm, ["pbr_gunmetal", "pbr_polymer", "pbr_dark_alloy", "pbr_emissive_amber"], smooth=True, ground_ao=False, uv_scale=1.8)
+
+    # Bolt handle (Weapon_Bolt)
+    bm_b = bmesh.new()
+    add_cylinder_bm(bm_b, 0.008, 0.008, 0.048, segs=6, loc=(-0.036, -0.08, 0.045), rot=(0, math.pi * 0.5, 0))
+    add_sphere_bm(bm_b, radius=0.013, loc=(-0.062, -0.08, 0.045), segs=8, rings=6)
+    new_mesh_obj("Weapon_Bolt", bm_b, "pbr_gunmetal", smooth=True, ground_ao=False)
+
+    # Required 4 Empty sockets
+    add_empty("Grip_L", location=(0.0, -0.35, -0.015))
+    add_empty("Muzzle_Point", location=(0.0, -0.82, 0.042))
+    add_empty("Eject_Port", location=(-0.032, -0.10, 0.045))
+    mag_piv = add_empty("Mag_Pivot", location=(0.0, -0.17, -0.02))
+
+    # Straight 10-round precision box magazine (Weapon_Mag child of Mag_Pivot)
+    bm_m = bmesh.new()
+    add_box_bm(bm_m, size=(0.030, 0.078, 0.135), loc=(0.0, 0.0, -0.055), bevel=0.004)
+    new_mesh_obj("Weapon_Mag", bm_m, "pbr_gunmetal", parent=mag_piv, smooth=False, ground_ao=False)
+
+    export_glb("weapon_dmr.glb")
+
+
+# 33. WEAPON RAIL (XR-9 Rail Lance — split accelerator rails, 5 glowing Rail_Coils, alien capacitor)
 def build_weapon_rail():
     clear_scene()
-    m_rail = make_pbr_mat("mat_rail_body", (0.2, 0.22, 0.26, 1), metallic=0.92, roughness=0.25)
-    m_coil = make_pbr_mat(
-        "mat_rail_coil",
-        (0.2, 0.85, 1.0, 1),
-        metallic=0.2,
-        roughness=0.15,
-        emission=(0.15, 0.82, 1.0, 1),
-        emission_strength=5.5,
-    )
-
     bm = bmesh.new()
-    add_box_bm(bm, size=(0.075, 0.48, 0.13), loc=(0, 0.08, 0.02), bevel=0.01)
-    # Twin parallel magnetic rails forward (-Y)
-    add_box_bm(bm, size=(0.022, 0.62, 0.038), loc=(-0.024, -0.44, 0.055), bevel=0.004)
-    add_box_bm(bm, size=(0.022, 0.62, 0.038), loc=(0.024, -0.44, -0.005), bevel=0.004)
-    # Heavy optic scope
-    add_cylinder_bm(bm, 0.028, 0.026, 0.26, segs=12, loc=(0, 0.0, 0.13), rot=(math.pi / 2, 0, 0))
-    new_mesh_obj("Rail_Chassis", bm, m_rail)
+    # Heavy thumbhole grip & shoulder stock (origin at Grip_R!)
+    add_box_bm(bm, size=(0.040, 0.055, 0.125), loc=(0.0, 0.010, -0.032), rot=(-0.20, 0, 0), bevel=0.007, mat_idx=1)
+    add_box_bm(bm, size=(0.048, 0.27, 0.115), loc=(0.0, 0.17, 0.015), bevel=0.009, mat_idx=1)
+    # Bulky capacitor receiver housing
+    add_box_bm(bm, size=(0.074, 0.36, 0.122), loc=(0.0, -0.13, 0.032), bevel=0.010, mat_idx=0)
+    # Heavy Split Dual Magnetic Accelerator Rails extending to -Y = -0.92m!
+    add_box_bm(bm, size=(0.026, 0.64, 0.034), loc=(-0.025, -0.60, 0.056), bevel=0.005, mat_idx=0)
+    add_box_bm(bm, size=(0.026, 0.64, 0.034), loc=(0.025, -0.60, 0.056), bevel=0.005, mat_idx=0)
+    add_box_bm(bm, size=(0.056, 0.62, 0.028), loc=(0.0, -0.59, -0.004), bevel=0.005, mat_idx=2)
+    # Top tactical optical rangefinder scope pod
+    add_box_bm(bm, size=(0.054, 0.22, 0.064), loc=(0.0, -0.16, 0.128), bevel=0.008, mat_idx=2)
+    new_mesh_obj("Rail_Chassis", bm, ["pbr_gunmetal", "pbr_polymer", "pbr_carapace"], smooth=True, ground_ao=False, uv_scale=1.6)
 
+    # 5 Sequential Glowing Cyan Accelerator Coils (Rail_Coils — emissive ramps during charge!)
     bm_c = bmesh.new()
-    for ry in (-0.24, -0.38, -0.52, -0.66):
-        add_box_bm(bm_c, size=(0.056, 0.032, 0.068), loc=(0, ry, 0.025), bevel=0.004)
-    new_mesh_obj("Rail_Coils", bm_c, m_coil)
+    for ry in (-0.32, -0.44, -0.56, -0.68, -0.80):
+        add_box_bm(bm_c, size=(0.068, 0.030, 0.064), loc=(0.0, ry, 0.034), bevel=0.005)
+    new_mesh_obj("Rail_Coils", bm_c, "pbr_emissive_cyan", smooth=False, ground_ao=False)
+
+    # Side thermal vent actuator (Weapon_Bolt)
+    bm_b = bmesh.new()
+    add_box_bm(bm_b, size=(0.016, 0.11, 0.034), loc=(-0.040, -0.16, 0.044), bevel=0.004)
+    new_mesh_obj("Weapon_Bolt", bm_b, "pbr_dark_alloy", smooth=False, ground_ao=False)
+
+    # Required 4 Empty sockets
+    add_empty("Grip_L", location=(0.0, -0.40, -0.02))
+    add_empty("Muzzle_Point", location=(0.0, -0.92, 0.035))
+    add_empty("Eject_Port", location=(-0.042, -0.16, 0.040))
+    mag_piv = add_empty("Mag_Pivot", location=(0.0, -0.18, -0.02))
+
+    # Glowing Alien Capacitor Power Cell (Weapon_Mag child of Mag_Pivot!)
+    bm_m = bmesh.new()
+    add_box_bm(bm_m, size=(0.048, 0.095, 0.125), loc=(0.0, 0.0, -0.055), bevel=0.006, mat_idx=0)
+    add_box_bm(bm_m, size=(0.052, 0.042, 0.075), loc=(0.0, 0.0, -0.055), mat_idx=1)
+    new_mesh_obj("Weapon_Mag", bm_m, ["pbr_carapace", "pbr_emissive_cyan"], parent=mag_piv, smooth=False, ground_ao=False)
 
     export_glb("weapon_rail.glb")
 
 
 # ==============================================================================
-# 7. RUINED CAR (~4.4m x 1.9m x 1.45m, crouch cover)
+# UPGRADED HEAVY BIOMECHANICAL TRIPOD KITS (6 + 1 Compat Alias)
 # ==============================================================================
-def build_ruined_car():
+
+# 34. TRIPOD HARVESTER BODY (~11.5m wide manta-skull carapace + 6 animated sub-nodes + sockets)
+def build_tripod_harvester_body():
     clear_scene()
-    m_rust = make_pbr_mat(
-        "mat_car_rust", (0.58, 0.52, 0.48, 1), metallic=0.65, roughness=0.72, tex_prefix="rusted_metal", uv_scale=1.5
+
+    # --- Sculpted Multi-Tier Manta-Skull Armored Carapace (Harvester_Carapace) ---
+    bm_c = bmesh.new()
+    # Core cranial dome sculpted sharply into a menacing swept manta-skull silhouette!
+    verts_hood = add_sphere_bm(bm_c, radius=4.6, scale=(1.22, 1.38, 0.62), loc=(0.0, 0.35, 1.35), segs=16, rings=9)
+    for v in verts_hood:
+        # Swept angry predatory brow ridge overhanging -Y eye bay
+        if v.co.y < -1.8:
+            t = abs(v.co.y) - 1.8
+            v.co.z -= t * 0.34
+            v.co.x *= max(0.58, 1.0 - t * 0.08)
+        # Tapered swept occipital dorsal spine rear (+Y)
+        if v.co.y > 1.8:
+            t = v.co.y - 1.8
+            v.co.z += t * 0.16
+            v.co.x *= max(0.55, 1.0 - t * 0.07)
+        # Flared angular manta wing cowls on sides (|x| > 3.0)
+        if abs(v.co.x) > 3.0:
+            t = abs(v.co.x) - 3.0
+            v.co.z -= t * 0.56
+            v.co.y += t * 0.22
+        # Central cranial keel ridge crest
+        if abs(v.co.x) < 1.3 and v.co.z > 1.8:
+            v.co.z += (1.3 - abs(v.co.x)) * 0.35
+
+    # 4 overlapping angular armor ridge plates across the dorsal spine (recessed crevices for AO!)
+    for i in range(4):
+        w = 6.8 - i * 1.1
+        y_off = -2.2 + i * 1.45
+        z_off = 2.65 - i * 0.24
+        add_box_bm(bm_c, size=(w, 1.55, 0.48), loc=(0.0, y_off, z_off), rot=(0.24, 0, 0), bevel=0.14)
+
+    # Recessed downward armored brow mandible cheek plates flanking Eye_Core
+    for side in (-1.0, 1.0):
+        add_box_bm(bm_c, size=(1.25, 3.6, 2.35), loc=(side * 2.55, -2.85, -0.15), rot=(-0.28, -side * 0.18, side * 0.24), bevel=0.14)
+        # Outer flared manta wing armor fin plates
+        add_box_bm(bm_c, size=(2.6, 4.4, 0.65), loc=(side * 4.55, 0.4, 0.35), rot=(0.12, side * 0.45, -side * 0.18), bevel=0.12)
+        # Rear flanking cowling shields around dorsal vent bay
+        add_box_bm(bm_c, size=(1.1, 3.4, 1.35), loc=(side * 2.95, 2.85, 1.65), rot=(-0.22, -side * 0.14, -side * 0.12), bevel=0.10)
+
+    # 3 sweeping dorsal biomechanical sensor horn spines
+    for sx, sz_h, ang_y in ((-1.35, 3.2, -0.18), (0.0, 3.9, 0.0), (1.35, 3.2, 0.18)):
+        add_cylinder_bm(bm_c, 0.28, 0.05, sz_h, segs=7, loc=(sx, 4.1, 3.15), rot=(-0.68, ang_y, 0.0))
+
+    new_mesh_obj("Harvester_Carapace", bm_c, "pbr_carapace", smooth=True, ground_ao=False, uv_scale=0.35)
+
+    # --- Heavy Mechanical Under-Chassis, Ribbed Belly Core & 3 Hip Socket Turrets (Harvester_Frame) ---
+    bm_f = bmesh.new()
+    # Ribbed central mechanical reactor belly drum
+    add_cylinder_bm(bm_f, 3.1, 2.1, 2.5, segs=12, loc=(0.0, 0.1, -0.95), mat_idx=0)
+    for rz in (-0.35, -0.95, -1.55):
+        add_cylinder_bm(bm_f, 3.25 + rz * 0.35, 3.25 + rz * 0.35, 0.22, segs=12, loc=(0.0, 0.1, rz), mat_idx=1)
+    # Deep Eye aperture tunnel bezel + twin secondary side optic pods
+    add_cylinder_bm(bm_f, 1.68, 1.48, 1.4, segs=16, loc=(0.0, -4.45, 0.35), rot=(math.pi * 0.5, 0, 0), mat_idx=0)
+    for side in (-1.0, 1.0):
+        add_cylinder_bm(bm_f, 0.56, 0.46, 0.95, segs=10, loc=(side * 2.25, -4.15, 0.85), rot=(math.pi * 0.5, 0, -side * 0.22), mat_idx=1)
+    # 3 Heavy Armored Hip Socket Turret Housings at glTF 30, 150, 270 deg (r=3.3m, y=-1.3m)
+    for i in range(3):
+        ang = math.radians(30.0 + i * 120.0)
+        # glTF (cos*r, -1.3, sin*r) -> Blender (cos*r, -sin*r, -1.3)
+        hx = math.cos(ang) * 3.3
+        hy = -math.sin(ang) * 3.3
+        add_sphere_bm(bm_f, radius=1.22, scale=(1.0, 1.0, 0.92), loc=(hx, hy, -1.25), segs=10, rings=7, mat_idx=0)
+        add_cylinder_bm(bm_f, 0.78, 0.78, 1.6, segs=10, loc=(hx * 0.68, hy * 0.68, -0.85), rot=(math.pi * 0.5, 0, -ang + math.pi * 0.5), mat_idx=1)
+        # Export exact Hip_Socket_0..2 Empties!
+        add_empty(f"Hip_Socket_{i}", location=(hx, hy, -1.30), size=0.4)
+    new_mesh_obj("Harvester_Frame", bm_f, ["pbr_dark_alloy", "pbr_gunmetal"], smooth=True, ground_ao=False, uv_scale=0.45)
+
+    # --- 1. Scanner_Ring (notched rotary mechanical aperture bezel around Eye_Core, spins on local Z!) ---
+    bm_sr = bmesh.new()
+    # Ring composed of 8 notched shutter segments at r = 1.32m in XZ plane (local Y=0, facing -Y!)
+    for i in range(8):
+        a = (i / 8.0) * math.tau
+        add_box_bm(
+            bm_sr, size=(0.34, 0.36, 0.84),
+            loc=(math.cos(a) * 1.32, 0.0, math.sin(a) * 1.32),
+            rot=(0.0, -a, 0.0), bevel=0.0,
+        )
+    new_mesh_obj("Scanner_Ring", bm_sr, "pbr_gunmetal", location=(0.0, -4.92, 0.35), smooth=False, ground_ao=False)
+
+    # --- 2. Eye_Core (multi-ring recessed cyclopean lens dome, pbr_emissive_amber) ---
+    bm_e = bmesh.new()
+    add_sphere_bm(bm_e, radius=1.14, scale=(1.0, 0.52, 1.0), loc=(0.0, 0.0, 0.0), segs=14, rings=9)
+    # Secondary side eye glow optics included in Eye_Core mesh for coherent glow modulation
+    add_sphere_bm(bm_e, radius=0.38, scale=(1.0, 0.55, 1.0), loc=(-2.25, 0.42, 0.50), segs=10, rings=6)
+    add_sphere_bm(bm_e, radius=0.38, scale=(1.0, 0.55, 1.0), loc=(2.25, 0.42, 0.50), segs=10, rings=6)
+    new_mesh_obj("Eye_Core", bm_e, "pbr_emissive_amber", location=(0.0, -4.98, 0.35), smooth=True, ground_ao=False)
+
+    # --- 3. Emitter_Turret -> Emitter_Barrel -> Beam_Muzzle (gimbaled underside thermal cannon!) ---
+    turret_piv = add_empty("Emitter_Turret", location=(0.0, -2.55, -1.65), size=0.35)
+    bm_eb = bmesh.new()
+    add_sphere_bm(bm_eb, radius=0.72, loc=(0.0, 0.0, 0.0), segs=12, rings=8, mat_idx=0)
+    # Heavy twin-shrouded heat-ray cannon barrel extending forward along -Y (glTF +Z)
+    add_cylinder_bm(bm_eb, 0.46, 0.32, 2.15, segs=14, loc=(0.0, -1.15, -0.08), rot=(math.pi * 0.5, 0, 0), mat_idx=1)
+    add_box_bm(bm_eb, size=(0.95, 1.65, 0.34), loc=(0.0, -0.95, 0.16), bevel=0.05, mat_idx=0)
+    # Glowing focusing emitter nozzle ring
+    add_cylinder_bm(bm_eb, 0.36, 0.28, 0.26, segs=12, loc=(0.0, -2.18, -0.08), rot=(math.pi * 0.5, 0, 0), mat_idx=2)
+    barrel_obj = new_mesh_obj(
+        "Emitter_Barrel", bm_eb, ["pbr_dark_alloy", "pbr_gunmetal", "pbr_emissive_amber"],
+        parent=turret_piv, smooth=True, ground_ao=False,
     )
-    m_tire = make_pbr_mat("mat_car_tire", (0.04, 0.04, 0.045, 1), metallic=0.05, roughness=0.92)
+    add_empty("Beam_Muzzle", location=(0.0, -2.32, -0.08), parent=barrel_obj, size=0.25)
 
-    bm = bmesh.new()
-    # Lower chassis body
-    add_box_bm(bm, size=(1.86, 4.35, 0.68), loc=(0, 0, 0.56), bevel=0.08)
-    # Crumpled slightly skewed hood
-    add_box_bm(bm, size=(1.76, 1.35, 0.14), loc=(0, -1.45, 0.91), rot=(0.07, 0.04, 0), bevel=0.03)
-    # Roof & hollow window pillars (4 corner pillars + 2 mid pillars)
-    add_box_bm(bm, size=(1.54, 1.85, 0.1), loc=(0, 0.2, 1.4), bevel=0.03)
-    for px in (-0.72, 0.72):
-        add_box_bm(bm, size=(0.11, 0.12, 0.55), loc=(px, -0.66, 1.15), rot=(-0.38, 0, 0), bevel=0.015)
-        add_box_bm(bm, size=(0.11, 0.12, 0.52), loc=(px, 0.2, 1.15), bevel=0.015)
-        add_box_bm(bm, size=(0.11, 0.15, 0.55), loc=(px, 1.05, 1.15), rot=(0.34, 0, 0), bevel=0.015)
-    # Bumpers
-    add_box_bm(bm, size=(1.9, 0.22, 0.22), loc=(0, -2.18, 0.34), rot=(0, 0.04, 0.02), bevel=0.03)
-    add_box_bm(bm, size=(1.9, 0.22, 0.22), loc=(0, 2.18, 0.34), bevel=0.03)
-    new_mesh_obj("Car_Body", bm, m_rust)
+    # --- 4. Vent_Core (exposed glowing white-cyan dorsal radiator coils — 3.5x Crit!) ---
+    bm_vc = bmesh.new()
+    for sx in (-1.15, 1.15):
+        add_box_bm(bm_vc, size=(1.65, 2.25, 0.62), loc=(sx, 2.95, 1.88), rot=(-0.24, 0, 0), bevel=0.06)
+        # Raised glowing radiator cooling fins
+        for fy in (-0.75, -0.25, 0.25, 0.75):
+            add_box_bm(bm_vc, size=(1.50, 0.18, 0.82), loc=(sx, 2.95 + fy, 2.02 - fy * 0.24), rot=(-0.24, 0, 0), bevel=0.02)
+    new_mesh_obj("Vent_Core", bm_vc, "pbr_emissive_cyan", smooth=False, ground_ao=False)
 
-    bm_w = bmesh.new()
-    for wx in (-0.88, 0.88):
-        for wy in (-1.35, 1.35):
-            add_cylinder_bm(bm_w, 0.34, 0.34, 0.24, segs=16, loc=(wx, wy, 0.34), rot=(0, math.pi / 2, 0))
-    new_mesh_obj("Car_Wheels", bm_w, m_tire)
+    # --- 5. Hinged Dorsal Vent_Flap_L (+X) & Vent_Flap_R (-X) covering Vent_Core! ---
+    # Flush at 0 deg; in Three.js open via Vent_Flap_L.rotation.z = -openRad, Vent_Flap_R.rotation.z = +openRad!
+    for side, sgn in (("L", 1.0), ("R", -1.0)):
+        bm_vf = bmesh.new()
+        # Flap extends inward toward X=0 from hinge at outer edge X = +/- 2.35
+        add_box_bm(bm_vf, size=(2.28, 2.65, 0.32), loc=(-sgn * 1.12, 0.0, 0.16), rot=(-0.24, 0, 0), bevel=0.06, mat_idx=0)
+        # Inner mechanical hydraulic rib on flap underside
+        add_box_bm(bm_vf, size=(1.80, 0.24, 0.20), loc=(-sgn * 1.05, 0.0, -0.02), rot=(-0.24, 0, 0), mat_idx=1)
+        new_mesh_obj(
+            f"Vent_Flap_{side}", bm_vf, ["pbr_carapace", "pbr_dark_alloy"],
+            location=(sgn * 2.35, 2.95, 2.15), smooth=False, ground_ao=False,
+        )
 
-    export_glb("ruined_car.glb")
+    # --- 6. Tendril_0..3 (4 flexible segmented underbelly harvesting conduits hanging down 3.8m) ---
+    for i in range(4):
+        ang = math.radians(45.0 + i * 90.0)
+        tx = math.cos(ang) * 1.65
+        ty = math.sin(ang) * 1.65
+        bm_t = bmesh.new()
+        pts = [
+            Vector((0.0, 0.0, 0.0)),
+            Vector((math.cos(ang) * 0.25, math.sin(ang) * 0.25, -1.1)),
+            Vector((-math.cos(ang) * 0.15, -math.sin(ang) * 0.15, -2.4)),
+            Vector((math.cos(ang) * 0.18, math.sin(ang) * 0.18, -3.7)),
+        ]
+        add_tube_path_bm(bm_t, pts, [0.16, 0.13, 0.10, 0.045], segs=8)
+        new_mesh_obj(f"Tendril_{i}", bm_t, "pbr_dark_alloy", location=(tx, ty, -1.85), smooth=True, ground_ao=False)
+
+    export_glb("tripod_harvester_body.glb")
 
 
-# ==============================================================================
-# 8. CONCRETE BARRICADE (~3.2m x 0.8m x 1.15m)
-# ==============================================================================
-def build_concrete_barricade():
+# 35. TRIPOD STALKER BODY (~2.8m agile arachnid-predator recon hunter w/ swiveling Head_Pivot!)
+def build_tripod_stalker_body():
     clear_scene()
-    m_conc = make_pbr_mat(
-        "mat_concrete", (0.72, 0.72, 0.7, 1), metallic=0.04, roughness=0.88, tex_prefix="concrete", uv_scale=1.2
-    )
-    m_rebar = make_pbr_mat("mat_rebar", (0.28, 0.18, 0.14, 1), metallic=0.8, roughness=0.6)
 
-    bm = bmesh.new()
-    # Jersey barrier profile (wider base, tapered wall)
-    add_box_bm(bm, size=(3.2, 0.78, 0.32), loc=(0, 0, 0.16), bevel=0.03)
-    add_box_bm(bm, size=(3.15, 0.44, 0.55), loc=(0, 0, 0.55), bevel=0.03)
-    add_box_bm(bm, size=(3.1, 0.28, 0.36), loc=(0, 0, 0.96), bevel=0.03)
-    # Battle-chipped concrete block on side
-    add_box_bm(bm, size=(0.75, 0.45, 0.35), loc=(1.1, 0.35, 0.18), rot=(0, 0, 0.3), bevel=0.04)
-    new_mesh_obj("Barricade_Concrete", bm, m_conc)
+    # --- Predator Thorax Carapace & Frame ---
+    bm_c = bmesh.new()
+    verts_th = add_sphere_bm(bm_c, radius=1.18, scale=(1.02, 1.35, 0.56), loc=(0.0, 0.25, 0.22), segs=16, rings=10)
+    for v in verts_th:
+        if v.co.y > 0.6:
+            v.co.x *= 0.82
+            v.co.z += (v.co.y - 0.6) * 0.14
+    # Swept layered carapace dorsal plates
+    add_box_bm(bm_c, size=(1.65, 1.45, 0.34), loc=(0.0, 0.25, 0.56), rot=(0.16, 0, 0), bevel=0.08)
+    # Twin long telemetry whip antennae sweeping back (+Y)
+    for side in (-1.0, 1.0):
+        add_cylinder_bm(bm_c, 0.055, 0.014, 2.25, segs=6, loc=(side * 0.48, 1.65, 1.12), rot=(-0.72, 0, -side * 0.14))
+    new_mesh_obj("Stalker_Carapace", bm_c, "pbr_carapace", smooth=True, ground_ao=False, uv_scale=0.6)
 
-    bm_r = bmesh.new()
-    for rx in (-0.8, -0.35, 0.45, 1.05):
-        add_cylinder_bm(bm_r, 0.02, 0.02, 0.45, segs=6, loc=(rx, 0.04, 1.25), rot=(0.22, 0.15 * rx, 0))
-    new_mesh_obj("Barricade_Rebar", bm_r, m_rebar)
+    bm_f = bmesh.new()
+    add_cylinder_bm(bm_f, 0.78, 0.58, 0.72, segs=12, loc=(0.0, 0.1, -0.32), mat_idx=0)
+    # 3 Hip Socket Housings + Empties Hip_Socket_0..2 at glTF 30, 150, 270 deg (r=0.95m, y=-0.35m)
+    for i in range(3):
+        ang = math.radians(30.0 + i * 120.0)
+        hx = math.cos(ang) * 0.95
+        hy = -math.sin(ang) * 0.95
+        add_sphere_bm(bm_f, radius=0.34, loc=(hx, hy, -0.32), segs=10, rings=7, mat_idx=0)
+        add_empty(f"Hip_Socket_{i}", location=(hx, hy, -0.35), size=0.18)
+    new_mesh_obj("Stalker_Frame", bm_f, ["pbr_dark_alloy", "pbr_gunmetal"], smooth=True, ground_ao=False)
 
-    export_glb("concrete_barricade.glb")
+    # --- Independently Swiveling Stalker_Head_Pivot (scans +/-35 deg, tilts skyward +48 deg on Shriek!) ---
+    head_piv = add_empty("Stalker_Head_Pivot", location=(0.0, -0.62, 0.12), size=0.22)
 
+    bm_hd = bmesh.new()
+    # Angular predator head cowl + forward sensor mandibles
+    add_box_bm(bm_hd, size=(1.35, 1.15, 0.56), loc=(0.0, -0.45, 0.08), rot=(0.14, 0, 0), bevel=0.10, mat_idx=0)
+    for side in (-1.0, 1.0):
+        add_box_bm(bm_hd, size=(0.28, 1.05, 0.38), loc=(side * 0.62, -0.82, -0.10), rot=(-0.15, 0, side * 0.16), bevel=0.05, mat_idx=0)
+    add_cylinder_bm(bm_hd, 0.48, 0.42, 0.52, segs=16, loc=(0.0, -0.92, -0.02), rot=(math.pi * 0.5, 0, 0), mat_idx=1)
+    new_mesh_obj("Stalker_Head_Mesh", bm_hd, ["pbr_carapace", "pbr_dark_alloy"], parent=head_piv, smooth=True, ground_ao=False)
 
-# ==============================================================================
-# 9. RUINED BUILDING (~12m x 10m x 18m brutalist urban shell)
-# ==============================================================================
-def build_ruined_building():
-    clear_scene()
-    m_conc = make_pbr_mat(
-        "mat_concrete_wall", (0.64, 0.63, 0.62, 1), metallic=0.04, roughness=0.9, tex_prefix="concrete", uv_scale=0.35
-    )
-    m_dark_int = make_pbr_mat("mat_interior_soot", (0.05, 0.05, 0.055, 1), metallic=0.05, roughness=0.96)
-
-    bm = bmesh.new()
-    # Solid dark structural core (blocks bullets/LOS cleanly)
-    add_box_bm(bm, size=(11.2, 9.2, 16.5), loc=(0, 0, 8.25))
-    new_mesh_obj("Building_InteriorCore", bm, m_dark_int, smooth=False)
-
-    bm_ext = bmesh.new()
-    # Structural corner & mid concrete columns
-    for sx in (-5.6, -2.0, 2.0, 5.6):
-        for sy in (-4.6, 4.6):
-            add_box_bm(bm_ext, size=(0.95, 0.95, 17.6), loc=(sx, sy, 8.8), bevel=0.05)
-    for sy in (-4.6, 0.0, 4.6):
-        for sx in (-5.6, 5.6):
-            add_box_bm(bm_ext, size=(0.95, 0.95, 17.6), loc=(sx, sy, 8.8), bevel=0.05)
-    # Floor slabs / window ledges every 3.8m
-    for fz in (3.8, 7.6, 11.4, 15.2, 17.2):
-        add_box_bm(bm_ext, size=(12.1, 10.1, 0.72), loc=(0, 0, fz), bevel=0.05)
-    # Jagged shattered parapet & rooftop HVAC machinery
-    add_box_bm(bm_ext, size=(4.5, 1.0, 1.8), loc=(-3.2, -4.4, 18.0), rot=(0, 0.06, 0), bevel=0.05)
-    add_box_bm(bm_ext, size=(3.8, 1.0, 1.2), loc=(3.6, 4.4, 17.7), rot=(0, -0.08, 0), bevel=0.05)
-    add_box_bm(bm_ext, size=(2.8, 2.2, 1.6), loc=(2.0, -1.0, 18.1), bevel=0.06)
-    # Ground rubble skirt
-    add_box_bm(bm_ext, size=(12.6, 10.6, 0.9), loc=(0, 0, 0.45), bevel=0.08)
-    new_mesh_obj("Building_Facade", bm_ext, m_conc, smooth=False)
-
-    export_glb("ruined_building.glb")
-
-
-# ==============================================================================
-# 10. EXTRACTION HATCH (~3.8m industrial metro blast hatch)
-# ==============================================================================
-def build_extraction_hatch():
-    clear_scene()
-    m_steel = make_pbr_mat(
-        "mat_hatch_steel", (0.55, 0.58, 0.62, 1), metallic=0.82, roughness=0.52, tex_prefix="rusted_metal", uv_scale=1.2
-    )
-    m_hazard = make_pbr_mat("mat_hazard", (0.68, 0.45, 0.1, 1), metallic=0.3, roughness=0.65)
-    m_beacon = make_pbr_mat(
-        "mat_beacon",
-        (0.25, 0.95, 0.55, 1),
-        emission=(0.2, 1.0, 0.55, 1),
-        emission_strength=6.0,
-    )
-
-    bm = bmesh.new()
-    add_cylinder_bm(bm, 2.1, 1.9, 0.34, segs=8, loc=(0, 0, 0.17))
-    add_cylinder_bm(bm, 1.45, 1.45, 0.16, segs=8, loc=(0, 0, 0.38))
-    # Beacon mast
-    add_cylinder_bm(bm, 0.08, 0.06, 2.4, segs=8, loc=(1.55, -1.1, 1.2))
-    new_mesh_obj("Hatch_Base", bm, m_steel)
-
-    bm_hz = bmesh.new()
-    for ang in (0, math.pi / 2, math.pi, 3 * math.pi / 2):
-        add_box_bm(bm_hz, size=(1.5, 0.28, 0.06), loc=(math.cos(ang) * 1.72, math.sin(ang) * 1.72, 0.36), rot=(0, 0, ang + math.pi / 2))
-    new_mesh_obj("Hatch_Hazard", bm_hz, m_hazard)
-
-    # Rotating Valve Wheel (origin at center z=0.55)
-    bm_v = bmesh.new()
-    add_cylinder_bm(bm_v, 0.42, 0.42, 0.07, segs=14, loc=(0, 0, 0))
-    add_box_bm(bm_v, size=(0.82, 0.07, 0.07), loc=(0, 0, 0))
-    add_box_bm(bm_v, size=(0.07, 0.82, 0.07), loc=(0, 0, 0))
-    new_mesh_obj("Valve_Wheel", bm_v, m_hazard, location=(0, 0, 0.55))
-
-    bm_b = bmesh.new()
-    add_sphere_bm(bm_b, radius=0.18, loc=(1.55, -1.1, 2.45), segs=12, rings=8)
-    new_mesh_obj("Beacon_Light", bm_b, m_beacon)
-
-    export_glb("extraction_hatch.glb")
-
-
-# ==============================================================================
-# 11. LOOT CRATE (~1.1m x 0.65m x 0.5m tactical case)
-# ==============================================================================
-def build_loot_crate():
-    clear_scene()
-    m_case = make_pbr_mat(
-        "mat_crate", (0.28, 0.34, 0.27, 1), metallic=0.35, roughness=0.58, tex_prefix="rusted_metal", uv_scale=2.0
-    )
-    m_led = make_pbr_mat(
-        "mat_crate_led", (1.0, 0.72, 0.2, 1), emission=(1.0, 0.68, 0.15, 1), emission_strength=4.5
-    )
-
-    bm = bmesh.new()
-    add_box_bm(bm, size=(1.1, 0.64, 0.44), loc=(0, 0, 0.22), bevel=0.03)
-    add_box_bm(bm, size=(1.14, 0.68, 0.1), loc=(0, 0, 0.44), bevel=0.02)
-    # Reinforced ribs
-    for rx in (-0.38, 0.0, 0.38):
-        add_box_bm(bm, size=(0.09, 0.7, 0.52), loc=(rx, 0, 0.26), bevel=0.015)
-    new_mesh_obj("Crate_Body", bm, m_case)
-
-    bm_l = bmesh.new()
-    add_box_bm(bm_l, size=(0.14, 0.04, 0.04), loc=(0, -0.35, 0.38))
-    new_mesh_obj("Crate_LED", bm_l, m_led)
-
-    export_glb("loot_crate.glb")
-
-
-# ==============================================================================
-# 12. ALIEN RESONANCE SPIRE (~22m jagged obsidian monolith)
-# ==============================================================================
-def build_alien_spire():
-    clear_scene()
-    m_carapace = make_pbr_mat(
-        "mat_spire_rock", (0.14, 0.15, 0.18, 1), metallic=0.78, roughness=0.28, tex_prefix="carapace", uv_scale=0.6
-    )
-    m_vein = make_pbr_mat(
-        "mat_spire_vein",
-        (1.0, 0.16, 0.08, 1),
-        emission=(1.0, 0.12, 0.05, 1),
-        emission_strength=6.5,
-    )
-
-    bm = bmesh.new()
-    # Main jagged twisted monolith shaft
-    add_cylinder_bm(bm, 3.1, 0.25, 22.0, segs=7, loc=(0, 0, 11.0))
-    # Surrounding angled obsidian shards
+    # Child Scanner_Ring (rotates around local Z) & Eye_Core (pbr_emissive_crimson)
+    bm_sr = bmesh.new()
     for i in range(6):
-        ang = i * (math.pi * 2 / 6)
-        sx = math.cos(ang) * 2.4
-        sy = math.sin(ang) * 2.4
-        add_cylinder_bm(bm, 1.15, 0.12, 7.5 + (i % 3) * 2.2, segs=5, loc=(sx, sy, 3.2), rot=(0.22 * math.sin(ang), -0.22 * math.cos(ang), ang))
-    new_mesh_obj("Spire_Shell", bm, m_carapace, smooth=False)
+        a = (i / 6.0) * math.tau
+        add_box_bm(bm_sr, size=(0.12, 0.14, 0.30), loc=(math.cos(a) * 0.44, 0.0, math.sin(a) * 0.44), rot=(0, -a, 0), bevel=0.02)
+    new_mesh_obj("Scanner_Ring", bm_sr, "pbr_gunmetal", location=(0.0, -1.16, -0.02), parent=head_piv, smooth=False, ground_ao=False)
 
-    bm_v = bmesh.new()
-    add_cylinder_bm(bm_v, 1.5, 0.18, 19.5, segs=6, loc=(0, 0, 10.2))
-    # Pulsing helical energy rings
-    for hz in (3.0, 6.5, 10.5, 14.5):
-        r = max(0.5, 2.3 - hz * 0.1)
-        add_cylinder_bm(bm_v, r, r * 0.92, 0.35, segs=7, loc=(0, 0, hz), rot=(0.15, -0.1, hz))
-    new_mesh_obj("Spire_Core", bm_v, m_vein)
+    bm_e = bmesh.new()
+    add_sphere_bm(bm_e, radius=0.35, scale=(1.0, 0.55, 1.0), loc=(0.0, 0.0, 0.0), segs=14, rings=9)
+    new_mesh_obj("Eye_Core", bm_e, "pbr_emissive_crimson", location=(0.0, -1.18, -0.02), parent=head_piv, smooth=True, ground_ao=False)
 
-    export_glb("alien_spire.glb")
+    # Dual Underslung Recoiling Plasma Barrels (Barrel_L (+X) & Barrel_R (-X), children of Stalker_Head_Pivot!)
+    for side, sgn in (("L", 1.0), ("R", -1.0)):
+        bm_bl = bmesh.new()
+        add_cylinder_bm(bm_bl, 0.10, 0.075, 1.05, segs=10, loc=(0.0, -0.45, 0.0), rot=(math.pi * 0.5, 0, 0), mat_idx=0)
+        add_cylinder_bm(bm_bl, 0.11, 0.09, 0.16, segs=10, loc=(0.0, -0.96, 0.0), rot=(math.pi * 0.5, 0, 0), mat_idx=1)
+        new_mesh_obj(
+            f"Barrel_{side}", bm_bl, ["pbr_gunmetal", "pbr_emissive_crimson"],
+            location=(sgn * 0.56, -0.35, -0.34), parent=head_piv, smooth=True, ground_ao=False,
+        )
+
+    # Flaring Dorsal Heat-Fins (Vent_Flap_L / Vent_Flap_R)
+    for side, sgn in (("L", 1.0), ("R", -1.0)):
+        bm_vf = bmesh.new()
+        add_box_bm(bm_vf, size=(0.76, 1.05, 0.14), loc=(-sgn * 0.36, 0.0, 0.06), rot=(-0.18, 0, 0), bevel=0.03)
+        new_mesh_obj(f"Vent_Flap_{side}", bm_vf, "pbr_carapace", location=(sgn * 0.92, 0.65, 0.52), smooth=False, ground_ao=False)
+
+    # Rear Cryo-Battery Weakpoint (WeakPoint_Core — interrupts Shriek & triggers mini-EMP!)
+    bm_wp = bmesh.new()
+    add_cylinder_bm(bm_wp, 0.34, 0.34, 0.92, segs=12, loc=(0.0, 0.0, 0.0), rot=(0, math.pi * 0.5, 0))
+    new_mesh_obj("WeakPoint_Core", bm_wp, "pbr_emissive_amber", location=(0.0, 1.56, 0.22), smooth=True, ground_ao=False)
+
+    export_glb("tripod_stalker_body.glb")
 
 
+# 36. TRIPOD LEG UPPER (0 -> -1 along glTF Y == Blender Z; heavy armored femur + chrome pistons)
+def build_tripod_leg_upper():
+    clear_scene()
+    bm = bmesh.new()
+    # Thick tapered biomechanical femur core (r = 0.42 -> 0.28 along z = 0 -> -1.0)
+    femur_specs = [
+        (0.0, 0.0, 0.00, 0.42, 0.40),
+        (0.0, -0.04, -0.22, 0.44, 0.42),
+        (0.0, -0.02, -0.52, 0.36, 0.34),
+        (0.0, 0.0, -0.82, 0.30, 0.30),
+        (0.0, 0.0, -1.00, 0.28, 0.28),
+    ]
+    add_elliptical_loft_bm(bm, femur_specs, segs=12, cap_start=True, cap_end=True, mat_idx=0, squircle=0.35)
+    # Sculpted curved outer armored cowling shield (faces outward -Y -> glTF +Z)
+    add_box_bm(bm, size=(0.56, 0.24, 0.78), loc=(0.0, -0.34, -0.46), rot=(0.08, 0, 0), bevel=0.06, mat_idx=0)
+    # Hip & knee armored collar cuffs (strictly inside z in [-1.00, 0.00]!)
+    add_cylinder_bm(bm, 0.45, 0.43, 0.10, segs=12, loc=(0.0, 0.0, -0.05), mat_idx=1)
+    add_cylinder_bm(bm, 0.32, 0.30, 0.10, segs=12, loc=(0.0, 0.0, -0.95), mat_idx=1)
+    # Ribbed inner dark biomechanical tendon conduit running along rear (+Y)
+    add_cylinder_bm(bm, 0.13, 0.10, 0.88, segs=8, loc=(0.0, 0.34, -0.50), mat_idx=1)
+    for tz in (-0.22, -0.40, -0.58, -0.76):
+        add_cylinder_bm(bm, 0.16, 0.16, 0.055, segs=8, loc=(0.0, 0.34, tz), mat_idx=1)
+    # Dual shiny chrome hydraulic piston rods flanking femur (mat_idx = 2: pbr_gunmetal)
+    for sx in (-0.36, 0.36):
+        add_cylinder_bm(bm, 0.085, 0.085, 0.44, segs=10, loc=(sx, 0.16, -0.26), mat_idx=1)
+        add_cylinder_bm(bm, 0.052, 0.052, 0.88, segs=10, loc=(sx, 0.16, -0.52), mat_idx=2)
+
+    new_mesh_obj("Leg_Upper", bm, ["pbr_carapace", "pbr_dark_alloy", "pbr_gunmetal"], smooth=True, ground_ao=False, uv_scale=1.2)
+    export_glb("tripod_leg_upper.glb")
+
+
+# 37. TRIPOD LEG LOWER (0 -> -1 along glTF Y == Blender Z; armored shin + rear damper)
+def build_tripod_leg_lower():
+    clear_scene()
+    bm = bmesh.new()
+    # Sleeker tapered armored shin (r = 0.30 -> 0.16 along z = 0 -> -1.0)
+    shin_specs = [
+        (0.0, 0.0, 0.00, 0.30, 0.30),
+        (0.0, -0.04, -0.24, 0.32, 0.28),
+        (0.0, -0.02, -0.58, 0.23, 0.22),
+        (0.0, 0.0, -0.88, 0.18, 0.18),
+        (0.0, 0.0, -1.00, 0.16, 0.16),
+    ]
+    add_elliptical_loft_bm(bm, shin_specs, segs=12, cap_start=True, cap_end=True, mat_idx=0, squircle=0.3)
+    # Angular armored front shin greave blade
+    add_box_bm(bm, size=(0.34, 0.18, 0.72), loc=(0.0, -0.24, -0.44), rot=(0.06, 0, 0), bevel=0.05, mat_idx=0)
+    # Rear heavy shock-absorber hydraulic damper cylinder + chrome rod
+    add_cylinder_bm(bm, 0.10, 0.10, 0.46, segs=10, loc=(0.0, 0.26, -0.30), mat_idx=1)
+    add_cylinder_bm(bm, 0.058, 0.058, 0.86, segs=10, loc=(0.0, 0.26, -0.54), mat_idx=2)
+    # Ankle stabilizer cuff at z = -0.95
+    add_cylinder_bm(bm, 0.24, 0.20, 0.10, segs=10, loc=(0.0, 0.0, -0.95), mat_idx=1)
+
+    new_mesh_obj("Leg_Lower", bm, ["pbr_carapace", "pbr_dark_alloy", "pbr_gunmetal"], smooth=True, ground_ao=False, uv_scale=1.2)
+    export_glb("tripod_leg_lower.glb")
+
+
+# 38. TRIPOD KNEE JOINT (Armored hinge drum + overlapping knee shield + glowing Knee_Core weakpoint!)
+def build_tripod_knee_joint():
+    clear_scene()
+    bm = bmesh.new()
+    # Heavy horizontal armored hinge drum centered at origin
+    add_cylinder_bm(bm, 0.46, 0.46, 1.05, segs=14, loc=(0.0, 0.0, 0.0), rot=(0, math.pi * 0.5, 0), mat_idx=1)
+    # Twin side bolt endcaps
+    for sx in (-0.54, 0.54):
+        add_cylinder_bm(bm, 0.34, 0.26, 0.16, segs=8, loc=(sx, 0.0, 0.0), rot=(0, math.pi * 0.5, 0), mat_idx=2)
+    # Floating curved overlapping knee armor cowling shield protecting front (-Y -> glTF +Z)
+    add_box_bm(bm, size=(0.94, 0.32, 1.18), loc=(0.0, -0.52, 0.08), rot=(0.18, 0, 0), bevel=0.10, mat_idx=0)
+    add_box_bm(bm, size=(0.74, 0.24, 0.68), loc=(0.0, -0.66, 0.48), rot=(-0.22, 0, 0), bevel=0.08, mat_idx=0)
+    new_mesh_obj("Knee_Armor", bm, ["pbr_carapace", "pbr_dark_alloy", "pbr_gunmetal"], smooth=True, ground_ao=False)
+
+    # Glowing Amber Hydraulic Actuator Core (targetable Knee Weakpoint!)
+    bm_k = bmesh.new()
+    add_cylinder_bm(bm_k, 0.26, 0.26, 1.18, segs=12, loc=(0.0, 0.22, 0.0), rot=(0, math.pi * 0.5, 0))
+    add_sphere_bm(bm_k, radius=0.28, loc=(0.0, -0.34, -0.32), segs=10, rings=8)
+    new_mesh_obj("Knee_Core", bm_k, "pbr_emissive_amber", smooth=True, ground_ao=False)
+
+    export_glb("tripod_knee_joint.glb")
+
+
+# 39. TRIPOD FOOT CLAW (2.8m total spread at unit scale; central hydraulic pad + 3 articulated Claw_0..2!)
+def build_tripod_foot_claw():
+    clear_scene()
+    # Central hexagonal hydraulic stomp pad & ankle socket (ground sole at Z = 0.0!)
+    bm = bmesh.new()
+    add_cylinder_bm(bm, 0.62, 0.54, 0.24, segs=6, loc=(0.0, 0.0, 0.12), mat_idx=1)
+    add_cylinder_bm(bm, 0.46, 0.36, 0.34, segs=8, loc=(0.0, 0.0, 0.38), mat_idx=0)
+    # Hydraulic ankle stabilizer pistons
+    for i in range(3):
+        a = math.radians(i * 120.0 + 60.0)
+        add_cylinder_bm(bm, 0.065, 0.065, 0.36, segs=8, loc=(math.cos(a) * 0.42, math.sin(a) * 0.42, 0.36), mat_idx=2)
+    new_mesh_obj("Foot_Pad", bm, ["pbr_carapace", "pbr_dark_alloy", "pbr_gunmetal"], smooth=True, ground_ao=True)
+
+    # 3 Articulated Claw Toes (Claw_Mount_i holds azimuth Ry = i*120 deg; child Claw_i has
+    # EXACT identity rest rotation (0,0,0,1) extending along local -Y -> glTF +Z so
+    # Claw_i.rotation.x > 0 clenches every toe cleanly inward/downward!)
+    for i in range(3):
+        ang = math.radians(i * 120.0)
+        # Mount sits at radial edge r=0.45m, z=0.26m, rotated so local -Y points radially outward!
+        mx = math.sin(ang) * 0.45
+        my = -math.cos(ang) * 0.45
+        mount = add_empty(f"Claw_Mount_{i}", location=(mx, my, 0.26), rotation=(0.0, 0.0, ang), size=0.15)
+
+        bm_cl = bmesh.new()
+        # Curved armored proximal talon segment extending from y=0 to y=-0.95 (total foot radius ~1.4m => 2.8m spread!)
+        add_box_bm(bm_cl, size=(0.32, 0.56, 0.22), loc=(0.0, -0.26, 0.02), rot=(0.14, 0, 0), bevel=0.04, mat_idx=0)
+        # Tapered metallic ground-digging talon tip touching Z = -0.26 (ground level Z=0!)
+        talon_prof = [
+            (-0.48, 0.10), (-0.98, -0.14), (-1.04, -0.26),
+            (-0.72, -0.26), (-0.42, -0.12),
+        ]
+        add_prism_bm(bm_cl, talon_prof, 0.24, axis="X", loc=(0.0, 0.0, 0.0), mat_idx=1)
+        new_mesh_obj(
+            f"Claw_{i}", bm_cl, ["pbr_carapace", "pbr_gunmetal"],
+            parent=mount, smooth=False, ground_ao=False,
+        )
+
+    export_glb("tripod_foot_claw.glb")
+
+
+# 40 (Compat Alias). TRIPOD LEG SEGMENT (lean zero-embedded-texture upgraded heavy leg strut)
+def build_tripod_leg_segment():
+    clear_scene()
+    bm = bmesh.new()
+    add_cylinder_bm(bm, 0.34, 0.22, 1.0, segs=12, loc=(0.0, 0.0, -0.50), mat_idx=0)
+    add_box_bm(bm, size=(0.44, 0.22, 0.76), loc=(0.0, -0.24, -0.48), bevel=0.05, mat_idx=0)
+    add_cylinder_bm(bm, 0.36, 0.34, 0.10, segs=10, loc=(0.0, 0.0, -0.05), mat_idx=1)
+    add_cylinder_bm(bm, 0.26, 0.24, 0.10, segs=10, loc=(0.0, 0.0, -0.95), mat_idx=1)
+    for sx in (-0.28, 0.28):
+        add_cylinder_bm(bm, 0.048, 0.048, 0.88, segs=8, loc=(sx, 0.14, -0.50), mat_idx=2)
+    new_mesh_obj("Leg_Segment", bm, ["pbr_carapace", "pbr_dark_alloy", "pbr_gunmetal"], smooth=True, ground_ao=False)
+    export_glb("tripod_leg_segment.glb")
+
+
+# ==============================================================================
+# MAIN BUILD ENTRYPOINT
+# ==============================================================================
 def main():
     os.makedirs(OUT_DIR, exist_ok=True)
-    build_tripod_harvester_body()
-    build_tripod_leg_segment()
-    build_tripod_stalker_body()
-    build_survivor_character()
-    build_weapon_carbine()
-    build_weapon_rail()
-    build_ruined_car()
-    build_concrete_barricade()
-    build_ruined_building()
-    build_extraction_hatch()
-    build_loot_crate()
-    build_alien_spire()
-    print("All 12 Blender GLB assets built cleanly!")
+    builders = [
+        # 1. Hero & Enterable Architecture (7 + 1 compat alias)
+        build_building_storefront_enterable,
+        build_building_apartment_shell,
+        build_building_warehouse_enterable,
+        build_overpass_deck_segment,
+        build_cathedral_arch_bay,
+        build_cathedral_facade_west,
+        build_subway_entrance,
+        build_ruined_building,
+        # 2. Instanced Vehicles, Cover, Industrial & Clutter + Landmarks (14)
+        build_ruined_car,
+        build_abandoned_bus,
+        build_shipping_container,
+        build_shipping_container_open,
+        build_sandbag_bunker,
+        build_concrete_barricade,
+        build_gantry_crane_frame,
+        build_quarantine_wall_segment,
+        build_streetlight_pole,
+        build_traffic_pole,
+        build_burn_barrel,
+        build_rubble_pile,
+        build_dead_tree,
+        build_alien_spire,
+        # 3. Interactive Objectives, Loot & Extraction Props (4)
+        build_extraction_hatch,
+        build_loot_crate,
+        build_supply_pod,
+        build_field_terminal,
+        # 4. 3 Articulated 24-Bone Identity-Rest-Frame SkinnedMesh Humanoids
+        build_survivor_character,
+        build_rival_ash_runner,
+        build_rival_iron_choir,
+        # 5. 5 Distinct Socketed Weapons
+        build_weapon_pistol,
+        build_weapon_carbine,
+        build_weapon_shotgun,
+        build_weapon_dmr,
+        build_weapon_rail,
+        # 6. Heavy Biomechanical TriPod Kits (6 + 1 compat alias)
+        build_tripod_harvester_body,
+        build_tripod_stalker_body,
+        build_tripod_leg_upper,
+        build_tripod_leg_lower,
+        build_tripod_knee_joint,
+        build_tripod_foot_claw,
+        build_tripod_leg_segment,
+    ]
+    for fn in builders:
+        fn()
+    print(f"\n[ASHLINE] Built all {len(builders)} AAA Blender 4.0 GLB assets cleanly!")
 
 
 if __name__ == "__main__":

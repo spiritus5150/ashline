@@ -5,8 +5,25 @@ import { BUNKER_UPGRADES, LOOT_ITEMS } from '../data/items';
 import { STORY_LOGS } from '../data/storyLogs';
 import { ARMOR_TIERS, CONSUMABLES, WEAPONS } from '../data/weapons';
 import { ChapterId, ConsumableId, WeaponId } from '../types/game';
+import { ConfirmRequest } from './TitleScreen';
 
 type HubTab = 'deploy' | 'loadout' | 'quartermaster' | 'archive';
+
+export interface ShelterHubCallbacks {
+  onLaunch: (chapterId: ChapterId, blackoutMode: boolean) => void;
+  onBackToTitle: () => void;
+  onOpenSettings: () => void;
+  onRequestConfirm: (req: ConfirmRequest) => void;
+}
+
+const POI_SHORT: Record<string, string> = {
+  med: 'MED',
+  armory: 'ARMORY',
+  salvage: 'SALVAGE',
+  alien: 'ALIEN',
+  objective: 'OBJ',
+  extract: 'EXFIL',
+};
 
 export class ShelterHubUI {
   readonly el: HTMLDivElement;
@@ -14,14 +31,13 @@ export class ShelterHubUI {
   private selectedChapter: ChapterId = 'prologue';
   private blackoutMode = false;
   private toastMsg = '';
-  private onLaunch: (chapterId: ChapterId, blackoutMode: boolean) => void;
-  private onBackToTitle: () => void;
+  private callbacks: ShelterHubCallbacks;
 
-  constructor(onLaunch: (ch: ChapterId, blackout: boolean) => void, onBackToTitle: () => void) {
+  constructor(callbacks: ShelterHubCallbacks) {
     this.el = document.createElement('div');
+    this.el.id = 'shelter-hub';
     this.el.className = 'hub-shell hidden';
-    this.onLaunch = onLaunch;
-    this.onBackToTitle = onBackToTitle;
+    this.callbacks = callbacks;
   }
 
   show(): void {
@@ -29,10 +45,19 @@ export class ShelterHubUI {
     audioManager.setMusicMood('shelter');
     audioManager.setRainActive(false);
     const s = saveManager.get();
-    // Default select highest unlocked non-completed chapter
-    const nextUnfinished = CHAPTER_ORDER.find((id) => s.unlockedChapters.includes(id) && !s.completedChapters.includes(id));
-    if (nextUnfinished) this.selectedChapter = nextUnfinished;
-    this.render();
+    const nextUnfinished = CHAPTER_ORDER.find(
+      (id) => s.unlockedChapters.includes(id) && !s.completedChapters.includes(id)
+    );
+    if (nextUnfinished) {
+      this.selectedChapter = nextUnfinished;
+    } else if (!s.unlockedChapters.includes(this.selectedChapter)) {
+      this.selectedChapter = 'prologue';
+    }
+    if (CHAPTERS[this.selectedChapter].isTutorial) {
+      this.blackoutMode = false;
+    }
+    this.toastMsg = '';
+    this.render(false);
   }
 
   hide(): void {
@@ -41,13 +66,22 @@ export class ShelterHubUI {
 
   private setToast(msg: string): void {
     this.toastMsg = msg;
-    this.render();
+    this.render(true);
   }
 
-  render(): void {
+  render(preserveScroll = false): void {
+    const prevScrollTop = preserveScroll
+      ? this.el.querySelector('#hub-body-scroll')?.scrollTop ?? 0
+      : 0;
+
     const save = saveManager.get();
     const scrapCount = saveManager.getStashCount('scrap_alloy');
     const coreCount = saveManager.getStashCount('harmonic_core');
+
+    // Guard P0-13: Prologue NEVER permits Blackout Mode
+    if (CHAPTERS[this.selectedChapter].isTutorial) {
+      this.blackoutMode = false;
+    }
 
     this.el.innerHTML = `
       <div class="hub-bg" style="background-image:url('./assets/art/chapter_bunker.jpg')"></div>
@@ -55,75 +89,120 @@ export class ShelterHubUI {
         <div class="hub-brand">
           <h2>STATION 14</h2>
           <div class="hub-tabs">
-            <button class="hub-tab ${this.activeTab === 'deploy' ? 'active' : ''}" data-tab="deploy">DEPLOY</button>
-            <button class="hub-tab ${this.activeTab === 'loadout' ? 'active' : ''}" data-tab="loadout">LOADOUT & SAFE</button>
-            <button class="hub-tab ${this.activeTab === 'quartermaster' ? 'active' : ''}" data-tab="quartermaster">QUARTERMASTER</button>
-            <button class="hub-tab ${this.activeTab === 'archive' ? 'active' : ''}" data-tab="archive">SIGNAL LOGS (${save.discoveredLogs.length}/${STORY_LOGS.length})</button>
+            <button class="hub-tab ${this.activeTab === 'deploy' ? 'active' : ''}" data-tab="deploy" type="button">DEPLOY</button>
+            <button class="hub-tab ${this.activeTab === 'loadout' ? 'active' : ''}" data-tab="loadout" type="button">LOADOUT & SAFE</button>
+            <button class="hub-tab ${this.activeTab === 'quartermaster' ? 'active' : ''}" data-tab="quartermaster" type="button">QUARTERMASTER</button>
+            <button class="hub-tab ${this.activeTab === 'archive' ? 'active' : ''}" data-tab="archive" type="button">SIGNAL LOGS (${save.discoveredLogs.length}/${STORY_LOGS.length})</button>
           </div>
         </div>
         <div class="hub-resources">
-          <span>${save.scrip} SCRIP</span>
+          <span>${save.scrip} SC</span>
           <span style="color:#b7c0c9;">${scrapCount} SCRAP</span>
           <span style="color:var(--cyan);">${coreCount} CORES</span>
-          <button class="hud-pill-btn" id="btn-hub-title">MENU</button>
+          <button class="hud-pill-btn" id="btn-hub-settings" type="button">SETTINGS</button>
+          <button class="hud-pill-btn" id="btn-hub-title" type="button">MENU</button>
         </div>
       </div>
-      ${this.toastMsg ? `<div class="mono" style="position:relative;z-index:3;font-size:11px;color:#f0a44b;padding:4px 0;">▸ ${this.toastMsg}</div>` : ''}
+      ${this.toastMsg ? `<div class="hub-toast-bar">▸ ${this.toastMsg}</div>` : ''}
       <div class="hub-body" id="hub-body-scroll">
         ${this.renderTabBody()}
       </div>
     `;
 
     this.bindEvents();
+
+    if (preserveScroll) {
+      const scrollEl = this.el.querySelector('#hub-body-scroll');
+      if (scrollEl) scrollEl.scrollTop = prevScrollTop;
+    }
   }
 
   private renderTabBody(): string {
     const save = saveManager.get();
+
     if (this.activeTab === 'deploy') {
       const sel = CHAPTERS[this.selectedChapter];
       const primName = save.loadout.primary ? WEAPONS[save.loadout.primary].name : 'NONE (Sidearm Only)';
-      const armorName = ARMOR_TIERS[save.loadout.armorTier]?.name ?? 'None';
+      const armorDef = ARMOR_TIERS[save.loadout.armorTier] ?? ARMOR_TIERS[0];
       const canBlackout = save.completedChapters.includes('ch1') || save.completedChapters.includes('ch2');
+      const lockboxUsed = save.loadout.lockbox.filter(Boolean).length;
+      const lockboxCap = saveManager.getLockboxCapacity();
+      const stashCount = save.stash.reduce((acc, s) => acc + s.qty, 0);
 
       const cards = CHAPTER_ORDER.map((cid) => {
         const ch = CHAPTERS[cid];
         const unlocked = save.unlockedChapters.includes(cid);
         const done = save.completedChapters.includes(cid);
+        const tags: string[] = [];
+        if (ch.hasThermalSweep) tags.push('SWEEP');
+        if (ch.hasSupplyDrop) tags.push('DROP');
+        if (ch.bossName) tags.push('APEX');
         return `
           <div class="chapter-card ${cid === this.selectedChapter ? 'selected' : ''} ${unlocked ? '' : 'locked'}" data-ch="${cid}">
             <div class="chapter-thumb" style="background-image:url('${ch.artPath}')"></div>
             <div class="chapter-info">
-              <div class="mono" style="font-size:9px; color:${done ? 'var(--emerald)' : '#f0a44b'};">
-                ${ch.numberLabel} ${done ? '✓ CLEARED' : unlocked ? '' : '🔒 LOCKED'}
+              <div class="mono" style="font-size:9px; color:${done ? 'var(--emerald)' : 'var(--amber-bright)'};">
+                ${ch.numberLabel} ${done ? '✓' : unlocked ? '' : '🔒'}
               </div>
-              <div style="font-family:var(--font-display); font-size:15px; letter-spacing:0.06em;">${ch.title}</div>
-              <div class="mono" style="font-size:10px; color:var(--text-muted);">
-                ${ch.harvesters} Harv · ${ch.stalkers} Stalk · +${ch.rewardScrip} SC
+              <div style="font-family:var(--font-display); font-size:14px; letter-spacing:0.06em; line-height:1.15;">${ch.title}</div>
+              <div class="mono" style="font-size:9.5px; color:var(--text-muted);">
+                ${ch.harvesters}H · ${ch.stalkers}S · +${ch.rewardScrip} SC
               </div>
+              ${
+                tags.length > 0
+                  ? `<div style="display:flex; gap:3px; flex-wrap:wrap; margin-top:1px;">${tags
+                      .map((t) => `<span class="badge-chip ${t === 'DROP' ? 'event' : 'hazard'}" style="padding:0 4px; font-size:8px;">${t}</span>`)
+                      .join('')}</div>`
+                  : ''
+              }
             </div>
           </div>
         `;
       }).join('');
 
+      const poiTags = sel.pois
+        .map(
+          (p) =>
+            `<span class="badge-chip poi-${p.category}">${POI_SHORT[p.category] ?? p.category.toUpperCase()} · ${p.name}</span>`
+        )
+        .join('');
+
+      const hazardPills: string[] = [];
+      if (sel.hasThermalSweep) hazardPills.push('<span class="badge-chip hazard">⚠ THERMAL SWEEP</span>');
+      if (sel.hasSupplyDrop) hazardPills.push('<span class="badge-chip event">★ SUPPLY DROPS</span>');
+      if (sel.bossName) hazardPills.push(`<span class="badge-chip hazard">☠ ${sel.bossName}</span>`);
+      if (sel.isTutorial) hazardPills.push('<span class="badge-chip poi-extract">TRAINING PROTECTION</span>');
+
       return `
-        <div class="hub-grid" style="margin-bottom:10px;">${cards}</div>
-        <div class="panel-box" style="flex-direction:row; flex-wrap:wrap; justify-content:space-between; align-items:center;">
-          <div>
-            <div class="panel-title">${sel.title} — ${sel.subtitle}</div>
-            <div class="mono" style="font-size:11px; color:#c8d0d8; margin-top:3px;">
-              LOADOUT: ${primName} + ${WEAPONS[save.loadout.sidearm].name} | ${armorName} | WRAPS:${save.loadout.consumables.bandage} MED:${save.loadout.consumables.med_injector} FLARE:${save.loadout.consumables.decoy_flare} EMP:${save.loadout.consumables.emp_charge}
+        <div class="deploy-grid">${cards}</div>
+        <div class="panel-box" style="gap:7px;">
+          <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:flex-start; gap:8px;">
+            <div style="flex:1; min-width:240px;">
+              <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px;">
+                <span class="panel-title">${sel.title} — ${sel.subtitle}</span>
+                ${hazardPills.join('')}
+              </div>
+              <div class="mono" style="font-size:10.5px; color:#c8d4e0; margin-top:4px;">
+                KIT: ${primName} + ${WEAPONS[save.loadout.sidearm].name} | ${armorDef.name} (${armorDef.maxArmor} ARM) | LOCKBOX ${lockboxUsed}/${lockboxCap} | STASH ${stashCount} ITEMS
+              </div>
+              <div class="mono" style="font-size:10px; color:var(--text-muted); margin-top:2px;">
+                CONSUMABLES: WRAPS ${save.loadout.consumables.bandage} · MED ${save.loadout.consumables.med_injector} · FLARE ${save.loadout.consumables.decoy_flare} · EMP ${save.loadout.consumables.emp_charge}
+              </div>
+            </div>
+            <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+              ${
+                canBlackout && !sel.isTutorial
+                  ? `<label class="mono" style="font-size:10.5px; display:flex; align-items:center; gap:5px; cursor:pointer; color:${this.blackoutMode ? '#ff7c6e' : '#9aa7b3'};">
+                      <input type="checkbox" id="chk-blackout" ${this.blackoutMode ? 'checked' : ''}/>
+                      BLACKOUT (+80% VALUE)
+                    </label>`
+                  : ''
+              }
+              <button class="btn-tactical primary" id="btn-deploy-sector" type="button">DEPLOY TO SURFACE</button>
             </div>
           </div>
-          <div style="display:flex; align-items:center; gap:10px;">
-            ${
-              canBlackout && !sel.isTutorial
-                ? `<label class="mono" style="font-size:11px; display:flex; align-items:center; gap:5px; cursor:pointer; color:${this.blackoutMode ? '#ff7c6e' : '#9aa7b3'};">
-                    <input type="checkbox" id="chk-blackout" ${this.blackoutMode ? 'checked' : ''}/>
-                    BLACKOUT (+80% VALUE)
-                  </label>`
-                : ''
-            }
-            <button class="btn-tactical primary" id="btn-deploy-sector">DEPLOY TO SURFACE</button>
+          <div style="display:flex; flex-wrap:wrap; gap:4px; padding-top:4px; border-top:1px solid rgba(255,255,255,0.06);">
+            ${poiTags}
           </div>
         </div>
       `;
@@ -138,8 +217,11 @@ export class ShelterHubUI {
           const def = LOOT_ITEMS[st.itemId];
           return `
             <div class="item-row">
-              <span>${def?.name ?? st.itemId}</span>
-              <button class="hud-pill-btn" data-lock-out="${idx}">TO STASH</button>
+              <div>
+                <span class="rarity-${def?.rarity ?? 'common'}">🔒 ${def?.name ?? st.itemId}</span>
+                <div class="meta">${def?.usableInRaid === 'keycard' ? 'SILENT CONDUIT / VAULT KEYCARD' : `${def?.value ?? 0} SC · NEVER LOST ON KIA`}</div>
+              </div>
+              <button class="hud-pill-btn" data-lock-out="${idx}" type="button">TO STASH</button>
             </div>
           `;
         })
@@ -151,15 +233,17 @@ export class ShelterHubUI {
           : save.stash
               .map((s) => {
                 const def = LOOT_ITEMS[s.itemId];
+                const isKey = def?.usableInRaid === 'keycard';
                 return `
                   <div class="item-row">
                     <div>
                       <span class="rarity-${def?.rarity ?? 'common'}">${def?.name ?? s.itemId}</span> ×${s.qty}
+                      ${isKey ? '<span class="badge-chip poi-extract" style="margin-left:4px;">KEYCARD</span>' : ''}
                       <div class="meta">${def?.value ?? 0} SC each · ${def?.weight ?? 0.5} kg</div>
                     </div>
                     <div style="display:flex; gap:5px;">
-                      <button class="hud-pill-btn" data-to-lock="${s.itemId}">SAFE</button>
-                      <button class="hud-pill-btn" data-sell="${s.itemId}">SELL +${def?.value ?? 0}</button>
+                      <button class="hud-pill-btn accent-cyan" data-to-lock="${s.itemId}" type="button">SAFE</button>
+                      <button class="hud-pill-btn" data-sell="${s.itemId}" type="button">SELL +${def?.value ?? 0}</button>
                     </div>
                   </div>
                 `;
@@ -177,30 +261,38 @@ export class ShelterHubUI {
                 <strong>${w.name}</strong>
                 <div class="meta">DMG ${w.damage}${w.pellets > 1 ? '×' + w.pellets : ''} · AP ${Math.round(w.armorPen * 100)}% · NOISE ${w.noiseRadius}m</div>
               </div>
-              <button class="hud-pill-btn" data-eq-prim="${wid}" ${eq ? 'disabled' : ''}>${eq ? 'EQUIPPED' : 'EQUIP'}</button>
+              <button class="hud-pill-btn ${eq ? 'accent-emerald' : ''}" data-eq-prim="${wid}" ${eq ? 'disabled' : ''} type="button">${eq ? 'EQUIPPED' : 'EQUIP'}</button>
             </div>
           `;
         })
         .join('');
 
+      const armorSummary = ARMOR_TIERS[save.loadout.armorTier] ?? ARMOR_TIERS[0];
+
       return `
         <div class="hub-split">
           <div class="panel-box">
             <div class="panel-head">
-              <span class="panel-title">EQUIPPED PRIMARY & TITANIUM LOCKBOX</span>
+              <span class="panel-title">EQUIPPED KIT & TITANIUM LOCKBOX</span>
+              <span class="mono" style="font-size:10px; color:var(--text-soft);">MAX LOAD ${saveManager.getMaxBackpackWeight()} KG</span>
             </div>
-            ${weaponRows || '<div class="meta">No primary unlocked</div>'}
+            ${weaponRows || '<div class="meta">No primary weapon unlocked yet.</div>'}
             <div class="item-row">
               <div><strong>${WEAPONS.m9s.name}</strong><div class="meta">Permanent Suppressed Backup · 18m Noise</div></div>
-              <span class="mono" style="font-size:10px; color:var(--emerald);">SIDEARM LOCKED</span>
+              <span class="mono" style="font-size:10px; color:var(--emerald);">SIDEARM</span>
             </div>
-            <div class="panel-title" style="margin-top:6px; color:var(--cyan);">TITANIUM SAFE LOCKBOX (${saveManager.getLockboxCapacity()} SLOTS — NEVER LOST ON KIA)</div>
+            <div class="item-row">
+              <div><strong>${armorSummary.name}</strong><div class="meta">${armorSummary.maxArmor} Armor · ${Math.round(armorSummary.reduction * 100)}% Mitigation · Owned Tiers: ${save.ownedArmorTiers.filter((t) => t > 0).map((t) => `T${t}`).join(', ') || 'None'}</div></div>
+              <span class="mono" style="font-size:10px; color:var(--cyan);">ARMOR</span>
+            </div>
+            <div class="panel-title" style="margin-top:4px; color:var(--cyan);">TITANIUM SAFE LOCKBOX (${saveManager.getLockboxCapacity()} SLOTS — NEVER LOST ON KIA)</div>
+            <div class="mono" style="font-size:9.5px; color:var(--text-muted);">Bring Metro Conduit Keycards in your Safe for silent hatches, or keep slots open to secure high-value cores mid-raid.</div>
             ${lockboxSlots}
           </div>
           <div class="panel-box">
             <div class="panel-head">
               <span class="panel-title">BUNKER SALVAGE STASH</span>
-              <button class="hud-pill-btn" id="btn-sell-all">SELL TRADE GOODS</button>
+              <button class="hud-pill-btn accent-amber" id="btn-sell-all" type="button">SELL TRADE GOODS</button>
             </div>
             ${stashRows}
           </div>
@@ -209,34 +301,44 @@ export class ShelterHubUI {
     }
 
     if (this.activeTab === 'quartermaster') {
-      const discount = save.upgrades.armory >= 3 ? 0.8 : 1.0;
+      const discount = saveManager.getDiscountMultiplier();
       const wepShop = (Object.keys(WEAPONS) as WeaponId[])
         .filter((w) => WEAPONS[w].slot === 'primary')
         .map((wid) => {
           const w = WEAPONS[wid];
           const owned = save.unlockedWeapons.includes(wid);
+          const equipped = save.loadout.primary === wid;
           const cost = Math.round(w.cost * discount);
           const recipeTxt = w.craftRecipe ? ` + ${w.craftRecipe.scrap} Scrap + ${w.craftRecipe.cores} Cores` : '';
           return `
             <div class="item-row">
               <div>
                 <strong>${w.name}</strong>
-                <div class="meta">${w.subtitle} · ${owned ? 'Unlocked' : `${cost} SC${recipeTxt}`}</div>
+                <div class="meta">${w.subtitle} · ${owned ? 'Owned' : `${cost} SC${recipeTxt}`}</div>
               </div>
-              <button class="hud-pill-btn" data-buy-wep="${wid}">${owned ? (save.loadout.primary === wid ? 'EQUIPPED' : 'EQUIP') : 'BUY / CRAFT'}</button>
+              <button class="hud-pill-btn ${equipped ? 'accent-emerald' : owned ? 'accent-cyan' : ''}" data-buy-wep="${wid}" ${equipped ? 'disabled' : ''} type="button">
+                ${equipped ? 'EQUIPPED' : owned ? 'EQUIP' : 'BUY / CRAFT'}
+              </button>
             </div>
           `;
         })
         .join('');
 
+      // P0-12 / P0-14 fix: honor saveManager.ownsArmorTier(tier) — owned tiers re-equip FREE
       const armorShop = ARMOR_TIERS.slice(1)
         .map((a) => {
-          const eq = save.loadout.armorTier === a.tier;
+          const worn = save.loadout.armorTier === a.tier;
+          const owned = saveManager.ownsArmorTier(a.tier);
           const cost = Math.round(a.cost * discount);
           return `
             <div class="item-row">
-              <div><strong>${a.name}</strong><div class="meta">${a.maxArmor} Armor · ${Math.round(a.reduction * 100)}% Mitig. · ${cost} SC</div></div>
-              <button class="hud-pill-btn" data-buy-arm="${a.tier}" ${eq ? 'disabled' : ''}>${eq ? 'WORN' : `EQUIP ${cost} SC`}</button>
+              <div>
+                <strong>${a.name}</strong>
+                <div class="meta">${a.maxArmor} Armor · ${Math.round(a.reduction * 100)}% Mitig. · ${owned ? 'OWNED' : `${cost} SC`}</div>
+              </div>
+              <button class="hud-pill-btn ${worn ? 'accent-emerald' : owned ? 'accent-cyan' : ''}" data-buy-arm="${a.tier}" ${worn ? 'disabled' : ''} type="button">
+                ${worn ? 'WORN' : owned ? 'EQUIP (OWNED)' : `BUY ${cost} SC`}
+              </button>
             </div>
           `;
         })
@@ -249,8 +351,11 @@ export class ShelterHubUI {
           const cost = Math.round(c.cost * discount);
           return `
             <div class="item-row">
-              <div><strong>${c.name}</strong> (${cur}/${c.maxStack})<div class="meta">${c.description}</div></div>
-              <button class="hud-pill-btn" data-buy-cons="${cid}" ${cur >= c.maxStack ? 'disabled' : ''}>+${cost} SC</button>
+              <div>
+                <strong>${c.name}</strong> <span class="mono" style="color:var(--amber-bright);">(${cur}/${c.maxStack})</span>
+                <div class="meta">${c.description}</div>
+              </div>
+              <button class="hud-pill-btn" data-buy-cons="${cid}" ${cur >= c.maxStack ? 'disabled' : ''} type="button">+${cost} SC</button>
             </div>
           `;
         })
@@ -263,10 +368,14 @@ export class ShelterHubUI {
         return `
           <div class="item-row">
             <div>
-              <strong>${u.name}</strong> (Lv.${lvl}/${u.maxLevel})
-              <div class="meta">${maxed ? u.effectSummary[lvl - 1] : `Next: ${u.effectSummary[lvl]} (${c!.scrip} SC · ${c!.scrap} Scrap · ${c!.cores} Cores)`}</div>
+              <strong>${u.name}</strong> <span class="mono" style="color:var(--cyan);">(Lv.${lvl}/${u.maxLevel})</span>
+              <div class="meta">${
+                maxed
+                  ? u.effectSummary[lvl - 1]
+                  : `Next: ${u.effectSummary[lvl]} (${c!.scrip} SC · ${c!.scrap} Scrap · ${c!.cores} Cores)`
+              }</div>
             </div>
-            <button class="hud-pill-btn" data-upg="${u.id}" ${maxed ? 'disabled' : ''}>${maxed ? 'MAX' : 'UPGRADE'}</button>
+            <button class="hud-pill-btn ${maxed ? 'accent-emerald' : 'accent-amber'}" data-upg="${u.id}" ${maxed ? 'disabled' : ''} type="button">${maxed ? 'MAX' : 'UPGRADE'}</button>
           </div>
         `;
       }).join('');
@@ -274,37 +383,44 @@ export class ShelterHubUI {
       return `
         <div class="hub-split">
           <div class="panel-box">
-            <div class="panel-title">WEAPONS & BALLISTIC ARMOR</div>
+            <div class="panel-head">
+              <span class="panel-title">WEAPONS & BALLISTIC ARMOR</span>
+              ${discount < 1 ? '<span class="badge-chip poi-extract">-20% ARMORY DISCOUNT</span>' : ''}
+            </div>
             ${wepShop}
             ${armorShop}
           </div>
           <div class="panel-box">
             <div class="panel-title">FIELD MEDS, GADGETS & BUNKER UPGRADES</div>
             ${consShop}
-            <div class="panel-title" style="margin-top:6px;">STATION 14 INFRASTRUCTURE</div>
+            <div class="panel-title" style="margin-top:4px;">STATION 14 INFRASTRUCTURE</div>
             ${upgRows}
           </div>
         </div>
       `;
     }
 
-    // Archive Tab
+    // Archive Tab — P0-15: dedicated .archive-grid (2 clean readable columns, never 5-column crushed!)
     const logsHtml = STORY_LOGS.map((l) => {
       const unlocked = save.discoveredLogs.includes(l.id);
       return `
-        <div class="panel-box" style="opacity:${unlocked ? 1 : 0.48};">
+        <div class="panel-box" style="opacity:${unlocked ? 1 : 0.5};">
           <div class="panel-head">
             <span class="panel-title">${unlocked ? `${l.code} — ${l.title}` : `${l.code} — ENCRYPTED`}</span>
-            <span class="meta mono">${l.chapterHint}</span>
+            <span class="meta mono" style="text-align:right;">${l.chapterHint}</span>
           </div>
-          <div style="font-size:12px; line-height:1.45; color:#d2dae2;">
-            ${unlocked ? l.body : 'Recover the corresponding Black-Box or vault cache on the surface to decrypt this transmission.'}
+          <div style="font-size:11.5px; line-height:1.45; color:#d2dce6;">
+            ${
+              unlocked
+                ? l.body
+                : 'Recover the corresponding Signal Log node or Black-Box cache on the surface to decrypt this transmission.'
+            }
           </div>
-          ${unlocked ? `<div class="mono" style="font-size:10px; color:var(--text-muted);">SOURCE: ${l.author}</div>` : ''}
+          ${unlocked ? `<div class="mono" style="font-size:9.5px; color:var(--text-muted);">SOURCE: ${l.author}</div>` : ''}
         </div>
       `;
     }).join('');
-    return `<div class="hub-grid">${logsHtml}</div>`;
+    return `<div class="archive-grid">${logsHtml}</div>`;
   }
 
   private bindEvents(): void {
@@ -313,13 +429,18 @@ export class ShelterHubUI {
         audioManager.playSfx('ui_click');
         this.activeTab = b.getAttribute('data-tab') as HubTab;
         this.toastMsg = '';
-        this.render();
+        this.render(false);
       })
     );
 
+    this.el.querySelector('#btn-hub-settings')?.addEventListener('click', () => {
+      audioManager.playSfx('ui_click');
+      this.callbacks.onOpenSettings();
+    });
+
     this.el.querySelector('#btn-hub-title')?.addEventListener('click', () => {
       audioManager.playSfx('ui_click');
-      this.onBackToTitle();
+      this.callbacks.onBackToTitle();
     });
 
     this.el.querySelectorAll('[data-ch]').forEach((card) =>
@@ -327,19 +448,26 @@ export class ShelterHubUI {
         const cid = card.getAttribute('data-ch') as ChapterId;
         if (!saveManager.get().unlockedChapters.includes(cid)) return;
         audioManager.playSfx('ui_click');
-        this.selectedChapter = cid;
-        this.render();
+        if (this.selectedChapter !== cid) {
+          this.selectedChapter = cid;
+          // P0-13 fix: always reset blackoutMode cleanly when switching chapters
+          this.blackoutMode = false;
+        }
+        this.render(true);
       })
     );
 
     this.el.querySelector('#chk-blackout')?.addEventListener('change', (e) => {
-      this.blackoutMode = (e.target as HTMLInputElement).checked;
-      this.render();
+      const sel = CHAPTERS[this.selectedChapter];
+      this.blackoutMode = sel.isTutorial ? false : (e.target as HTMLInputElement).checked;
+      this.render(true);
     });
 
     this.el.querySelector('#btn-deploy-sector')?.addEventListener('click', () => {
       audioManager.playSfx('ui_click');
-      this.onLaunch(this.selectedChapter, this.blackoutMode);
+      const sel = CHAPTERS[this.selectedChapter];
+      const launchBlackout = sel.isTutorial ? false : this.blackoutMode;
+      this.callbacks.onLaunch(this.selectedChapter, launchBlackout);
     });
 
     this.el.querySelectorAll('[data-eq-prim]').forEach((b) =>
@@ -377,7 +505,11 @@ export class ShelterHubUI {
     this.el.querySelector('#btn-sell-all')?.addEventListener('click', () => {
       audioManager.playSfx('ui_click');
       const g = saveManager.sellAllNonCraftLoot();
-      this.setToast(g > 0 ? `Liquidated trade goods for +${g} Scrip.` : 'No non-crafting trade goods to sell.');
+      this.setToast(
+        g > 0
+          ? `Liquidated trade goods for +${g} Scrip (preserved Alloys, Cores & Keycards).`
+          : 'No non-crafting trade goods to sell.'
+      );
     });
 
     this.el.querySelectorAll('[data-buy-wep]').forEach((b) =>
@@ -407,7 +539,9 @@ export class ShelterHubUI {
     this.el.querySelectorAll('[data-upg]').forEach((b) =>
       b.addEventListener('click', () => {
         audioManager.playSfx('ui_click');
-        const res = saveManager.upgradeBunker(b.getAttribute('data-upg') as 'medbay' | 'armory' | 'lockbox' | 'decrypter');
+        const res = saveManager.upgradeBunker(
+          b.getAttribute('data-upg') as 'medbay' | 'armory' | 'lockbox' | 'decrypter'
+        );
         this.setToast(res.msg);
       })
     );
