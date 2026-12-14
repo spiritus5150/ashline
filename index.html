@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="ASHLINE" />
+    <meta name="theme-color" content="#0b0d10" />
+    <meta
+      name="description"
+      content="ASHLINE — Hardcore 3D TriPod Survival Extraction Shooter engineered for iPhone 15 Pro."
+    />
+    <link rel="apple-touch-icon" href="./assets/icons/apple-touch-icon.png" />
+    <link rel="icon" type="image/png" href="./assets/icons/icon-192.png" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <title>ASHLINE — TriPod Extraction Survival</title>
+  </head>
+  <body>
+    <div id="portrait-warning">
+      <div class="load-title" style="font-size:24px;">ROTATE DEVICE</div>
+      <div class="mono" style="font-size:12px; color:#9aa7b3; max-width:280px;">
+        ASHLINE is engineered for iPhone 15 Pro landscape tactical combat. Rotate horizontally to continue.
+      </div>
+    </div>
+
+    <div id="loading-screen">
+      <div class="load-title">ASHLINE</div>
+      <div class="load-bar-wrap"><div class="load-bar-fill" id="load-bar-fill"></div></div>
+      <div class="load-sub" id="load-sub">0% // INITIALIZING SURFACE TELEMETRY</div>
+    </div>
+
+    <div id="app">
+      <canvas id="game-canvas"></canvas>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

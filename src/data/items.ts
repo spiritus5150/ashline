@@ -1,0 +1,155 @@
+import { BunkerUpgradeDef, LootItemDef } from '../types/game';
+
+export const LOOT_ITEMS: Record<string, LootItemDef> = {
+  scrap_alloy: {
+    id: 'scrap_alloy',
+    name: 'Salvaged Alloys',
+    rarity: 'common',
+    value: 95,
+    weight: 0.8,
+    description: 'Milled titanium struts and copper wiring needed for Station 14 fabrication.',
+  },
+  water_filter: {
+    id: 'water_filter',
+    name: 'Charcoal Water Filter',
+    rarity: 'common',
+    value: 115,
+    weight: 0.6,
+    description: 'Sealed pre-collapse purifier cartridge. Keeps the metro cisterns potable.',
+  },
+  ammo_tin: {
+    id: 'ammo_tin',
+    name: 'Surplus 5.56 Tin',
+    rarity: 'uncommon',
+    value: 165,
+    weight: 1.0,
+    description: 'Vacuum-sealed brass rounds untouched by acid rain.',
+  },
+  suture_kit: {
+    id: 'suture_kit',
+    name: 'Field Suture Kit',
+    rarity: 'uncommon',
+    value: 210,
+    weight: 0.5,
+    description: 'Sterile surgical clamps, antibiotics, and plasma expanders.',
+  },
+  armor_plate: {
+    id: 'armor_plate',
+    name: 'Ceramic Strike Plate',
+    rarity: 'rare',
+    value: 340,
+    weight: 1.5,
+    description: 'Intact Level-IV torso insert prized by Quartermasters.',
+  },
+  stalker_lens: {
+    id: 'stalker_lens',
+    name: 'Stalker Optic Lens',
+    rarity: 'rare',
+    value: 520,
+    weight: 0.9,
+    description: 'Cryo-cooled alien targeting prism torn from a felled Stalker-Probe.',
+  },
+  harmonic_core: {
+    id: 'harmonic_core',
+    name: 'Harmonic Resonance Core',
+    rarity: 'alien',
+    value: 980,
+    weight: 1.4,
+    description: 'Still humming at 19 Hz. Powers Station 14 shielding and XR-9 rail capacitors.',
+  },
+  blackbox_01: {
+    id: 'blackbox_01',
+    name: 'Vanguard Black-Box #01',
+    rarity: 'quest',
+    value: 450,
+    weight: 0.6,
+    isQuest: true,
+    description: 'Flight-grade encrypted recorder recovered from the Viaduct squad.',
+  },
+  scrubber_relay: {
+    id: 'scrubber_relay',
+    name: 'Atmos Scrubber Relay',
+    rarity: 'quest',
+    value: 420,
+    weight: 1.2,
+    isQuest: true,
+    description: 'High-voltage CO2 scrubber relay essential to keep Station 14 breathable.',
+  },
+  choir_cipher: {
+    id: 'choir_cipher',
+    name: 'Iron Choir Cipher Key',
+    rarity: 'quest',
+    value: 680,
+    weight: 0.4,
+    isQuest: true,
+    description: 'Frequency-hopping key used by the Iron Choir to track TriPod migration corridors.',
+  },
+  dampener_unit: {
+    id: 'dampener_unit',
+    name: 'Counter-Phase Dampener',
+    rarity: 'quest',
+    value: 1400,
+    weight: 2.0,
+    isQuest: true,
+    description: 'Dr. Vance’s prototype acoustic inversion bomb built to fracture TriPod shields.',
+  },
+};
+
+export const BUNKER_UPGRADES: BunkerUpgradeDef[] = [
+  {
+    id: 'medbay',
+    name: 'Sub-Level Med-Bay',
+    maxLevel: 3,
+    costs: [
+      { scrip: 400, scrap: 2, cores: 0 },
+      { scrip: 900, scrap: 4, cores: 1 },
+      { scrip: 1600, scrap: 6, cores: 2 },
+    ],
+    effectSummary: [
+      'Start every raid with +15 Max HP & 1 free Hemostatic Wrap.',
+      'Start every raid with +30 Max HP & 25% slower bleed rate.',
+      'Start every raid with +45 Max HP & 1 free Trauma Auto-Injector.',
+    ],
+  },
+  {
+    id: 'armory',
+    name: 'Ballistic Workbench',
+    maxLevel: 3,
+    costs: [
+      { scrip: 450, scrap: 3, cores: 0 },
+      { scrip: 950, scrap: 5, cores: 1 },
+      { scrip: 1700, scrap: 7, cores: 2 },
+    ],
+    effectSummary: [
+      '+15% starting reserve ammo & 10% faster reloads.',
+      '+30% starting reserve ammo & 20% faster reloads.',
+      '20% Trader discount & +15% weapon weak-point damage.',
+    ],
+  },
+  {
+    id: 'lockbox',
+    name: 'Titanium Safe Lockbox',
+    maxLevel: 2,
+    costs: [
+      { scrip: 650, scrap: 3, cores: 1 },
+      { scrip: 1500, scrap: 5, cores: 2 },
+    ],
+    effectSummary: [
+      'Expands Safe Lockbox from 2 slots to 3 slots (never lost on death).',
+      'Expands Safe Lockbox to 4 slots + +2 kg carry capacity.',
+    ],
+  },
+  {
+    id: 'decrypter',
+    name: 'Acoustic Array',
+    maxLevel: 2,
+    costs: [
+      { scrip: 500, scrap: 2, cores: 1 },
+      { scrip: 1200, scrap: 4, cores: 2 },
+    ],
+    effectSummary: [
+      '+35% Tactical Radar range & earlier TriPod War-Horn warning.',
+      'Reveals Iron Choir & Stalker-Probe stealth cones on Tactical Map.',
+    ],
+  },
+];
